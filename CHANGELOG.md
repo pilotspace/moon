@@ -520,8 +520,8 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   numbers start again at boot, and a merge of vector segments kept the copy of a
   document with the higher number. A document re-written after the restart could
   therefore lose to its own old copy, which was then dropped as deleted, and KNN
-  did not find it again until the next restart or re-write. A merge now skips
-  copies that are already deleted.
+  did not find it again until the next restart or re-write. A merge now keeps
+  the live copy.
 
 - **The first KNN search after a segment grew could miss documents.** The
   bitmap of visited graph nodes is reused between searches, and growing it kept
