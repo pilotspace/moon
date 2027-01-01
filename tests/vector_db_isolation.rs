@@ -806,7 +806,7 @@ fn multishard_ft_list_scoped_per_db() {
 // Round 3 closed the READ-path leak (a foreign db's FT.SEARCH/scatter could
 // see another db's index). A follow-up adversarial review found the
 // auto-index/auto-unindex WRITE-path hooks (`auto_index_hset`,
-// `auto_delete_vectors` in `src/shard/spsc_handler.rs`) were never
+// `auto_delete_documents` in `src/shard/spsc_handler.rs`) were never
 // db-scoped despite the round-2 CHANGELOG claiming they were: a HSET/DEL
 // issued from ANY db, matching an index's PREFIX by pure string match, fed
 // or tombstoned that index regardless of which db actually owns it. This is
@@ -875,7 +875,7 @@ fn write_path_auto_index_does_not_leak_across_db() {
 /// db 0's own index), then `DEL doc:y` issued from db 5 (same key, foreign
 /// db — a purely coincidental key collision across independent keyspaces,
 /// which Redis dbs are supposed to be). Round 4's fix
-/// (`auto_delete_vectors` -> `mark_deleted_for_key_for_db`) must make db 5's
+/// (`auto_delete_documents` -> `mark_deleted_for_key_for_db`) must make db 5's
 /// DEL a no-op against db 0's index: `doc:y` must remain searchable from
 /// db 0 afterward.
 #[test]
@@ -921,7 +921,7 @@ fn write_path_auto_delete_does_not_leak_across_db() {
                 matches!(items.first(), Some(redis::Value::Int(n)) if *n > 0),
                 "doc:y must remain searchable (real hits) from db 0 after db \
                  5's same-name DEL — this is adversarial review round-4 \
-                 finding (auto_delete_vectors unscoped by db_index), got {r0:?}"
+                 finding (auto_delete_documents unscoped by db_index), got {r0:?}"
             );
         }
         other => panic!(

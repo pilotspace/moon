@@ -1663,8 +1663,11 @@ pub async fn handle_connection(
                                                 {
                                                     // Auto-delete vectors (parity with
                                                     // the HSET auto-index arm above).
-                                                    crate::shard::spsc_handler::auto_delete_vectors(
-                                                        &mut vs.lock(),
+                                                    let mut store = vs.lock();
+                                                    let mut ts_guard = text_store.as_ref().map(|t| t.lock());
+                                                    crate::shard::spsc_handler::auto_delete_documents(
+                                                        &mut store,
+                                                        ts_guard.as_deref_mut().unwrap_or(&mut fallback_ts),
                                                         a,
                                                         conn.selected_db as u8,
                                                     );
@@ -3017,8 +3020,12 @@ pub async fn handle_connection(
                                         || d_cmd.eq_ignore_ascii_case(b"UNLINK"))
                                 {
                                     if let Some(ref vs) = vector_store {
-                                        crate::shard::spsc_handler::auto_delete_vectors(
-                                            &mut vs.lock(),
+                                        let mut store = vs.lock();
+                                        let mut ts_guard = text_store.as_ref().map(|t| t.lock());
+                                        let mut fallback_ts = crate::text::store::TextStore::new();
+                                        crate::shard::spsc_handler::auto_delete_documents(
+                                            &mut store,
+                                            ts_guard.as_deref_mut().unwrap_or(&mut fallback_ts),
                                             d_args,
                                             conn.selected_db as u8,
                                         );

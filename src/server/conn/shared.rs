@@ -840,6 +840,13 @@ pub(crate) fn execute_transaction_sharded(
             record_exec_wakes(exec_wakes, wake_armed, entry_db, cmd, cmd_args);
         }
 
+        // moon#1243: hashes this command removed leave the indexes first.
+        if is_write {
+            crate::shard::slice::with_shard(|s| {
+                crate::shard::index_sync::after_local_write(s, cmd, cmd_args, entry_db, &response);
+            });
+        }
+
         // Auto-index: if HSET succeeded, check for vector index match
         if cmd.eq_ignore_ascii_case(b"HSET") && !matches!(response, Frame::Error(_)) {
             if let Some(Frame::BulkString(key_bytes)) = cmd_args.first() {
@@ -862,8 +869,9 @@ pub(crate) fn execute_transaction_sharded(
             && (cmd.eq_ignore_ascii_case(b"DEL") || cmd.eq_ignore_ascii_case(b"UNLINK"))
         {
             crate::shard::slice::with_shard(|s| {
-                crate::shard::spsc_handler::auto_delete_vectors(
+                crate::shard::spsc_handler::auto_delete_documents(
                     &mut s.vector_store,
+                    &mut s.text_store,
                     cmd_args,
                     selected as u8,
                 );
@@ -879,14 +887,7 @@ pub(crate) fn execute_transaction_sharded(
         if !matches!(response, Frame::Error(_)) && cmd.eq_ignore_ascii_case(b"RESTORE") {
             if let Some(Frame::BulkString(key_bytes)) = cmd_args.first() {
                 crate::shard::slice::with_shard(|s| {
-                    let guard = s.databases.read(entry_db);
-                    crate::shard::write_hooks::reindex_key_from_keyspace(
-                        &mut s.vector_store,
-                        &mut s.text_store,
-                        &guard,
-                        key_bytes,
-                        entry_db,
-                    );
+                    crate::shard::index_sync::reindex_replaced_key(s, key_bytes, entry_db);
                 });
             }
         }

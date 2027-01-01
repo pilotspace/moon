@@ -522,6 +522,12 @@ pub(crate) fn handle_shard_message_shared(
     // "time this command" on both sides of the SPSC boundary.
     probe: &mut crate::admin::metrics_setup::LatencyProbe<'_>,
 ) {
+    // moon#1243: no FT.* leg may see a document whose key this shard has lost.
+    if let Some(db_index) = msg.ft_db_index() {
+        crate::shard::slice::with_shard(|s| {
+            crate::shard::index_sync::before_ft_command(s, db_index);
+        });
+    }
     match msg {
         ShardMessage::Execute {
             db_index,
@@ -786,6 +792,7 @@ pub(crate) fn handle_shard_message_shared(
                     // so this cannot re-enter with_shard.
                     let frame = {
                         crate::shard::slice::with_shard(|s| {
+                            crate::shard::index_sync::before_ft_command(s, db_idx);
                             // SESSION clause needs Database access for sorted set storage.
                             // Only acquire write lock when SESSION keyword is present.
                             // FT.NAVIGATE internally calls ft_search which may use SESSION.
@@ -3282,7 +3289,7 @@ pub fn auto_index_hset_public(
     auto_index_hset(vector_store, text_store, key, args, 0, db_index)
 }
 
-/// Tombstone auto-indexed vectors for every key argument of a successful
+/// Remove the vector and text documents of every key argument of a successful
 /// DEL/UNLINK. Wire-parity requirement: every dispatch path that runs
 /// `auto_index_hset*` on HSET must run this on DEL/UNLINK, or deleted keys
 /// keep matching FT.SEARCH forever (resurrection + live-set recall collapse;
@@ -3292,21 +3299,28 @@ pub fn auto_index_hset_public(
 /// — a DEL issued in db N must only tombstone indexes owned by db N, or a
 /// foreign db's documents get silently unindexed (data-integrity leak, worse
 /// than the read-path leak fixed in round 3).
-pub fn auto_delete_vectors(
+///
+/// moon#1243: the text half was missing, so a deleted document stayed in
+/// every TEXT/TAG/NUMERIC result until a restart. Removals no command names —
+/// expiry, eviction, overwrites — reach the indexes through
+/// [`crate::shard::index_sync`].
+pub fn auto_delete_documents(
     vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
     args: &[crate::protocol::Frame],
     db_index: u8,
 ) {
     for arg in args {
         if let Some(key) = crate::server::connection::extract_bytes(arg) {
             vector_store.mark_deleted_for_key_for_db(key.as_ref(), db_index);
+            text_store.remove_key_for_db(key.as_ref(), db_index);
         }
     }
 }
 
 /// FLUSHALL/FLUSHDB parity (persistence-review R3): clear vector + text
 /// index CONTENTS while keeping the FT.CREATE definitions. Wire-parity
-/// requirement mirrors `auto_delete_vectors`: every dispatch path that runs
+/// requirement mirrors `auto_delete_documents`: every dispatch path that runs
 /// the HSET auto-index hook must run this on a successful FLUSH, or flushed
 /// hashes stay searchable as ghost documents until restart.
 ///
@@ -3379,7 +3393,7 @@ pub fn auto_flush_indexes(
 /// removal is not yet re-indexed.
 ///
 /// WS5a round 4 (adversarial review, bonus fix — same bug class as
-/// `auto_delete_vectors`): db-scoped via `find_matching_index_names_for_db`
+/// `auto_delete_documents`): db-scoped via `find_matching_index_names_for_db`
 /// so an HDEL issued in db N cannot tombstone a foreign db's vector field.
 pub fn auto_hdel_vectors(
     vector_store: &mut VectorStore,

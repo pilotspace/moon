@@ -3696,6 +3696,14 @@ async fn handle_connection_body<
                             capture.finish(is_error, txn, &mut s.kv_write_intents);
                         }
 
+                        // moon#1243: hashes this write removed, by whatever
+                        // route, leave the indexes before anything re-adds.
+                        let (DispatchResult::Response(reply) | DispatchResult::Quit(reply)) =
+                            &result;
+                        crate::shard::index_sync::after_local_write(
+                            s, cmd, cmd_args, sel_db, reply,
+                        );
+
                         // HSET auto-index: disjoint field borrows (NLL)
                         // &mut s.vector_store + &mut s.text_store are separate
                         // from s.databases[sel_db] already borrowed above as `db`.
@@ -3724,8 +3732,9 @@ async fn handle_connection_body<
                             && (cmd.eq_ignore_ascii_case(b"DEL")
                                 || cmd.eq_ignore_ascii_case(b"UNLINK"))
                         {
-                            crate::shard::spsc_handler::auto_delete_vectors(
+                            crate::shard::spsc_handler::auto_delete_documents(
                                 &mut s.vector_store,
+                                &mut s.text_store,
                                 cmd_args,
                                 sel_db as u8,
                             );
@@ -3740,14 +3749,7 @@ async fn handle_connection_body<
                         // the replica/replay half of TXN.ABORT's restore).
                         if !is_error && cmd.eq_ignore_ascii_case(b"RESTORE") {
                             if let Some(Frame::BulkString(key)) = cmd_args.first() {
-                                let guard = s.databases.read(sel_db);
-                                crate::shard::write_hooks::reindex_key_from_keyspace(
-                                    &mut s.vector_store,
-                                    &mut s.text_store,
-                                    &guard,
-                                    key,
-                                    sel_db,
-                                );
+                                crate::shard::index_sync::reindex_replaced_key(s, key, sel_db);
                             }
                         }
 

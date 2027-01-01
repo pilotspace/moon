@@ -2520,6 +2520,36 @@ impl TextStore {
         matches
     }
 
+    /// Remove the document of `key` from every index database `db_index` owns
+    /// (moon#1243). The key is gone from the keyspace, or its value is about to
+    /// be indexed afresh.
+    ///
+    /// Free when the shard has no text index; otherwise one prefix lookup, and
+    /// O(terms of the document) per index that holds it.
+    pub fn remove_key_for_db(&mut self, key: &[u8], db_index: u8) {
+        if self.indexes.is_empty() {
+            return;
+        }
+        let names = self.find_matching_index_names_for_db(key, db_index);
+        if names.is_empty() {
+            return;
+        }
+        let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+        let mut removed = false;
+        for name in names {
+            let Some(index) = self.indexes.get_mut(&name) else {
+                continue;
+            };
+            if let Some(&doc_id) = index.key_hash_to_doc_id.get(&key_hash) {
+                index.remove_doc_by_doc_id(doc_id);
+                removed = true;
+            }
+        }
+        if removed {
+            self.bump_version();
+        }
+    }
+
     /// List all index names (for FT._LIST).
     ///
     /// NOTE (WS5a): NOT db-scoped — see [`Self::index_names_for_db`].

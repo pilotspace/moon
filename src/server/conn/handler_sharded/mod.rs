@@ -2812,6 +2812,17 @@ async fn handle_connection_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                                     );
                                 }
                             }
+                            // moon#1243: hashes this write removed, by whatever
+                            // route, leave the indexes before anything re-adds.
+                            crate::shard::slice::with_shard(|s| {
+                                crate::shard::index_sync::after_local_write(
+                                    s,
+                                    cmd,
+                                    cmd_args,
+                                    conn.selected_db,
+                                    &response,
+                                );
+                            });
                             // Auto-index vectors on successful HSET (local write path)
                             // Placed AFTER drop(guard) to avoid DB→vector_store lock order
                             // inversion with the shard event loop (vector_store→DB).
@@ -2854,14 +2865,12 @@ async fn handle_connection_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                             {
                                 // Unconditional slice path: ShardSlice is always initialized.
                                 crate::shard::slice::with_shard(|s| {
-                                    for arg in cmd_args.iter() {
-                                        if let Some(key) = extract_bytes(arg) {
-                                            s.vector_store.mark_deleted_for_key_for_db(
-                                                key.as_ref(),
-                                                conn.selected_db as u8,
-                                            );
-                                        }
-                                    }
+                                    crate::shard::spsc_handler::auto_delete_documents(
+                                        &mut s.vector_store,
+                                        &mut s.text_store,
+                                        cmd_args,
+                                        conn.selected_db as u8,
+                                    );
                                     // task #46: tombstone any durable MQ
                                     // stream(s) this generic DEL/UNLINK
                                     // removed, so `replay_mq_wal` doesn't
@@ -2882,13 +2891,8 @@ async fn handle_connection_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                                 if let Some(key) = cmd_args.first().and_then(|f| extract_bytes(f)) {
                                     let db_index = conn.selected_db;
                                     crate::shard::slice::with_shard(|s| {
-                                        let guard = s.databases.read(db_index);
-                                        crate::shard::write_hooks::reindex_key_from_keyspace(
-                                            &mut s.vector_store,
-                                            &mut s.text_store,
-                                            &guard,
-                                            &key,
-                                            db_index,
+                                        crate::shard::index_sync::reindex_replaced_key(
+                                            s, &key, db_index,
                                         );
                                     });
                                 }

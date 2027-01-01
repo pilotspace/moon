@@ -200,6 +200,9 @@ impl Database {
         self.hash_expiry_index_note_value(key, &entry);
         let mut old_cost: usize = 0;
         let mut old_ttl: u64 = 0;
+        // moon#1243: an overwritten hash leaves the search indexes.
+        let watch_hashes = super::index_journal_armed();
+        let mut replaced_hash = false;
 
         // Cell enables interior mutability through shared references, allowing
         // both closures to capture &entry_cell without conflicting &mut borrows.
@@ -247,6 +250,7 @@ impl Database {
                     }
                     _ => None,
                 };
+                replaced_hash = watch_hashes && existing.value.is_hash();
                 *existing = new_entry;
                 existing.set_version(new_version);
                 if let Some(counter) = carried_lfu {
@@ -320,6 +324,9 @@ impl Database {
                 }
             }
         }
+        if replaced_hash {
+            self.journal_key(key);
+        }
         // moon#1286: overwriting an entry whose TTL had passed reaps it, as
         // redis's `lookupKeyWrite` -> `expireIfNeeded` does before the write
         // (SET, SETNX, GETSET, APPEND, INCR*, SETBIT, PFADD, MSET, a COPY /
@@ -384,6 +391,7 @@ impl Database {
         self.expiry_index.clear();
         self.hash_expiry_index.clear();
         self.hot_keys.clear();
+        self.index_journal.clear();
         // D1: FLUSH must clear the cold tier too, or flushed keys stay
         // readable via cold read-through. Files are queued for unlink and
         // reclaimed by the orphan sweep (which holds the manifest handle).
@@ -545,6 +553,7 @@ impl Database {
     /// frees it off the shard thread once written.
     fn remove_hot_lazily_capturing(&mut self, key: &[u8], capture: Option<usize>) -> Option<bool> {
         let entry = self.data.remove(key)?;
+        self.journal_removed(key, &entry);
         let expired = entry.is_expired_at(self.cached_now_ms);
         if entry.has_expiry() {
             self.expiry_index_remove(entry.expires_at_ms(), key);
@@ -621,6 +630,7 @@ impl Database {
                 // No keyspace change counted: expiry is not one in redis
                 // (moon#1232, see `remove_lazily`).
                 let _ = self.remove_cold_only(key);
+                self.journal_removed(key, &entry);
                 self.forget_removed_hash_ttl(key, &entry);
                 self.lazy_free_or_drop(key.len(), entry, true);
                 ExpiredRemoval::Removed
@@ -640,7 +650,11 @@ impl Database {
     #[inline]
     fn remove_cold_only(&mut self, key: &[u8]) -> bool {
         self.spill_inflight_forget(key);
-        self.cold_index.as_mut().is_some_and(|ci| ci.remove(key))
+        let removed = self.cold_index.as_mut().is_some_and(|ci| ci.remove(key));
+        if removed {
+            self.journal_removed_cold(key);
+        }
+        removed
     }
 
     #[inline]
@@ -651,6 +665,7 @@ impl Database {
     /// [`Self::remove_hot`], also returning the bytes credited.
     fn remove_hot_costed(&mut self, key: &[u8]) -> Option<(Entry, usize)> {
         if let Some(entry) = self.data.remove(key) {
+            self.journal_removed(key, &entry);
             let cost = entry_overhead(key, &entry);
             self.used_memory = self.used_memory.saturating_sub(cost);
             // moon#541: unindex — the removed entry knows its own pair.

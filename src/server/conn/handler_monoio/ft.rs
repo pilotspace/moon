@@ -169,6 +169,11 @@ async fn ft_command_inner(
     ctx: &ConnectionContext,
     responses: &mut Vec<Frame>,
 ) -> bool {
+    // moon#1243: this shard's indexes forget what left its keyspace. The other
+    // shards do the same when the command reaches them (`spsc_handler`).
+    crate::shard::slice::with_shard(|s| {
+        crate::shard::index_sync::before_ft_command(s, conn.selected_db);
+    });
     if ctx.num_shards > 1 {
         // Multi-shard: dispatch via SPSC
         #[cfg(feature = "text-index")]

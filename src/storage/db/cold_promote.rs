@@ -345,7 +345,7 @@ impl Database {
     /// and disk access to do safely) — the proactive sweep and the
     /// promoting paths handle reclamation.
     #[inline]
-    pub(super) fn cold_contains_alive(&self, key: &[u8], now_ms: u64) -> bool {
+    pub(crate) fn cold_contains_alive(&self, key: &[u8], now_ms: u64) -> bool {
         // A key whose spill is still in flight is in neither hot nor cold,
         // but it exists — the client's write was acked and nothing deleted
         // it. Answering `false` here is what made EXISTS deny live keys and

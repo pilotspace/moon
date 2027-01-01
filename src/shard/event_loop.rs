@@ -3043,6 +3043,12 @@ async fn recover_indexes_task(
         }
     });
 
+    // moon#1243: removals count from here on; the walk below reads the rest of
+    // the truth from the keyspace.
+    if metas.is_some() || text_metas.is_some() {
+        crate::storage::db::arm_index_journal();
+    }
+
     // B3 (vector-index durability): threaded through the index
     // creation loop below, the rescan loop further down, and the
     // finalize call at the end of this block. See

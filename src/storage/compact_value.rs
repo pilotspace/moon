@@ -712,6 +712,12 @@ impl CompactValue {
         }
     }
 
+    /// Whether this value is a hash, in any encoding.
+    #[inline]
+    pub fn is_hash(&self) -> bool {
+        !self.is_inline() && !self.is_heap_string() && self.heap_type_tag() == HEAP_TAG_HASH
+    }
+
     /// Return a numeric type discriminant (0-7).
     pub fn type_tag(&self) -> u8 {
         if self.is_inline() || self.is_heap_string() {

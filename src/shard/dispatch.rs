@@ -328,6 +328,28 @@ pub struct TextSearchPayload {
     pub db_index: u8,
 }
 
+impl ShardMessage {
+    /// The database an `FT.*` message reads or changes the indexes of; `None`
+    /// for every other message (moon#1243). An `Execute` may carry one too (the
+    /// console gateway); its arm looks at the command name anyway.
+    pub(crate) fn ft_db_index(&self) -> Option<usize> {
+        let db_index = match self {
+            Self::VectorSearch(p) => p.db_index,
+            Self::VectorCommand { db_index, .. } => *db_index,
+            Self::DocFreq(p) => p.db_index,
+            Self::TextSearch(p) => p.db_index,
+            #[cfg(feature = "text-index")]
+            Self::TextAggregate(p) => p.db_index,
+            #[cfg(feature = "text-index")]
+            Self::FtHybrid(p) => p.db_index,
+            #[cfg(feature = "text-index")]
+            Self::InvertedSearch(p) => p.db_index,
+            _ => return None,
+        };
+        Some(usize::from(db_index))
+    }
+}
+
 /// Boxed payload for `ShardMessage::VectorSearch` (Phase 177, hot-path split).
 ///
 /// The inline variant carried two `Bytes` (32 B each), two `usize`, and a

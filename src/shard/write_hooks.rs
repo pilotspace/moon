@@ -30,9 +30,13 @@
 //!   `execute_transaction_sharded`);
 //! - replica apply (`replication/apply.rs`, `apply_index_parity_hooks`).
 //!
+//! Every path first calls [`index_sync::after_local_write`], which takes the
+//! documents of hashes the write removed out of the indexes whatever command
+//! it was (moon#1243).
+//!
 //! The hooks, and why each exists:
 //! - `HSET` → [`auto_index_hset_public`]: index the hash's vector/text fields.
-//! - `DEL`/`UNLINK` → [`auto_delete_vectors`] (tombstone the documents, and
+//! - `DEL`/`UNLINK` → [`auto_delete_documents`] (tombstone the documents, and
 //!   record the delete in the recovery ledger text-only indexes read) and
 //!   [`auto_drop_mq_streams`] (tombstone durable queues so WAL replay does not
 //!   resurrect them, task #46).
@@ -48,8 +52,9 @@
 //! here: it needs the database guards, and each arm already runs it once its
 //! own guard is released.
 //!
+//! [`index_sync::after_local_write`]: crate::shard::index_sync::after_local_write
 //! [`auto_index_hset_public`]: crate::shard::spsc_handler::auto_index_hset_public
-//! [`auto_delete_vectors`]: crate::shard::spsc_handler::auto_delete_vectors
+//! [`auto_delete_documents`]: crate::shard::spsc_handler::auto_delete_documents
 //! [`auto_hdel_vectors`]: crate::shard::spsc_handler::auto_hdel_vectors
 //! [`auto_flush_indexes`]: crate::shard::spsc_handler::auto_flush_indexes
 //! [`auto_drop_mq_streams`]: crate::shard::mq_exec::auto_drop_mq_streams
@@ -117,6 +122,7 @@ pub(crate) fn run_post_write_hooks(
     db_index: usize,
     reply: &Frame,
 ) {
+    crate::shard::index_sync::after_local_write(s, cmd, args, db_index, reply);
     let kind = hook_kind(cmd);
     if kind == HookKind::None || matches!(reply, Frame::Error(_)) {
         return;
@@ -138,7 +144,12 @@ pub(crate) fn run_post_write_hooks(
             }
         }
         HookKind::Delete => {
-            crate::shard::spsc_handler::auto_delete_vectors(&mut s.vector_store, args, db_tag);
+            crate::shard::spsc_handler::auto_delete_documents(
+                &mut s.vector_store,
+                &mut s.text_store,
+                args,
+                db_tag,
+            );
             crate::shard::mq_exec::auto_drop_mq_streams(s, args, db_index);
         }
         HookKind::Hdel => {
@@ -155,14 +166,7 @@ pub(crate) fn run_post_write_hooks(
         }
         HookKind::Restore => {
             if let Some(Frame::BulkString(key)) = args.first() {
-                let guard = s.databases.read(db_index);
-                reindex_key_from_keyspace(
-                    &mut s.vector_store,
-                    &mut s.text_store,
-                    &guard,
-                    key,
-                    db_index,
-                );
+                crate::shard::index_sync::reindex_replaced_key(s, key, db_index);
             }
         }
     }
@@ -204,6 +208,9 @@ pub(crate) fn reindex_key_from_keyspace(
     {
         return;
     }
+    // moon#1243: the text planes hold one version per document, and indexing
+    // only touches the fields it is given — drop what the old value left.
+    text_store.remove_key_for_db(key, db_tag);
     let Some(args) = hash_as_hset_args(db, key) else {
         vector_store.mark_deleted_for_key_for_db(key, db_tag);
         return;

@@ -457,6 +457,7 @@ mod guard_depth {
 pub fn swap_contents(a: &mut Database, b: &mut Database) {
     std::mem::swap(a, b);
     std::mem::swap(&mut a.db_index, &mut b.db_index);
+    Database::swap_index_journals(a, b);
 }
 
 /// The process-wide registry: one [`ShardDbSet`] per shard.

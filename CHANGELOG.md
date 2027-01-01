@@ -472,6 +472,11 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **A document leaves `FT.*` results the moment its key leaves the keyspace** (moon#1243). `DEL` and `UNLINK` reached only the vector index, so full-text, tag and numeric searches returned the deleted document until a restart. Expiry, eviction, an overwriting `SET`, `RENAME`, `MOVE`, `HDEL` of the last field, and any of these from a script reached neither index.
+  - Removals are now recorded where a hash leaves the table, not per command name, and applied before the next `FT.*` command on each shard it reaches. A key past its TTL is left out as soon as `GET` would miss it, whether or not a sweep has reaped it.
+  - A key that is deleted and re-created keeps nothing of its old document. A hash spilled to the cold tier stays searchable.
+  - The first `FT.*` command after a mass expiry pays for that cleanup.
+  - Not covered: removing ONE field of a hash (`HDEL` of some fields, a field TTL) still leaves that field's old text searchable until the hash is next written.
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`
