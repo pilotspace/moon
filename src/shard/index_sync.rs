@@ -153,14 +153,22 @@ pub(crate) fn after_local_write(
 
 /// Whether the hash `HSET` wrote holds no field but those `args` name.
 fn names_every_field(s: &ShardSlice, args: &[Frame], db_index: usize) -> bool {
+    fn name(field: &Frame) -> Option<&[u8]> {
+        match field {
+            Frame::BulkString(b) => Some(b),
+            _ => None,
+        }
+    }
     let Some((Frame::BulkString(key), named)) = args.split_first() else {
         return true;
     };
     hash_as_hset_args(&s.databases.read(db_index), key).is_none_or(|hash| {
+        let named: std::collections::HashSet<&[u8]> =
+            named.iter().step_by(2).filter_map(name).collect();
         hash[1..]
             .iter()
             .step_by(2)
-            .all(|field| named.iter().step_by(2).any(|n| n == field))
+            .all(|field| name(field).is_some_and(|f| named.contains(f)))
     })
 }
 
