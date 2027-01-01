@@ -115,7 +115,9 @@ fn refuses_writes(shards: usize) {
     let first = value();
     let mut acked = Vec::new();
     let mut refused_since = None::<Instant>;
-    let mut faults = 0usize;
+    // Per fault, the last write acknowledged before it: only that one's own
+    // flush can have failed after its reply.
+    let mut at_risk = Vec::new();
     // Write until refused for 7 s without a break: longer than the retry of a
     // failed rewrite, so the dataset itself no longer fits.
     while refused_since.is_none_or(|t| t.elapsed() < Duration::from_secs(7)) {
@@ -138,7 +140,7 @@ fn refuses_writes(shards: usize) {
         assert!(not_logged(&reply), "{reply}");
         if refused_since.is_none() {
             refused_since = Some(Instant::now());
-            faults += 1;
+            at_risk.extend(acked.last().cloned());
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -151,6 +153,19 @@ fn refuses_writes(shards: usize) {
         let reply = c.send(cmd);
         assert!(reply.starts_with("-MISCONF"), "{cmd:?}: {reply}");
     }
+    // Neither a transaction nor a script gets around it.
+    for cmd in [&["MULTI"][..], &["GET", "k0"], &["SET", "{k0}after", "v"]] {
+        let reply = c.send(cmd);
+        assert!(reply.starts_with('+'), "{cmd:?}: {reply}");
+    }
+    let reply = c.send(&["EXEC"]);
+    assert!(reply.starts_with("-EXECABORT"), "{reply}");
+    let set = "return redis.call('SET', KEYS[1], 'v')";
+    let reply = c.send(&["EVAL", set, "1", "{k0}after"]);
+    assert!(reply.contains("MISCONF"), "{reply}");
+    assert!(c.send(&["EXISTS", "{k0}after"]).starts_with(":0"));
+    let get = "return redis.call('GET', KEYS[1])";
+    assert!(c.send(&["EVAL", get, "1", "k0"]).contains(&first));
     assert!(c.send(&["GET", "k0"]).contains(&first), "reads must answer");
     let info = c.send(&["INFO", "persistence"]);
     assert!(info.contains("aof_last_write_status:err"), "{info}");
@@ -161,7 +176,7 @@ fn refuses_writes(shards: usize) {
         .filter(|k| !c.send(&["EXISTS", k]).starts_with(":1"))
         .collect();
     assert!(
-        missing.len() <= faults,
+        missing.iter().all(|k| at_risk.contains(k)),
         "{} of {} acknowledged writes lost: {missing:?}",
         missing.len(),
         acked.len()

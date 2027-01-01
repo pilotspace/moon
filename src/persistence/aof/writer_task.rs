@@ -638,6 +638,7 @@ pub async fn aof_writer_task(
                         // moon#1314: a committed generation starts clean; an aborted
                         // fold leaves the old one as it was, or torn by its drains.
                         write_error = last_db.is_torn();
+                        lane.rewrite_ended(write_error);
                         publish_rewrite_outcome(outcome != FoldOutcome::Aborted);
                         crate::command::persistence::AOF_REWRITE_IN_PROGRESS
                             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -698,6 +699,7 @@ pub async fn aof_writer_task(
                         // moon#1314: a committed generation starts clean; an aborted
                         // fold leaves the old one as it was, or torn by its drains.
                         write_error = last_db.is_torn();
+                        lane.rewrite_ended(write_error);
                         publish_rewrite_outcome(outcome != FoldOutcome::Aborted);
                         crate::command::persistence::AOF_REWRITE_IN_PROGRESS
                             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1002,6 +1004,7 @@ pub async fn aof_writer_task(
                                 // moon#1314: a committed generation starts clean; an aborted
                                 // fold leaves the old one as it was, or torn by its drains.
                                 write_error = last_db.is_torn();
+                                lane.rewrite_ended(write_error);
                                 writer = aof_buf_writer(tokio::fs::File::from_std(sf));
                             }
                             crate::command::persistence::AOF_REWRITE_IN_PROGRESS
@@ -1076,6 +1079,7 @@ pub async fn aof_writer_task(
                             // moon#1314: a committed generation starts clean; an aborted
                             // fold leaves the old one as it was, or torn by its drains.
                             write_error = last_db.is_torn();
+                            lane.rewrite_ended(write_error);
                             // Released only after the drain (moon#1158): a
                             // rewrite dispatched earlier would be consumed by
                             // it and lost, leaving the flag set forever.
@@ -1651,6 +1655,7 @@ pub async fn per_shard_aof_writer_task(
                                         // moon#1314: a committed generation starts clean; an aborted
                                         // fold leaves the old one as it was, or torn by its drains.
                                         write_error = last_db.is_torn();
+                                        lane.rewrite_ended(write_error);
                                         writer = aof_buf_writer(tokio::fs::File::from_std(sf));
                                     }
                                 }
@@ -2108,6 +2113,7 @@ pub async fn per_shard_aof_writer_task(
                         // moon#1314: a committed generation starts clean; an aborted
                         // fold leaves the old one as it was, or torn by its drains.
                         write_error = last_db.is_torn();
+                        lane.rewrite_ended(write_error);
                         // EverySec post-fold drain+fsync: the fold runs synchronously
                         // and does NOT move the everysec deadline. Appends that arrived during
                         // the fold queue in the bounded AOF channel; they land on the NEW

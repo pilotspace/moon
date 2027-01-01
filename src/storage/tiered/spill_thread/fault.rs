@@ -25,6 +25,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Where the spill thread may be made to panic.
@@ -54,6 +56,13 @@ enum Source {
     /// Panic at `point` the next `left` times it is reached (unit tests).
     #[cfg_attr(not(test), allow(dead_code))]
     Times { point: PanicPoint, left: AtomicU32 },
+    /// At `point`, wait for the test's [`PanicPlan::release`], then panic.
+    #[cfg(test)]
+    Gated {
+        point: PanicPoint,
+        waiting: AtomicBool,
+        release: AtomicBool,
+    },
 }
 
 /// A panic-injection plan. See the module doc.
@@ -90,6 +99,32 @@ impl PanicPlan {
         })
     }
 
+    /// Panic at `point` every time, but only once [`Self::release`]d.
+    #[cfg(test)]
+    pub(crate) fn gated(point: PanicPoint) -> Arc<Self> {
+        Arc::new(PanicPlan {
+            source: Source::Gated {
+                point,
+                waiting: AtomicBool::new(false),
+                release: AtomicBool::new(false),
+            },
+        })
+    }
+
+    /// Whether a thread stands at a gated point; lets it panic if so.
+    #[cfg(test)]
+    pub(crate) fn release(&self) -> bool {
+        match &self.source {
+            Source::Gated {
+                waiting, release, ..
+            } if waiting.swap(false, Ordering::AcqRel) => {
+                release.store(true, Ordering::Release);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Panic now if the plan says so at `point`.
     pub(crate) fn check(&self, point: PanicPoint) {
         let fire = match &self.source {
@@ -98,6 +133,23 @@ impl PanicPlan {
                     && left
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                         .is_ok()
+            }
+            #[cfg(test)]
+            Source::Gated {
+                point: p,
+                waiting,
+                release,
+            } => {
+                if *p != point {
+                    return;
+                }
+                waiting.store(true, Ordering::Release);
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !release.swap(false, Ordering::AcqRel) {
+                    assert!(std::time::Instant::now() < end, "never released");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                true
             }
             Source::File(path) => {
                 let Ok(content) = std::fs::read_to_string(path) else {

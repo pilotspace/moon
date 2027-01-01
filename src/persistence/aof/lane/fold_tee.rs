@@ -33,6 +33,10 @@
 //! `end_fold` to the next hand-over, the lane is held: replies wait for the
 //! writer, as they do at boot.
 //!
+//! A failed write to the new incr is a write fault like any other (moon#1314):
+//! later writes are refused. Before the commit it also abandons the fold;
+//! after it, the writer finds the stream torn and a further rewrite heals it.
+//!
 //! The kept records are bounded ([`MAX_RETAINED_BYTES`]). Past the bound the
 //! fold is abandoned and the old incr, which has every record, stays current.
 //! Before, records past the same bound were dropped.
@@ -145,18 +149,20 @@ impl FoldTee {
 
     /// Write what the new incr still lacks. A failure is the fold's problem
     /// until the flip and the writer's after it ([`AofLane::end_fold`]).
-    pub(super) fn flush(&mut self) {
+    /// `false`: this write failed.
+    pub(super) fn flush(&mut self) -> bool {
         let Some(new) = self.new.as_mut() else {
-            return;
+            return true;
         };
         if new.buf.is_empty() || self.failed {
-            return;
+            return true;
         }
         if let Err(e) = write_all(&mut new.file, &new.buf) {
             error!("AOF rewrite: writing to the new generation failed: {e}");
             self.failed = true;
         }
         new.buf.clear();
+        !self.failed
     }
 }
 
@@ -216,6 +222,7 @@ impl FoldStream<'_> {
             }
             .into()
         };
+        lane.new_incr_failed.store(false, Ordering::Release);
         let mut dup = Some(file.try_clone().map_err(io)?);
         let mut direct = DirectCtx {
             rec: std::mem::take(ctx),
@@ -337,6 +344,12 @@ impl FoldStream<'_> {
         // What `defers_sync` put off: no reply waits for it any more.
         sync_gate_for_test();
         file.sync_data().map_err(io)
+    }
+
+    /// Set once a write to the new incr failed: whoever commits the new
+    /// generation checks it first.
+    pub(crate) fn new_incr_failed(&self) -> Arc<AtomicBool> {
+        self.lane.new_incr_failed.clone()
     }
 
     /// Bring the new incr up to date and keep it so (see the module doc).
@@ -569,8 +582,12 @@ mod tests {
                     buf: Vec::new(),
                 });
             }
+            assert!(!f.stream().new_incr_failed().load(Ordering::Acquire));
             f.write(NEW, b"<dual>");
             assert!(Fold::read(&f.old).contains("<dual>"));
+            // Refused from here on, and not committed if it was not yet.
+            assert!(f.lane.fault.is_set());
+            assert!(f.stream().new_incr_failed().load(Ordering::Acquire));
             f.lane.end_fold(&mut f.ctx, committed);
             assert_eq!(f.ctx.is_torn(), committed);
         }

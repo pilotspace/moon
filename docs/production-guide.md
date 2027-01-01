@@ -408,7 +408,8 @@ log. Between the rewrite request and the snapshot, replies wait for the writer.
 `tests/aof_kill_during_rewrite_1266.rs` kills the server at points spread over a
 rewrite (`--shards` 1 and 4) and checks every counter. A fold that sees more
 than 256 MB of new writes before its base is written is abandoned (the old log
-is complete) and retried. The old generation is not fsynced while the writer is
+is complete); automatic rewrites try again when the log has grown enough, a
+manual `BGREWRITEAOF` has to be issued again. The old generation is not fsynced while the writer is
 busy with the fold, so a **power loss** inside a rewrite can lose the writes
 since it began.
 

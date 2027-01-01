@@ -252,3 +252,17 @@ fn without_a_ledger_admission_memory_is_estimated_memory() {
     assert_eq!(admission_memory(&db), db.estimated_memory());
     assert_eq!(cold_ledger_bytes(&db), 0);
 }
+
+/// A refused write earns no drop: switching the policy later must not delete
+/// keys for writes that never happened.
+#[test]
+fn refused_writes_leave_no_drop_credit() {
+    let mut db = db_with_keys(8, 64);
+    let cfg = config(db.estimated_memory() * 4, "noeviction");
+    let budget = run_budget(&cfg, 0);
+    add_ledger(&mut db, budget + 1);
+    for _ in 0..3 {
+        assert!(evict_to_budget(&mut db, &cfg, EvictionRun::plain()).is_err());
+    }
+    assert_eq!(db.cold_index.as_ref().map(|ci| ci.drop_credit), Some(0));
+}

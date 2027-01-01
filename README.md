@@ -295,7 +295,8 @@ classic gaps too:
   with SIGKILL during a rewrite (`tests/aof_kill_during_rewrite_1266.rs`): 0
   lost. See "What a process crash can lose under `everysec`" in
   [docs/production-guide.md](docs/production-guide.md). An OS crash or power
-  loss can still lose up to ~1 s; use `appendfsync always` for zero
+  loss can still lose up to ~1 s, or every write since a running rewrite began;
+  use `appendfsync always` for zero
   acknowledged-write loss against those.
 - **Vector time-to-index-green** (bulk load → searchable at target recall)
   beats Qdrant **1.6–2.3×** on GCE with the parallel HNSW build. Measured

@@ -163,6 +163,26 @@ pub fn stall_refusal(cmd: &[u8], sources: StallSources) -> Option<&'static [u8]>
     None
 }
 
+/// What an `EXEC` whose body writes owes its client while an AOF write fault is
+/// active (moon#1314), or `None` to run the body. The queued commands passed no
+/// gate, and the fault may be younger than the queue. redis's reply.
+#[must_use]
+pub fn exec_fault_refusal(queue: &[crate::protocol::Frame]) -> Option<crate::protocol::Frame> {
+    if !crate::persistence::aof::aof_write_fault_active() {
+        return None;
+    }
+    queue
+        .iter()
+        .filter_map(crate::server::conn::util::extract_command)
+        .any(|(cmd, _)| crate::command::metadata::is_write(cmd))
+        .then(|| {
+            crate::protocol::Frame::Error(bytes::Bytes::from_static(
+                b"EXECABORT Transaction discarded because of: MISCONF Errors writing to the \
+AOF file: writes are refused until an AOF rewrite succeeds; check the disk and the server log",
+            ))
+        })
+}
+
 /// A write refused because the AOF cannot be appended to (moon#1314). The
 /// code and the leading text are redis's, so clients and alerts that match
 /// redis's `-MISCONF` work unchanged.
@@ -251,6 +271,30 @@ mod tests {
             "count == threshold must NOT stall"
         );
         update_segment_stall(0, 20);
+    }
+
+    /// moon#1314: only a body that writes is refused, and only under a fault.
+    #[test]
+    fn an_exec_that_writes_is_refused_under_an_aof_fault() {
+        use crate::persistence::aof::write_fault::FAULT_FOR_TEST;
+        use crate::protocol::Frame;
+        let cmd = |parts: &[&'static [u8]]| {
+            Frame::Array(
+                parts
+                    .iter()
+                    .map(|p| Frame::BulkString(bytes::Bytes::from_static(p)))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let read = [cmd(&[b"GET", b"k"])];
+        let write = [cmd(&[b"GET", b"k"]), cmd(&[b"SET", b"k", b"v"])];
+        assert!(exec_fault_refusal(&write).is_none());
+        FAULT_FOR_TEST.set(true);
+        assert!(exec_fault_refusal(&read).is_none());
+        let refused = exec_fault_refusal(&write);
+        FAULT_FOR_TEST.set(false);
+        assert!(matches!(refused, Some(Frame::Error(m)) if m.starts_with(b"EXECABORT")));
     }
 
     /// moon#1198: one shard's clean tick must not clear another shard's

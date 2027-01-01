@@ -1042,7 +1042,11 @@ pub fn evict_to_budget(
     if let Some(ci) = db.cold_index.as_mut() {
         if !over {
             ci.drop_credit = 0;
-        } else if admitting {
+        } else if admitting
+            && *parsed_policy
+                .get_or_insert_with(|| EvictionPolicy::from_str(&config.maxmemory_policy))
+                != EvictionPolicy::NoEviction
+        {
             ci.drop_credit = ci.drop_credit.saturating_add(1);
         }
     }

@@ -1051,6 +1051,7 @@ pub(crate) fn do_rewrite_per_shard(
     // Before this shard can be part of a committed generation.
     if let Some(stream) = stream {
         stream.replicate(&new_file)?;
+        coord.watch_new_incr(stream.new_incr_failed());
     }
 
     info!(

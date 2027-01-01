@@ -183,6 +183,10 @@ pub struct AofLane {
     held: AtomicBool,
     /// This writer's append failed and no rewrite healed it yet (moon#1314).
     fault: super::write_fault::WriteFault,
+    /// The running fold's new incr lacks a record a shard wrote: its
+    /// generation must not be committed. Shared with the per-shard rewrite's
+    /// coordinator, which commits for every shard ([`fold_tee`]).
+    new_incr_failed: Arc<AtomicBool>,
     /// Direct writes issued (tests).
     #[cfg(test)]
     writes: AtomicU64,
@@ -267,6 +271,7 @@ impl AofLane {
             holds,
             held: AtomicBool::new(false),
             fault: super::write_fault::WriteFault::default(),
+            new_incr_failed: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             writes: AtomicU64::new(0),
         })
@@ -455,21 +460,26 @@ impl AofLane {
 
     fn flush_locked(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
         let flushed = core.flush(write_all);
-        Self::flush_tee(core);
+        self.flush_tee(core);
         self.after_write(flushed);
     }
 
     fn flip_locked(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
         let flushed = core.flip(write_all);
-        Self::flush_tee(core);
+        self.flush_tee(core);
         self.after_write(flushed);
     }
 
-    /// The same records, to a running fold's new incr.
+    /// The same records, to a running fold's new incr. A failure is a write
+    /// fault at once, before any later reply: that generation may be current
+    /// already, or become so.
     #[inline]
-    fn flush_tee(core: &mut LaneCore<DirectCtx, std::fs::File>) {
-        if let Some(tee) = core.ctx_mut().and_then(|c| c.tee.as_mut()) {
-            tee.flush();
+    fn flush_tee(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
+        if let Some(tee) = core.ctx_mut().and_then(|c| c.tee.as_mut())
+            && !tee.flush()
+        {
+            self.new_incr_failed.store(true, Ordering::Release);
+            self.fault.set();
         }
     }
 
@@ -543,8 +553,23 @@ impl AofLane {
     pub(crate) fn publish_fault(&self, write_error: bool) {
         if write_error {
             self.fault.set();
-        } else if !self.core.lock().has_failed_write() {
-            self.fault.clear();
+        } else {
+            // Held across the clear: a producer's failed write sets the fault
+            // under this lock.
+            let core = self.core.lock();
+            if !core.has_failed_write() {
+                self.fault.clear();
+            }
+        }
+    }
+
+    /// A rewrite ended and the writer is still latched (`write_error`): the
+    /// fault may predate the rewrite, whose success the monitor takes for the
+    /// repair, so ask for another one.
+    pub(crate) fn rewrite_ended(&self, write_error: bool) {
+        if write_error {
+            self.fault.set();
+            super::auto_rewrite::request_rewrite();
         }
     }
 

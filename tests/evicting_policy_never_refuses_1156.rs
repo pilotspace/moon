@@ -153,7 +153,7 @@ fn reading_cold_keys_drops_none() {
         evicted(&mut c) - before
     );
     assert_eq!(evicted(&mut c), before, "reads evicted keys");
-    assert_eq!(missing as u64, before);
+    assert_eq!(missing as u64, 2 * before, "two passes over the keys");
 }
 
 #[test]

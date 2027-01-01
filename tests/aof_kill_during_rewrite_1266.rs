@@ -101,15 +101,17 @@ fn start_rewrite(c: &mut common::Conn) {
 }
 
 /// Each writer increments its counters round-robin until the server dies and
-/// returns the last acknowledged value of each.
-fn writer(port: u16, id: usize, mut seen: Vec<u64>) -> Vec<u64> {
+/// returns the last acknowledged value of each, and the one counter whose
+/// increment may have run unacknowledged.
+fn writer(port: u16, id: usize, mut seen: Vec<u64>) -> (Vec<u64>, usize) {
     let s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
     s.set_nodelay(true).expect("nodelay");
     let mut r = BufReader::new(s.try_clone().expect("clone"));
     let mut w = s;
     let mut line = String::new();
-    for i in 0.. {
-        let k = i % KEYS;
+    let mut k = KEYS - 1;
+    loop {
+        k = (k + 1) % KEYS;
         let key = format!("ctr:{id}:{k}");
         let cmd = format!("*2\r\n$4\r\nINCR\r\n${}\r\n{key}\r\n", key.len());
         line.clear();
@@ -124,7 +126,7 @@ fn writer(port: u16, id: usize, mut seen: Vec<u64>) -> Vec<u64> {
         };
         seen[k] = n;
     }
-    seen
+    (seen, k)
 }
 
 fn kill_during_rewrite(shards: usize) {
@@ -171,8 +173,11 @@ fn kill_during_rewrite(shards: usize) {
             }
         }
         server.kill_now();
+        let mut in_flight = Vec::new();
         for (seen, w) in acked.iter_mut().zip(writers) {
-            *seen = w.join().expect("writer");
+            let (acked, k) = w.join().expect("writer");
+            *seen = acked;
+            in_flight.push(k);
         }
         common::wait_for_port_down(port);
         (server, port) =
@@ -187,7 +192,7 @@ fn kill_during_rewrite(shards: usize) {
                     .and_then(|v| v.trim().parse().ok())
                     .unwrap_or(0);
                 assert!(
-                    got == *n || got == *n + 1,
+                    got == *n || (k == in_flight[id] && got == *n + 1),
                     "killed at {percent:?} % of a {took:?} rewrite: ctr:{id}:{k} was \
                      acknowledged at {n}, and is {got} after the restart"
                 );

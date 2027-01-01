@@ -28,7 +28,11 @@ static FAULTED_WRITERS: AtomicUsize = AtomicUsize::new(0);
 /// Whether any AOF writer cannot append. One relaxed load (hot path).
 #[inline]
 pub fn aof_write_fault_active() -> bool {
-    FAULTED_WRITERS.load(Ordering::Relaxed) != 0
+    #[cfg(test)]
+    let active = FAULT_FOR_TEST.get();
+    #[cfg(not(test))]
+    let active = FAULTED_WRITERS.load(Ordering::Relaxed) != 0;
+    active
 }
 
 /// One writer's share of [`FAULTED_WRITERS`].
@@ -36,6 +40,11 @@ pub fn aof_write_fault_active() -> bool {
 pub(crate) struct WriteFault(AtomicBool);
 
 impl WriteFault {
+    #[cfg(test)]
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
     /// Count this writer as faulted and ask for the rewrite that heals it.
     pub(crate) fn set(&self) {
         if !self.0.swap(true, Ordering::AcqRel) {
@@ -50,6 +59,13 @@ impl WriteFault {
             FAULTED_WRITERS.fetch_sub(1, Ordering::AcqRel);
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests share one process: a fault one of them stages for its own
+    /// commands must not refuse another's writes.
+    pub(crate) static FAULT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Drop for WriteFault {
