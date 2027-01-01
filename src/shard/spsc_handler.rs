@@ -828,6 +828,7 @@ pub(crate) fn handle_shard_message_shared(
                             )
                         })
                     };
+                    crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
                     let _ = reply_tx.send(crate::shard::dispatch::ExecReply::plain(frame));
                     return;
                 }
@@ -2153,6 +2154,7 @@ pub(crate) fn handle_shard_message_shared(
                     )
                 })
             };
+            crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
             let _ = reply_tx.send(response);
         }
         #[cfg(feature = "graph")]

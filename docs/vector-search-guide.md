@@ -121,7 +121,7 @@ FT.CREATE idx ... VECTOR HNSW 8
 ## Commands
 
 ### FT.CREATE
-Create an index. HSET commands matching the prefix are indexed from then on, and hashes that already exist are indexed right away: a small data set before the next `FT.*` command answers, a larger one in the background. `FT.INFO` reports `indexing` as 1 until every shard is done; a search before that can miss documents.
+Create an index. HSET commands matching the prefix are indexed from then on, and hashes that already exist are indexed right away: a small data set before `FT.CREATE` answers, a larger one in the background. `FT.INFO` reports `indexing` as 1 until every shard is done; a search before that can miss documents.
 
 ### FT.SEARCH
 ```

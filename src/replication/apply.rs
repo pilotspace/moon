@@ -404,6 +404,7 @@ pub(crate) fn apply_local(
         if cmd.len() > 3 && cmd[..3].eq_ignore_ascii_case(b"FT.") {
             crate::shard::index_sync::before_ft_command(s, db_idx);
             let resp = apply_ft(s, cmd, args, db_idx);
+            crate::shard::index_backfill::first_slice(s);
             warn_on_error(cmd, &resp);
             return true;
         }

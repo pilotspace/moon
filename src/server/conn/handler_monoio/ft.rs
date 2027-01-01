@@ -169,6 +169,7 @@ pub(super) async fn try_handle_ft_command(
         };
         let args = plan.engine_args().unwrap_or(cmd_args);
         let handled = ft_command_inner(cmd, args, frame, conn, ctx, responses).await;
+        crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
         if handled && let Some(reply) = responses.pop() {
             responses.push(ft_reply::finish(plan, reply, conn, ctx).await);
         }

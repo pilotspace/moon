@@ -6,8 +6,8 @@
 //! search.
 //!
 //! The work is queued on the shard that owns the index and done in slices: a
-//! first, longer one before the next `FT.*` command runs there, so a small
-//! collection is complete by the time anyone can search it, then
+//! first, longer one behind `FT.CREATE` itself, so a small collection is
+//! complete before anyone can search or write to it, then
 //! [`TICK_BUDGET`] per event-loop tick. Meanwhile writes index their own keys
 //! as always, and `FT.INFO` reports `indexing`.
 //!
@@ -84,9 +84,13 @@ pub(crate) fn is_indexing(index: &[u8], db_index: u8) -> bool {
     })
 }
 
-/// Give every new walk its first slice. Call before an `FT.*` command runs on
-/// this shard, holding no database guard.
-pub(crate) fn before_ft_command(s: &mut ShardSlice) {
+/// Give every new walk its first slice, if there is one. Call right behind an
+/// `FT.*` command on this shard, holding no database guard: what the walk
+/// finishes here, no later write can meet half done. [`index_sync`] calls it
+/// ahead of the next one too, for an index made inside a transaction.
+///
+/// [`index_sync`]: crate::shard::index_sync
+pub(crate) fn first_slice(s: &mut ShardSlice) {
     if JOBS.with_borrow(|jobs| jobs.iter().any(|j| !j.started)) {
         advance(s, FIRST_BUDGET);
         // One long slice per walk, not one per command.
