@@ -249,3 +249,93 @@ fn an_expired_field_leaves_the_indexes() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A document gets its first vector after its other fields, or again after
+/// `HDEL`. Also with a schema that declares only the vector: KNN prefilters
+/// read undeclared fields too.
+#[test]
+fn a_vector_written_last_is_found_through_every_prefilter() {
+    for shards in [1usize, 4] {
+        let dir = common::unique_test_dir(&format!("ft-late-vec-s{shards}"));
+        let (guard, mut c) = spawn(&dir, shards);
+        create_index(&mut c);
+        let r = c.send(&[
+            "FT.CREATE",
+            "bare",
+            "ON",
+            "HASH",
+            "PREFIX",
+            "1",
+            "d:",
+            "SCHEMA",
+            "vec",
+            "VECTOR",
+            "HNSW",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "4",
+            "DISTANCE_METRIC",
+            "L2",
+        ]);
+        assert!(r.starts_with("+OK"), "FT.CREATE bare: {r:?}");
+        let fields = [
+            "body",
+            "common words",
+            "title",
+            "hello",
+            "tag",
+            "t",
+            "n",
+            "7",
+        ];
+        for copy in ["a", "b", "c"] {
+            let late = format!("d:late-{copy}");
+            c.send(&[&["HSET", late.as_str()][..], &fields[..]].concat());
+            assert_found(&mut c, &late, &["vec"], "no vector yet");
+            assert_eq!(c.send(&["HSET", &late, "vec", VEC]), ":1\r\n");
+
+            // The later command also changes one of the earlier fields.
+            let moved = format!("d:moved-{copy}");
+            c.send(&[&["HSET", moved.as_str()][..], &fields[..]].concat());
+            c.send(&["HSET", &moved, "vec", VEC, "n", "8"]);
+
+            let again = format!("d:again-{copy}");
+            c.send(&[&["HSET", again.as_str()][..], &fields[..], &["vec", VEC]].concat());
+            c.send(&["HDEL", &again, "vec", "tag"]);
+            c.send(&["HSET", &again, "vec", VEC]);
+
+            // The key is gone before anything searched for it.
+            let gone = format!("d:gone-{copy}");
+            c.send(&[&["HSET", gone.as_str()][..], &fields[..]].concat());
+            c.send(&["HSET", &gone, "vec", VEC]);
+            c.send(&["DEL", &gone]);
+
+            let ctx = format!("shards={shards} {copy}");
+            assert_found(&mut c, &late, &[], &ctx);
+            assert_found(&mut c, &moved, &["n"], &ctx);
+            assert_found(&mut c, &again, &["tag"], &ctx);
+            for (query, _) in QUERIES {
+                assert!(!hits(&mut c, query).contains(&gone), "{ctx}: {query}");
+            }
+        }
+        let r = c.send(&[
+            "FT.SEARCH",
+            "bare",
+            "@tag:{t}=>[KNN 99 @vec $q]",
+            "LIMIT",
+            "0",
+            "99",
+            "PARAMS",
+            "2",
+            "q",
+            VEC,
+        ]);
+        let found = r.split("\r\n").filter(|l| l.starts_with("d:")).count();
+        assert_eq!(found, 6, "shards={shards}: late and moved: {r:?}");
+        drop(c);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

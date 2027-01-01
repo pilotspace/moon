@@ -399,6 +399,17 @@ impl PayloadIndex {
         self.text_indexes.remove_field(field, internal_id);
     }
 
+    /// Whether `internal_id` has a value of any kind in `field`.
+    pub fn holds(&self, field: &[u8], internal_id: u32) -> bool {
+        let stored = self
+            .doc_values
+            .get(&internal_id)
+            .is_some_and(|doc| doc.contains_key(field));
+        #[cfg(feature = "text-index")]
+        let stored = stored || self.text_indexes.holds(field, internal_id);
+        stored
+    }
+
     /// Give document version `to` the values version `from` holds in every
     /// field except those `rewritten` names.
     ///

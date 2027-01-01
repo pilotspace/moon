@@ -163,6 +163,13 @@ mod text_index_impl {
             }
         }
 
+        /// Whether `doc` carries terms in `field`.
+        pub fn holds(&self, field: &[u8], doc: u32) -> bool {
+            self.indexes
+                .get(field)
+                .is_some_and(|f| f.docs.contains_key(&doc))
+        }
+
         /// Give `to` the terms `from` carries in every field `keep` accepts.
         pub fn carry_over(&mut self, from: u32, to: u32, keep: impl Fn(&[u8]) -> bool) {
             for (field, field_idx) in &mut self.indexes {

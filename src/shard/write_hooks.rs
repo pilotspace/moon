@@ -248,7 +248,7 @@ pub(crate) fn reindex_key_from_keyspace(
 /// `key f1 v1 f2 v2 …` for a live hash — the argument shape the `HSET`
 /// auto-indexer reads — or `None` when `key` holds no live hash. Fields whose
 /// own TTL has passed are left out.
-fn hash_as_hset_args(db: &crate::storage::Database, key: &[u8]) -> Option<Vec<Frame>> {
+pub(crate) fn hash_as_hset_args(db: &crate::storage::Database, key: &[u8]) -> Option<Vec<Frame>> {
     use crate::storage::compact_value::RedisValueRef;
     let now_ms = db.now_ms();
     let entry = db.peek_if_alive(key, now_ms)?;

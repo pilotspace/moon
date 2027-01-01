@@ -3595,6 +3595,7 @@ fn auto_index_hset_inner(
     // HSET, shared between the vector payload index and the BM25 text plane.
     // Whichever consumer reaches a value first analyzes it; the other reads.
     let mut analysis = crate::text::analyzer::AnalysisCache::new();
+    let mut first_vector = false;
 
     for idx_name in matching_names {
         let idx = match vector_store.get_index_mut(&idx_name) {
@@ -3618,6 +3619,7 @@ fn auto_index_hset_inner(
             }
 
             if field_idx == 0 {
+                first_vector |= !whole && !idx.key_hash_to_global_id.contains_key(&key_hash);
                 // Default field: use existing top-level segments
                 handle_vector_insert(
                     idx,
@@ -3674,6 +3676,11 @@ fn auto_index_hset_inner(
                 update_metadata_only(idx, args, &source_field, global_id, &mut analysis);
             }
         }
+    }
+
+    // Armed means `index_sync` runs in this process and will read it back.
+    if first_vector && crate::storage::db::index_journal_armed() {
+        vector_store.note_first_vector(db_index, key);
     }
 
     // TEXT field indexing: use pre-computed text_matching from guard.
@@ -3950,6 +3957,44 @@ fn update_metadata_only(
             }
         }
         j += 2;
+    }
+}
+
+/// Give `key`'s vectors the prefilter values of the fields in `args` (the
+/// whole hash) that the payload index holds nothing for: they were written
+/// before the document had a vector.
+pub(crate) fn fill_missing_payload(
+    vector_store: &mut VectorStore,
+    key: &[u8],
+    args: &[crate::protocol::Frame],
+    db_index: u8,
+) {
+    let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+    let mut analysis = crate::text::analyzer::AnalysisCache::new();
+    for idx_name in vector_store.find_matching_index_names_for_db(key, db_index) {
+        let Some(idx) = vector_store.get_index_mut(&idx_name) else {
+            continue;
+        };
+        let Some(&global_id) = idx.key_hash_to_global_id.get(&key_hash) else {
+            continue;
+        };
+        for pair in args.get(1..).unwrap_or_default().chunks_exact(2) {
+            if let [
+                crate::protocol::Frame::BulkString(name),
+                crate::protocol::Frame::BulkString(value),
+            ] = pair
+                && !name.eq_ignore_ascii_case(&idx.meta.source_field)
+                && !idx.payload_index.holds(name, global_id)
+            {
+                index_payload_field(
+                    &mut idx.payload_index,
+                    name,
+                    value,
+                    global_id,
+                    &mut analysis,
+                );
+            }
+        }
     }
 }
 

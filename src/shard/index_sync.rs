@@ -15,10 +15,16 @@
 //!   accumulate records.
 //!
 //! Each record is checked against the keyspace first: see [`settle`].
+//!
+//! The same points complete documents that got their first vector after their
+//! other fields: see [`fill_first_vectors`].
 
 use crate::protocol::Frame;
 use crate::shard::slice::ShardSlice;
-use crate::shard::write_hooks::{HookKind, hook_kind, reindex_key_from_keyspace};
+use crate::shard::spsc_handler::fill_missing_payload;
+use crate::shard::write_hooks::{
+    HookKind, hash_as_hset_args, hook_kind, reindex_key_from_keyspace,
+};
 use crate::storage::db::{arm_index_journal, take_recorded_here};
 use crate::storage::entry::current_time_ms;
 
@@ -76,6 +82,36 @@ fn settle(s: &mut ShardSlice, key: &[u8], db_index: usize, now_ms: u64) {
     }
 }
 
+/// Complete documents whose first vector arrived after other fields: KNN
+/// prefilters look a field up under the vector's id, and the `HSET` that made
+/// the vector only carried its own fields.
+fn fill_first_vectors(s: &mut ShardSlice, budget: Option<std::time::Duration>) {
+    if !s.vector_store.has_first_vectors() {
+        return;
+    }
+    let databases = std::sync::Arc::clone(&s.databases);
+    let pending = s.vector_store.take_first_vectors();
+    let floor = pending.len() / 4;
+    let started = std::time::Instant::now();
+    let mut pending = pending.into_iter().enumerate();
+    for (i, (db_index, key)) in pending.by_ref() {
+        let key = key.as_bytes();
+        // A key gone since is settled as a removal.
+        let args = hash_as_hset_args(&databases.read(db_index as usize), key);
+        if let Some(args) = args {
+            fill_missing_payload(&mut s.vector_store, key, &args, db_index);
+        }
+        if i >= floor
+            && i % TICK_CHUNK == 0
+            && budget.is_some_and(|limit| started.elapsed() >= limit)
+        {
+            break;
+        }
+    }
+    s.vector_store
+        .restore_first_vectors(pending.map(|(_, doc)| doc));
+}
+
 /// Apply every outstanding removal of database `db_index`. Call before an
 /// `FT.*` command runs on this shard; the caller holds no database guard.
 pub(crate) fn before_ft_command(s: &mut ShardSlice, db_index: usize) {
@@ -83,6 +119,7 @@ pub(crate) fn before_ft_command(s: &mut ShardSlice, db_index: usize) {
     if db_index >= s.databases.db_count() {
         return;
     }
+    fill_first_vectors(s, None);
     let now_ms = current_time_ms();
     // The shared guard first: a search that has nothing to settle must not
     // turn another shard's fast-path read away.
@@ -153,6 +190,7 @@ pub(crate) fn run_tick() {
         return;
     }
     crate::shard::slice::with_shard(|s| {
+        fill_first_vectors(s, Some(TICK_BUDGET));
         let now_ms = current_time_ms();
         let indexed = !s.vector_store.is_empty() || s.text_store.index_count() != 0;
         for db_index in 0..s.databases.db_count() {

@@ -479,7 +479,8 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 - **Changing some fields of an indexed hash no longer disturbs the others.** `HSET` of any field, declared or not, took the document out of full-text search for every `TEXT` field the command did not name, until those fields were written again or the server restarted.
   - `HSET` of the vector alone also lost the `TAG`, `NUMERIC` and `TEXT` values that `<prefilter>=>[KNN …]` reads.
   - A field removed by `HDEL`, `HGETDEL` or a field TTL now leaves the indexes. It stayed searchable, as text, tag, number and KNN prefilter.
-  - Not covered: `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` do not update the indexes. A vector written in a later command than the document's other fields is not found through a KNN prefilter until those fields are written again.
+  - A vector written in a later command than the document's other fields, or written again after `HDEL`, is now found through a KNN prefilter on those fields.
+  - Not covered: `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` do not update the indexes.
 - **KNN `FT.SEARCH` answers the same at every shard count** (moon#1239). At `--shards > 1` the scatter ignored `LIMIT`, searched the default vector field whatever `@field` named, ignored `RANGE` and `SESSION`, and folded a shard's error (unknown index, unknown field, wrong dimension) into an empty or partial page. All of them now answer the bytes `--shards 1` answers.
   - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
   - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
