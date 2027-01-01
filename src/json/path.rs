@@ -1,9 +1,10 @@
 //! JSONPath, as RedisJSON reads it: `$`-rooted paths that select any number of
 //! values, and the older `.a.b` / `a[0]` form that names one.
 //!
-//! Selecting is linear in the document for every step: each `..` visits a
-//! value at most once however many ways lead to it, and a filter may only look
-//! at a fixed place under the element it tests.
+//! No step selects a value twice, so a result never outgrows the document
+//! however long the path is. Redis repeats a value that a path names twice
+//! (`$[0,0]`), and can be made to double its work with every such step. A
+//! filter may only look at a fixed place under the element it tests.
 
 use serde_json::Value;
 
@@ -135,7 +136,7 @@ impl Path {
         self.segments.is_empty()
     }
 
-    /// Every value the path selects, in document order.
+    /// Every value the path selects, once.
     #[must_use]
     pub fn select<'a>(&self, root: &'a Value) -> Vec<Node<'a>> {
         let mut nodes = vec![Node {
@@ -150,9 +151,29 @@ impl Path {
             for node in &nodes {
                 segment.selector.apply(node, &mut next);
             }
+            if segment.selector.may_repeat() {
+                let mut seen = std::collections::HashSet::new();
+                next.retain(|n| seen.insert(std::ptr::from_ref(n.value)));
+            }
             nodes = next;
         }
         nodes
+    }
+
+    /// Where the path leads in `root`, sorted, leaving out what lies inside
+    /// another result.
+    #[must_use]
+    pub fn places(&self, root: &Value) -> Vec<Vec<Step>> {
+        let mut all: Vec<Vec<Step>> = self.select(root).into_iter().map(|n| n.steps).collect();
+        all.sort_unstable();
+        let mut kept: Vec<Vec<Step>> = Vec::with_capacity(all.len());
+        for steps in all {
+            // Sorted, so a value comes right after the one that contains it.
+            if !kept.last().is_some_and(|outer| steps.starts_with(outer)) {
+                kept.push(steps);
+            }
+        }
+        kept
     }
 
     /// The first value the path selects.
@@ -219,13 +240,45 @@ pub fn resolve_mut<'a>(root: &'a mut Value, steps: &[Step]) -> Option<&'a mut Va
     })
 }
 
-/// Take the value at `steps` out of its container.
-pub fn remove(root: &mut Value, steps: &[Step]) -> Option<Value> {
-    let (last, parent) = steps.split_last()?;
-    match (resolve_mut(root, parent)?, last) {
-        (Value::Object(map), Step::Key(k)) => map.shift_remove(k),
-        (Value::Array(items), Step::Index(i)) if *i < items.len() => Some(items.remove(*i)),
-        _ => None,
+/// Take the values at `places`, as [`Path::places`] gives them, out of their
+/// containers. One pass over each container that changes:
+/// taking members out one at a time moves all that follow, every time.
+pub fn remove_all(root: &mut Value, places: &[Vec<Step>]) {
+    remove_below(root, places, 0);
+}
+
+/// [`remove_all`] for places that share their first `depth` steps, which lead
+/// to `at`.
+fn remove_below(at: &mut Value, places: &[Vec<Step>], depth: usize) {
+    // One group for each child that goes or has something inside it that does.
+    let groups: Vec<&[Vec<Step>]> = places
+        .chunk_by(|a, b| a.get(depth) == b.get(depth))
+        .collect();
+    let step_of = |group: &&[Vec<Step>]| group.first().and_then(|steps| steps.get(depth)).cloned();
+    let steps: Vec<Option<Step>> = groups.iter().map(step_of).collect();
+    let keep = |step: Step, child: &mut Value| {
+        let Ok(i) = steps.binary_search(&Some(step)) else {
+            return true;
+        };
+        match groups.get(i) {
+            Some([only]) if only.len() == depth + 1 => false,
+            Some(group) => {
+                remove_below(child, group, depth + 1);
+                true
+            }
+            None => true,
+        }
+    };
+    match at {
+        Value::Object(map) => map.retain(|k, v| keep(Step::Key(k.clone()), v)),
+        Value::Array(items) => {
+            let mut i = 0;
+            items.retain_mut(|v| {
+                i += 1;
+                keep(Step::Index(i - 1), v)
+            });
+        }
+        _ => {}
     }
 }
 
@@ -258,7 +311,8 @@ fn with_descendants(nodes: Vec<Node<'_>>) -> Vec<Node<'_>> {
     out
 }
 
-/// Array element `i`, counted from the end when negative.
+/// Array element `i`, counted from the end when negative. As in Redis, a
+/// negative position before the start means the first element.
 fn element(value: &Value, i: i64) -> Option<&Value> {
     let items = value.as_array()?;
     items.get(position(i, items.len())?)
@@ -266,12 +320,25 @@ fn element(value: &Value, i: i64) -> Option<&Value> {
 
 fn position(i: i64, len: usize) -> Option<usize> {
     let len = i64::try_from(len).ok()?;
-    usize::try_from(if i < 0 { i.checked_add(len)? } else { i })
-        .ok()
-        .filter(|&i| (i as i64) < len)
+    usize::try_from(if i < 0 {
+        i.saturating_add(len).max(0)
+    } else {
+        i
+    })
+    .ok()
+    .filter(|&i| (i as i64) < len)
 }
 
 impl Selector {
+    /// Whether one value can be selected in more than one way.
+    fn may_repeat(&self) -> bool {
+        match self {
+            Self::Keys(keys) => keys.len() > 1,
+            Self::Indexes(list) => list.len() > 1,
+            _ => false,
+        }
+    }
+
     fn apply<'a>(&self, node: &Node<'a>, out: &mut Vec<Node<'a>>) {
         let mut push = |value: &'a Value, step: Step| {
             let mut steps = Vec::with_capacity(node.steps.len() + 1);
@@ -360,7 +427,8 @@ impl Filter {
             Self::Exists(steps) => walk_fixed(element, steps).is_some(),
             Self::Compare(a, cmp, b) => match (a.value(element), b.value(element)) {
                 (Some(a), Some(b)) => cmp.holds(a, b),
-                _ => false,
+                // What is missing differs from everything, as in Redis.
+                _ => *cmp == Cmp::Ne,
             },
         }
     }
@@ -730,6 +798,12 @@ mod tests {
             ("$.b[-2:]", json!([2.5, {"a": "x", "é k": null}])),
             ("$.b[5:9]", json!([])),
             ("$.b[0,2,9].a", json!(["x"])),
+            ("$.b[-9]", json!([1])),
+            ("$.b[-9,0,0]", json!([1])),
+            ("$['a','a']", json!([1])),
+            ("$.b[?(@.a != 'x')]", json!([1, 2.5])),
+            ("$.b[?(@.zz != @.yy && @ == 1)]", json!([1])),
+            ("$.b[?(@.zz == @.yy)]", json!([])),
             ("$.n.*", json!([[3]])),
             ("$.n.a.b", json!([])),
             ("$.b[?(@>1)]", json!([2.5])),
@@ -776,6 +850,42 @@ mod tests {
         }
         assert!(Path::parse(&"$.a".repeat(5000)).is_err());
         assert!(Path::parse(&format!("$[?{}@", "(".repeat(100))).is_err());
+    }
+
+    #[test]
+    fn removing_takes_exactly_what_was_selected() {
+        let d = json!({"a": [0, {"x": 1, "y": 2}, 2, [3, 4]], "b": {"x": 5}, "c": 6});
+        for (path, want) in [
+            (
+                "$.a[0,2]",
+                json!({"a": [{"x": 1, "y": 2}, [3, 4]], "b": {"x": 5}, "c": 6}),
+            ),
+            (
+                "$..x",
+                json!({"a": [0, {"y": 2}, 2, [3, 4]], "b": {}, "c": 6}),
+            ),
+            (
+                "$..[0]",
+                json!({"a": [{"x": 1, "y": 2}, 2, [4]], "b": {"x": 5}, "c": 6}),
+            ),
+            ("$.*", json!({})),
+            ("$.no", d.clone()),
+        ] {
+            let mut doc = d.clone();
+            let places = Path::parse(path).unwrap().places(&d);
+            remove_all(&mut doc, &places);
+            assert_eq!(doc, want, "{path}");
+        }
+    }
+
+    #[test]
+    fn repeated_steps_do_not_multiply() {
+        let mut d = json!(1);
+        for _ in 0..100 {
+            d = json!([d]);
+        }
+        let path = format!("${}", "[0,0]".repeat(100));
+        assert_eq!(all(&d, &path), json!([1]));
     }
 
     #[test]

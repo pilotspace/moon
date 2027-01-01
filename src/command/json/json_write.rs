@@ -1,11 +1,13 @@
 //! `JSON.*` commands that change a document.
 
 use bytes::Bytes;
+use indexmap::IndexMap;
+use indexmap::map::Entry;
 use serde_json::{Number, Value};
 
 use super::{
     NO_KEY, Reply, SYNTAX, arg, err, holds_document, integer_arg, load, parse_value, path_arg,
-    path_or_root, store,
+    path_or_root, store, store_text, stored_text,
 };
 use crate::command::helpers::err_wrong_args;
 use crate::json::path::{self, Path, Step};
@@ -18,21 +20,6 @@ const NOT_ARRAY: &[u8] = b"ERR Path does not exist or not an array";
 
 fn ok() -> Frame {
     Frame::SimpleString(Bytes::from_static(b"OK"))
-}
-
-/// Where `path` leads in `doc`, leaving out what lies inside another result.
-fn targets(path: &Path, doc: &Value) -> Vec<Vec<Step>> {
-    let mut all: Vec<Vec<Step>> = path.select(doc).into_iter().map(|n| n.steps).collect();
-    all.sort_unstable();
-    all.dedup();
-    let mut kept: Vec<Vec<Step>> = Vec::with_capacity(all.len());
-    for steps in all {
-        // Sorted, so a value comes right after the one that contains it.
-        if !kept.last().is_some_and(|outer| steps.starts_with(outer)) {
-            kept.push(steps);
-        }
-    }
-    kept
 }
 
 /// Put `value` where `path` leads to nothing yet: a new member of an object.
@@ -65,7 +52,7 @@ fn put(doc: &mut Value, path: &Path, value: Value) -> Reply<bool> {
         *doc = value;
         return Ok(true);
     }
-    let places = targets(path, doc);
+    let places = path.places(doc);
     if places.is_empty() {
         return add(doc, path, value);
     }
@@ -102,7 +89,7 @@ pub(super) fn set(db: &mut Database, args: &[Frame]) -> Reply {
         if (nx && exists) || (xx && !exists) {
             return Ok(Frame::Null);
         }
-        store(db, key, &value, "json.set");
+        store(db, key, &value, "json.set")?;
         return Ok(ok());
     }
     let Some(mut doc) = load(db, key)? else {
@@ -114,7 +101,7 @@ pub(super) fn set(db: &mut Database, args: &[Frame]) -> Reply {
     if !put(&mut doc, &path, value)? {
         return Ok(Frame::Null);
     }
-    store(db, key, &doc, "json.set");
+    store(db, key, &doc, "json.set")?;
     Ok(ok())
 }
 
@@ -146,14 +133,23 @@ pub(super) fn mset(db: &mut Database, args: &[Frame]) -> Reply {
             return err(NOT_ROOT);
         }
     }
+    // Nothing is stored until every assignment has worked: an error must not
+    // leave some of them behind.
     let mut all = true;
+    let mut changed: IndexMap<&Bytes, Value> = IndexMap::new();
     for (key, path, value) in list {
-        let mut doc = load(db, key)?.unwrap_or_default();
-        if put(&mut doc, &path, value)? {
-            store(db, key, &doc, "json.mset");
-        } else {
-            all = false;
-        }
+        let doc = match changed.entry(key) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(load(db, key)?.unwrap_or_default()),
+        };
+        all &= put(doc, &path, value)?;
+    }
+    let texts = changed
+        .iter()
+        .map(|(key, doc)| Ok((*key, stored_text(doc)?)))
+        .collect::<Reply<Vec<_>>>()?;
+    for (key, text) in texts {
+        store_text(db, key, text, "json.mset");
     }
     Ok(if all { ok() } else { Frame::Null })
 }
@@ -166,10 +162,10 @@ pub(super) fn merge(db: &mut Database, args: &[Frame]) -> Reply {
         if !path.is_root() {
             return err(NOT_ROOT);
         }
-        store(db, key, &patch, "json.merge");
+        store(db, key, &patch, "json.merge")?;
         return Ok(ok());
     };
-    let places = targets(&path, &doc);
+    let places = path.places(&doc);
     if places.is_empty() {
         if !add(&mut doc, &path, patch)? {
             return Ok(Frame::Null);
@@ -181,7 +177,7 @@ pub(super) fn merge(db: &mut Database, args: &[Frame]) -> Reply {
             }
         }
     }
-    store(db, key, &doc, "json.merge");
+    store(db, key, &doc, "json.merge")?;
     Ok(ok())
 }
 
@@ -198,16 +194,19 @@ pub(super) fn del(db: &mut Database, args: &[Frame]) -> Reply {
     let Some(mut doc) = load(db, key)? else {
         return Ok(Frame::Integer(0));
     };
-    // From the back, so that removing one never moves the next.
-    let removed = targets(&path, &doc)
-        .iter()
-        .rev()
-        .filter(|steps| path::remove(&mut doc, steps).is_some())
-        .count();
-    if removed > 0 {
-        store(db, key, &doc, "json.del");
+    let places = path.places(&doc);
+    if !places.is_empty() {
+        path::remove_all(&mut doc, &places);
+        // As in Redis, a document with nothing left is gone.
+        if matches!(&doc, Value::Object(m) if m.is_empty())
+            || matches!(&doc, Value::Array(a) if a.is_empty())
+        {
+            crate::command::key::del(db, &args[..1]);
+        } else {
+            store(db, key, &doc, "json.del")?;
+        }
     }
-    Ok(Frame::Integer(i64::try_from(removed).unwrap_or(i64::MAX)))
+    Ok(length(places.len()))
 }
 
 /// What changing each selected value answered, in document order.
@@ -260,7 +259,7 @@ fn change<T>(
     }
     answers.reverse();
     if answers.iter().any(Option::is_some) {
-        store(db, key, &doc, event);
+        store(db, key, &doc, event)?;
     }
     Ok(Changed {
         answers,
@@ -449,7 +448,7 @@ pub(super) fn clear(db: &mut Database, args: &[Frame]) -> Reply {
         return err(NO_KEY);
     };
     let mut cleared = 0;
-    for steps in targets(&path, &doc) {
+    for steps in path.places(&doc) {
         match path::resolve_mut(&mut doc, &steps) {
             Some(Value::Array(items)) if !items.is_empty() => items.clear(),
             Some(Value::Object(map)) if !map.is_empty() => map.clear(),
@@ -459,7 +458,7 @@ pub(super) fn clear(db: &mut Database, args: &[Frame]) -> Reply {
         cleared += 1;
     }
     if cleared > 0 {
-        store(db, key, &doc, "json.clear");
+        store(db, key, &doc, "json.clear")?;
     }
     Ok(Frame::Integer(cleared))
 }

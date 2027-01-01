@@ -5,6 +5,8 @@
 //! looks inside it. A whole-document read, by far the usual one, then costs
 //! no parsing, and every layer that stores or moves a value carries bytes.
 
+use std::cell::Cell;
+
 use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
@@ -23,10 +25,21 @@ pub fn parse(text: &[u8]) -> Result<Value, serde_json::Error> {
     serde_json::from_slice(text)
 }
 
+/// Deepest nesting [`parse`] reads.
+const MAX_DEPTH: usize = 127;
+
 /// The compact text of `value`, which is also how a document is stored.
 #[must_use]
 pub fn to_text(value: &impl Serialize) -> Bytes {
     Layout::default().print(value)
+}
+
+/// The text to store for a document, or `None` when it is nested so deeply
+/// that nothing could read it back: no command, snapshot or replica.
+#[must_use]
+pub fn to_stored_text(document: &Value) -> Option<Bytes> {
+    let (text, deepest) = Layout::default().print_measured(document);
+    (deepest <= MAX_DEPTH).then_some(text)
 }
 
 /// Line breaks and indentation a client asked `JSON.GET` for.
@@ -46,22 +59,30 @@ impl Layout<'_> {
     /// Print `value` with this layout.
     #[must_use]
     pub fn print(&self, value: &impl Serialize) -> Bytes {
+        self.print_measured(value).0
+    }
+
+    /// [`Self::print`], and how deeply `value` is nested.
+    fn print_measured(&self, value: &impl Serialize) -> (Bytes, usize) {
         let mut out = Vec::new();
+        let deepest = Cell::new(0);
         let formatter = LayoutFormatter {
             layout: *self,
             depth: 0,
+            deepest: &deepest,
             has_items: false,
         };
         let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
         // Writing maps with string keys to memory has no way to fail.
         let _ = value.serialize(&mut serializer);
-        out.into()
+        (out.into(), deepest.get())
     }
 }
 
 struct LayoutFormatter<'a> {
     layout: Layout<'a>,
     depth: usize,
+    deepest: &'a Cell<usize>,
     has_items: bool,
 }
 
@@ -73,6 +94,7 @@ impl LayoutFormatter<'_> {
 
     fn open<W: ?Sized + std::io::Write>(&mut self, w: &mut W, b: &[u8]) -> std::io::Result<()> {
         self.depth += 1;
+        self.deepest.set(self.deepest.get().max(self.depth));
         self.has_items = false;
         w.write_all(b)
     }
@@ -155,20 +177,24 @@ pub fn type_of(value: &Value) -> &'static str {
 
 /// RFC 7396: put `patch` over `target`, where a null removes a member.
 pub fn merge(target: &mut Value, patch: Value) {
-    match (target, patch) {
-        (Value::Object(into), Value::Object(from)) => {
-            for (key, value) in from {
-                if value.is_null() {
-                    into.shift_remove(&key);
-                } else if let Some(old) = into.get_mut(&key) {
-                    merge(old, value);
-                } else {
-                    // RedisJSON keeps the nulls inside a member it creates.
-                    into.insert(key, value);
-                }
-            }
+    let Value::Object(from) = patch else {
+        *target = patch;
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    let Value::Object(into) = target else {
+        return;
+    };
+    // One pass: taking members out one at a time moves all that follow.
+    if from.values().any(Value::is_null) {
+        into.retain(|key, _| !from.get(key).is_some_and(Value::is_null));
+    }
+    for (key, value) in from {
+        if !value.is_null() {
+            merge(into.entry(key).or_insert(Value::Null), value);
         }
-        (target, patch) => *target = patch,
     }
 }
 
@@ -191,7 +217,10 @@ mod tests {
     #[test]
     fn nesting_is_limited() {
         let deep = |n: usize| [b"[".repeat(n), b"]".repeat(n)].concat();
-        assert!(parse(&deep(127)).is_ok());
+        let deepest = parse(&deep(MAX_DEPTH)).unwrap();
+        assert_eq!(to_stored_text(&deepest).unwrap(), deep(MAX_DEPTH));
+        assert!(parse(&deep(MAX_DEPTH + 1)).is_err());
+        assert!(to_stored_text(&json!([deepest])).is_none());
         assert!(parse(&deep(100_000)).is_err());
     }
 
@@ -210,13 +239,13 @@ mod tests {
     }
 
     #[test]
-    fn merging_removes_nulls_only_from_what_was_there() {
+    fn merging_removes_nulls() {
         let mut doc = json!({"a": {"b": 1, "c": 2}});
         merge(
             &mut doc,
-            json!({"a": {"b": null, "d": 3}, "n": {"x": null}}),
+            json!({"a": {"b": null, "d": 3}, "n": {"x": null, "l": [null]}}),
         );
-        assert_eq!(doc, json!({"a": {"c": 2, "d": 3}, "n": {"x": null}}));
+        assert_eq!(doc, json!({"a": {"c": 2, "d": 3}, "n": {"l": [null]}}));
         merge(&mut doc, json!([1]));
         assert_eq!(doc, json!([1]));
     }

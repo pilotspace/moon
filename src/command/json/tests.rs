@@ -390,3 +390,63 @@ fn dump_restores_the_document() {
     ));
     assert_eq!(show(&run(&mut db, &["JSON.GET", "copy"])), DOC);
 }
+
+#[test]
+fn a_document_never_gets_too_deep_to_read_back() {
+    let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let (doc, leaf) = (nested(100), format!("${}", "[0]".repeat(99)));
+    let (fits, too_deep) = (nested(27), nested(28));
+    for (command, before) in [
+        ("JSON.ARRAPPEND", None),
+        ("JSON.ARRINSERT", Some("0")),
+        ("JSON.SET", None),
+        ("JSON.MERGE", None),
+    ] {
+        let mut db = Database::new();
+        run(&mut db, &["JSON.SET", "k", "$", &doc]);
+        // The last two replace the innermost array, the first two fill it.
+        let one_more = if command.starts_with("JSON.ARR") {
+            too_deep.clone()
+        } else {
+            nested(29)
+        };
+        let mut line = vec![command, "k", &leaf];
+        line.extend(before);
+        line.push(&one_more);
+        assert_eq!(show(&run(&mut db, &line)), "!ERR recursion limit exceeded");
+        assert_eq!(show(&run(&mut db, &["JSON.GET", "k"])), doc, "{command}");
+        line.pop();
+        line.push(&fits);
+        assert!(!show(&run(&mut db, &line)).starts_with('!'), "{command}");
+        let back = show(&run(&mut db, &["JSON.GET", "k", "$[0]"]));
+        assert!(back.starts_with("[["), "{command}: {back}");
+    }
+}
+
+#[test]
+fn mset_stores_everything_or_nothing() {
+    check(&[
+        (&["JSON.SET", "b", "$", "[1]"], "OK"),
+        (
+            &["JSON.MSET", "a", "$", "1", "b", "$[9]", "1"],
+            "!ERR array index out of range",
+        ),
+        (&["JSON.GET", "a"], "-"),
+        (&["JSON.MSET", "b", "$", "[5]", "b", "$[0]", "[6]"], "OK"),
+        (&["JSON.GET", "b"], "[[6]]"),
+    ]);
+}
+
+#[test]
+fn deleting_every_member_deletes_the_key() {
+    check(&[
+        (&["JSON.SET", "k", "$", r#"{"a":1,"b":{"c":2}}"#], "OK"),
+        (&["JSON.DEL", "k", "$.b.c"], ":1"),
+        (&["JSON.GET", "k"], r#"{"a":1,"b":{}}"#),
+        (&["JSON.DEL", "k", "$.*"], ":2"),
+        (&["EXISTS", "k"], ":0"),
+        (&["JSON.SET", "k", "$", "[1]"], "OK"),
+        (&["JSON.DEL", "k", "$[-5]"], ":1"),
+        (&["EXISTS", "k"], ":0"),
+    ]);
+}

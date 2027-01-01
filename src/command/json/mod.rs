@@ -215,10 +215,20 @@ fn load(db: &mut Database, key: &[u8]) -> Reply<Option<Value>> {
     }
 }
 
+/// The text to store for `document`.
+fn stored_text(document: &Value) -> Reply<Bytes> {
+    crate::json::to_stored_text(document).map_or_else(|| err(b"ERR recursion limit exceeded"), Ok)
+}
+
 /// Store `document` at `key`, which keeps its expiry. `event` is the keyspace
-/// event to publish.
-fn store(db: &mut Database, key: &[u8], document: &Value, event: &'static str) {
-    let mut entry = Entry::new_json(crate::json::to_text(document));
+/// event to publish. A document too deep to be read back is refused.
+fn store(db: &mut Database, key: &[u8], document: &Value, event: &'static str) -> Reply<()> {
+    store_text(db, key, stored_text(document)?, event);
+    Ok(())
+}
+
+fn store_text(db: &mut Database, key: &[u8], text: Bytes, event: &'static str) {
+    let mut entry = Entry::new_json(text);
     if let Some(expiry) = db.peek(key).map(Entry::expires_at_ms)
         && expiry > 0
     {

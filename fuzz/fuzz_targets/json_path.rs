@@ -2,7 +2,7 @@
 use std::sync::LazyLock;
 
 use libfuzzer_sys::fuzz_target;
-use moon::json::path::{self, Path};
+use moon::json::path::{self, Path, Step};
 use moon::json::schema::{self, FieldKind, JsonField, JsonSchema};
 use serde_json::Value;
 
@@ -36,10 +36,22 @@ fn run(text: &str) {
         }
         let _ = path.first(&DOC);
         let _ = path.split_new_key();
-        // Deepest and last first, as JSON.DEL does.
-        for node in found.iter().rev() {
-            let _ = path::remove(&mut copy, &node.steps);
+        // Removing in one pass leaves what removing one at a time, from the
+        // back, would.
+        let places = path.places(&DOC);
+        let mut slow = DOC.clone();
+        for steps in places.iter().rev() {
+            let Some((last, parent)) = steps.split_last() else {
+                continue;
+            };
+            match (path::resolve_mut(&mut slow, parent), last) {
+                (Some(Value::Object(map)), Step::Key(k)) => drop(map.shift_remove(k)),
+                (Some(Value::Array(items)), Step::Index(i)) => drop(items.remove(*i)),
+                _ => unreachable!("{text}"),
+            }
         }
+        path::remove_all(&mut copy, &places);
+        assert_eq!(copy, slow, "{text}");
         let values: Vec<Value> = found.iter().map(|n| n.value.clone()).collect();
         let _ = schema::shown(&values, 2);
         let _ = schema::shown(&values, 3);

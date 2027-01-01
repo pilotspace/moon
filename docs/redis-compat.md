@@ -109,6 +109,9 @@ These run unmodified, checked in CI on 1 and 4 shards (`scripts/agent-libs/`):
 All `JSON.*` commands work, with both path syntaxes (`$.a[*]`, filters, slices, and the older `.a`). Replies were compared with Redis 8.12. What differs:
 
 - `JSON.GET` with several paths answers them in the order they were asked for.
+- A path that names one value twice (`$[0,0]`) selects it once. Redis repeats it.
+- A write that would nest a document deeper than 127 levels is an error. Redis answers nil for `JSON.SET` and `JSON.MERGE`.
+- `JSON.MSET` that answers an error stores nothing when its keys share a shard.
 - `JSON.MSET` whose keys live on different shards is not atomic: if one key is refused, others may already be written.
 - `COPY` of a document to a key on another shard is refused; give the keys a common `{tag}`.
 - A numeric field of a JSON index does not hold an array of several numbers.
