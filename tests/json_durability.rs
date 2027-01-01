@@ -171,6 +171,8 @@ fn survives_eviction_to_disk() {
     }
 }
 
+// Only the monoio build replicates.
+#[cfg(feature = "runtime-monoio")]
 #[test]
 fn reaches_a_replica() {
     for shards in [1, 4] {

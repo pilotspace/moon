@@ -287,6 +287,8 @@ fn a_cursor_reads_every_row_once() {
     }
 }
 
+// Only the monoio build replicates.
+#[cfg(feature = "runtime-monoio")]
 #[test]
 fn an_index_reaches_a_replica() {
     let dir = common::unique_test_dir("ft_json_repl");

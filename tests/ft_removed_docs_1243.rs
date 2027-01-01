@@ -151,12 +151,12 @@ fn assert_live(c: &mut common::Conn, live: &[String], ctx: &str) {
         "AS",
         "cnt",
     ]);
-    // The whole reply: one row, `[@tag, t, cnt, N]`, or none.
+    // The whole reply: one row, `[tag, t, cnt, N]`, or none.
     let want = match live.len() {
         0 => "*1\r\n:0\r\n".to_owned(),
         n => {
             let n = n.to_string();
-            let row = "*4\r\n$4\r\n@tag\r\n$1\r\nt\r\n$3\r\ncnt\r\n";
+            let row = "*4\r\n$3\r\ntag\r\n$1\r\nt\r\n$3\r\ncnt\r\n";
             format!("*2\r\n:1\r\n{row}${}\r\n{n}\r\n", n.len())
         }
     };

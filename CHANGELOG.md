@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **A `MULTI` whose keys live on several shards now runs, shard by shard**, where `EXEC` answered `CROSSSLOT`. Each shard's commands are atomic; the transaction as a whole is not, so another client can see part of it, and a crash can keep part of it. Client libraries wrap plain batches of writes in `MULTI`, LangGraph's store among them. `--multi-exec-cross-shard refuse` restores the old answer. Transactions with `WATCH`, a script or a graph command are refused as before, and keys with a common `{tag}` still run as one atomic transaction.
+- **`FT.AGGREGATE` names a grouped field without its `@` in the reply** (`tag`, not `@tag`), as RediSearch does.
 - **An escaped punctuation character belongs to its word in text search**, as in RediSearch: `a\-b`, in a document or a query, is one word. A query `@f:a\-b` no longer matches a document that holds a plain `a-b`; write `@f:a-b` for that. Documents with such escapes that were indexed by an older version need to be written again.
 
 - **BEHAVIOUR CHANGE — with `--appendonly yes`, a snapshot next to a non-empty single-file `appendonly.aof` is not loaded** (redis parity; the manifest layouts already replayed their AOF over an empty keyspace).

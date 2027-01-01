@@ -506,12 +506,12 @@ def checkpoint_expiry():
         assert g.get_state(thread("t")).next == ("ask",)
 
 
-def embed(texts):
+def embed_memories(texts):
     known = {**MEMORIES, "tea": [1, 0, 0, 0]}
     return [[float(x) for x in known.get(t, [0.1, 0.1, 0.1, 1])] for t in texts]
 
 
-MEMORY_INDEX = {"dims": 4, "embed": embed, "fields": ["text"]}
+MEMORY_INDEX = {"dims": 4, "embed": embed_memories, "fields": ["text"]}
 
 
 @check("langgraph")
