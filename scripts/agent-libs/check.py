@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Run unmodified agent libraries against a server and check what they answer.
 
-    check.py redis://127.0.0.1:6399 [redisvl|langchain|mem0 ...]
+    check.py redis://127.0.0.1:6399 [redisvl|langchain|langgraph|mem0 ...]
 
 The server is flushed. Exit status 1 when any check fails. Expected distances
 come from numpy, never from the server.
 """
 
+import asyncio
 import sys
 import time
 import traceback
@@ -17,7 +18,7 @@ import redis
 
 warnings.filterwarnings("ignore")
 URL = sys.argv[1]
-WANTED = sys.argv[2:] or ["redisvl", "langchain", "mem0"]
+WANTED = sys.argv[2:] or ["redisvl", "langchain", "langgraph", "mem0"]
 DIM = 8
 N = 60  # enough that every shard of four holds some
 CHECKS = []
@@ -375,6 +376,218 @@ def memory_store():
     assert len(open_store().list(filters={"user_id": "42"}, top_k=100)[0]) == N // 2
     assert "mem0" in [c.decode() if isinstance(c, bytes) else c for c in db.list_cols()]
     db.delete_col()
+
+
+# ── LangGraph ────────────────────────────────────────────────────────────────
+
+NOTE = {"Hà": [1, 2.5, None, True], "q": 'it\'s "quoted"'}
+THREADS = ("t1", "user@x.com:2", "t3")
+MEMORIES = {"likes green tea": [1, 0, 0, 0.1], "plays football": [0, 1, 0, 0], "lives in Hà Nội": [0, 0, 1, 0]}
+
+
+def graph(saver):
+    """a, then b and c side by side, then a question a person has to answer."""
+    import operator
+    from typing import Annotated, TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import interrupt
+
+    class State(TypedDict):
+        log: Annotated[list, operator.add]
+        n: int
+        note: dict
+
+    g = StateGraph(State)
+    g.add_node("a", lambda s: {"log": ["a"], "n": s["n"] + 1, "note": NOTE})
+    g.add_node("b", lambda s: {"log": ["b"]})
+    g.add_node("c", lambda s: {"log": ["c"]})
+    g.add_node("ask", lambda s: {"log": [interrupt("sure?")]})
+    g.add_edge(START, "a")
+    g.add_edge("a", "b")
+    g.add_edge("a", "c")
+    g.add_edge(["b", "c"], "ask")
+    g.add_edge("ask", END)
+    return g.compile(checkpointer=saver)
+
+
+def thread(name):
+    return {"configurable": {"thread_id": name}}
+
+
+def run_saver(saver, full_history):
+    from langgraph.types import Command
+
+    with saver.from_conn_string(URL) as cp:
+        cp.setup()
+        cp.setup()
+        settle()
+        g = graph(cp)
+        for t in THREADS:
+            assert "__interrupt__" in g.invoke({"n": 1, "log": []}, thread(t))
+            state = g.get_state(thread(t))
+            assert state.next == ("ask",), state
+            assert state.values["n"] == 2 and sorted(state.values["log"]) == ["a", "b", "c"], state
+            assert state.values["note"] == NOTE, state
+        # Another process picks the thread up where it stopped.
+        with saver.from_conn_string(URL) as other:
+            other.setup()
+            assert graph(other).invoke(Command(resume="yes"), thread("t1"))["log"][-1] == "yes"
+        assert g.get_state(thread("t1")).next == ()
+        assert g.get_state(thread("t3")).next == ("ask",)
+        if full_history:
+            steps = list(g.get_state_history(thread("t1")))
+            assert len(steps) == 5 and steps[-1].values.get("log", []) == [], steps
+            assert g.get_state(steps[2].config).values == steps[2].values
+            assert len(list(g.get_state_history(thread("t1"), limit=2))) == 2
+            assert len(list(g.get_state_history(thread("t1"), before=steps[2].config))) == 2
+            assert len(list(cp.list(thread("t1"), filter={"source": "input"}))) == 1
+            assert len(list(cp.list(thread("t1"), filter={"step": 1}))) == 1
+            g.update_state(steps[2].config, {"n": 50})
+            assert g.get_state(thread("t1")).values["n"] == 50
+        assert {c.config["configurable"]["thread_id"] for c in cp.list(None)} == set(THREADS)
+        cp.delete_thread("t1")
+        assert cp.get_tuple(thread("t1")) is None
+        assert cp.get_tuple(thread("user@x.com:2")) is not None
+
+
+@check("langgraph")
+def checkpointer():
+    from langgraph.checkpoint.redis import RedisSaver
+
+    run_saver(RedisSaver, True)
+
+
+@check("langgraph")
+def shallow_checkpointer():
+    from langgraph.checkpoint.redis.shallow import ShallowRedisSaver
+
+    run_saver(ShallowRedisSaver, False)
+
+
+async def run_async_saver(saver, steps):
+    from langgraph.types import Command
+
+    async with saver.from_conn_string(URL) as cp:
+        await cp.asetup()
+        settle()
+        g = graph(cp)
+        for t in ("t1", "t2"):
+            assert "__interrupt__" in await g.ainvoke({"n": 1, "log": []}, thread(t))
+        assert (await g.ainvoke(Command(resume="yes"), thread("t1")))["log"][-1] == "yes"
+        seen = [s async for s in g.aget_state_history(thread("t1"))]
+        assert len(seen) == steps, seen
+        await cp.adelete_thread("t1")
+        assert await cp.aget_tuple(thread("t1")) is None
+        assert await cp.aget_tuple(thread("t2")) is not None
+
+
+@check("langgraph")
+def async_checkpointers():
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+    from langgraph.checkpoint.redis.ashallow import AsyncShallowRedisSaver
+
+    asyncio.run(run_async_saver(AsyncRedisSaver, 5))
+    asyncio.run(run_async_saver(AsyncShallowRedisSaver, 1))
+
+
+@check("langgraph")
+def checkpoint_expiry():
+    from langgraph.checkpoint.redis import RedisSaver
+
+    client = redis.Redis.from_url(URL)
+    with RedisSaver.from_conn_string(URL, ttl={"default_ttl": 1, "refresh_on_read": True}) as cp:
+        cp.setup()
+        settle()
+        g = graph(cp)
+        g.invoke({"n": 1, "log": []}, thread("t"))
+        left = [client.ttl(k) for k in client.scan_iter("checkpoint:*")]
+        assert left and all(0 < t <= 60 for t in left), left
+        assert g.get_state(thread("t")).next == ("ask",)
+
+
+def embed(texts):
+    known = {**MEMORIES, "tea": [1, 0, 0, 0]}
+    return [[float(x) for x in known.get(t, [0.1, 0.1, 0.1, 1])] for t in texts]
+
+
+MEMORY_INDEX = {"dims": 4, "embed": embed, "fields": ["text"]}
+
+
+@check("langgraph")
+def store():
+    from langgraph.store.base import GetOp, PutOp, SearchOp
+    from langgraph.store.redis import RedisStore
+
+    with RedisStore.from_conn_string(URL, index=MEMORY_INDEX) as s:
+        s.setup()
+        s.setup()
+        settle()
+        u, u2 = ("users", "u-1", "mem"), ("users", "u2", "mem")
+        for i, text in enumerate(MEMORIES):
+            s.put(u, f"k{i}", {"text": text, "n": i, "kind": "ab"[i % 2], "tags": ["x", str(i)]})
+        s.put(u2, "k0", {"text": "likes green tea", "n": 9, "kind": "a"})
+        s.put(u2[:2], "plain", {"n": 1, "nested": {"a": [1, {"b": None}]}}, index=False)
+        assert s.get(u, "k2").value["tags"] == ["x", "2"]
+        s.put(u, "k2", {"text": "lives in Hà Nội", "n": 22})
+        assert s.get(u, "k2").value == {"text": "lives in Hà Nội", "n": 22}
+        assert s.get(u, "nope") is None
+
+        out = s.search(u, query="tea", limit=2)
+        assert out[0].key == "k0" and len(out) == 2 and all(o.namespace == u for o in out), out
+        near(out[0].score, 1 - cosine(MEMORIES["likes green tea"], [1, 0, 0, 0]))
+        assert len(s.search(u[:1], query="tea", limit=10)) == 4
+        assert {o.key for o in s.search(u)} == {"k0", "k1", "k2"}
+        assert {o.key for o in s.search(u, filter={"kind": "a"})} == {"k0"}
+        assert {o.key for o in s.search(u, filter={"n": {"$gt": 0}})} == {"k1", "k2"}
+        assert len(s.search(u[:1], limit=2, offset=1)) == 2
+        assert set(s.list_namespaces()) == {u, u2, u2[:2]}, s.list_namespaces()
+        assert set(s.list_namespaces(prefix=u2[:2])) == {u2, u2[:2]}
+        assert set(s.list_namespaces(max_depth=1)) == {u[:1]}
+
+        got, _, found = s.batch([GetOp(u, "k1"), PutOp(u, "k9", {"text": "tea"}), SearchOp(u2[:2])])
+        assert got.key == "k1" and len(found) == 2, (got, found)
+        s.delete(u, "k0")
+        assert s.get(u, "k0") is None
+        assert "k0" not in [o.key for o in s.search(u, query="tea", limit=5)]
+
+
+@check("langgraph")
+def store_expiry():
+    from langgraph.store.redis import RedisStore
+
+    with RedisStore.from_conn_string(URL, ttl={"default_ttl": 1, "refresh_on_read": True}) as s:
+        s.setup()
+        settle()
+        s.put(("a",), "stays", {"x": 1})
+        s.put(("a",), "goes", {"x": 1}, ttl=0.02)  # minutes
+        assert s.get(("a",), "stays").value == {"x": 1}
+        time.sleep(1.6)
+        assert s.get(("a",), "goes") is None
+        assert [o.key for o in s.search(("a",))] == ["stays"]
+
+
+@check("langgraph")
+def async_store():
+    from langgraph.store.redis.aio import AsyncRedisStore
+
+    async def go():
+        async with AsyncRedisStore.from_conn_string(URL, index=MEMORY_INDEX) as s:
+            await s.setup()
+            settle()
+            texts = list(MEMORIES)
+            await asyncio.gather(
+                *[s.aput(("m", str(i % 2)), f"k{i}", {"text": texts[i % 3], "i": i}) for i in range(9)]
+            )
+            assert (await s.aget(("m", "1"), "k3")).value["i"] == 3
+            out = await s.asearch(("m",), query="tea", limit=3)
+            assert {o.key for o in out} == {"k0", "k3", "k6"}, out
+            assert len(await s.asearch(("m", "0"))) == 5
+            assert set(await s.alist_namespaces()) == {("m", "0"), ("m", "1")}
+            await s.adelete(("m", "0"), "k0")
+            assert await s.aget(("m", "0"), "k0") is None
+
+    asyncio.run(go())
 
 
 def main():

@@ -122,6 +122,13 @@ TXN COMMIT         -- Apply all changes atomically + WAL record
 
 `ACL SETUSER`, `ACL GETUSER`, `ACL DELUSER`, `ACL LIST`, `ACL WHOAMI`, `ACL LOG`, `ACL SAVE`, `ACL LOAD`
 
+## JSON (24)
+
+`JSON.ARRAPPEND`, `JSON.ARRINDEX`, `JSON.ARRINSERT`, `JSON.ARRLEN`, `JSON.ARRPOP`, `JSON.ARRTRIM`, `JSON.CLEAR`, `JSON.DEBUG`, `JSON.DEL`, `JSON.FORGET`, `JSON.GET`, `JSON.MERGE`, `JSON.MGET`, `JSON.MSET`, `JSON.NUMINCRBY`, `JSON.NUMMULTBY`, `JSON.OBJKEYS`, `JSON.OBJLEN`, `JSON.RESP`, `JSON.SET`, `JSON.STRAPPEND`, `JSON.STRLEN`, `JSON.TOGGLE`, `JSON.TYPE`
+
+!!! note
+    A document is one key. Paths select inside it: `JSON.SET user:1 $.name '"Ana"'`. `FT.CREATE ... ON JSON` indexes documents as they change. See [Redis compatibility](redis-compat.md#json-redisjson) for what differs.
+
 ## Vector search (11)
 
 `FT.CREATE`, `FT.DROPINDEX`, `FT.INFO`, `FT.SEARCH`, `FT.COMPACT`, `FT.RECOMMEND`, `FT.NAVIGATE`, `FT.EXPAND`, `FT.CACHESEARCH`, `FT.CONFIG SET`, `FT.CONFIG GET`
@@ -129,9 +136,9 @@ TXN COMMIT         -- Apply all changes atomically + WAL record
 !!! tip
     Vectors are auto-indexed on `HSET`. Create an index with `FT.CREATE`, then `HSET` documents — Moon automatically inserts them into the HNSW graph. `FLUSHALL`/`FLUSHDB` clear index contents (the `FT.CREATE` definition survives); `HDEL` of an indexed vector field tombstones it. See the [vector search guide](vector-search-guide.md) for tuning parameters and known limitations.
 
-## Full-text search (2)
+## Full-text search (3)
 
-`FT.AGGREGATE`, `FT.SEARCH` (with BM25 text fields)
+`FT.AGGREGATE`, `FT.CURSOR`, `FT.SEARCH` (with BM25 text fields)
 
 !!! note
     `FT.CREATE` supports `TEXT`, `TAG`, and `NUMERIC` field types alongside `VECTOR`. BM25 full-text search uses an inverted index with typo tolerance (Levenshtein fuzzy `%%term%%`), prefix search (`term*`), and three-way RRF hybrid fusion (BM25 + dense vector + sparse vector). `FT.AGGREGATE` provides `GROUPBY`/`REDUCE` with scatter-gather and HLL `COUNT_DISTINCT`.

@@ -62,6 +62,20 @@ Two more per-index recall knobs are runtime-only (set via `FT.CONFIG`, persisted
 
 `FLAT` is accepted so that libraries which ask for it work unchanged. It is close to exact, not the exhaustive scan RediSearch runs: the index keeps up to 10,000 vectors in the scanned segment before it builds a graph, and re-ranks 64×k candidates with f16 distances. An index whose first vector field is `FLAT` takes these settings. `FT.INFO` reports the algorithm that was declared.
 
+### JSON documents
+
+`ON JSON` indexes documents written with `JSON.SET`. Each field is a path and, with `AS`, the name queries use:
+
+```
+FT.CREATE memories ON JSON PREFIX 1 mem: SCHEMA $.text AS text TEXT $.user AS user TAG $.tags[*] AS tags TAG $.vec AS vec VECTOR HNSW 6 TYPE FLOAT32 DIM 384 DISTANCE_METRIC COSINE
+JSON.SET mem:1 $ '{"text":"likes tea","user":"ana","tags":["food"],"vec":[...]}'
+FT.SEARCH memories '@user:{ana}' RETURN 2 text $.tags
+```
+
+- A vector is an array of numbers in the document; the query still sends it as bytes.
+- Without `RETURN`, a result is the whole document under `$`. `RETURN` takes names and paths.
+- A document whose value does not fit its field (text in a `NUMERIC`, a vector of another length) is left out of the index, as in Redis.
+
 ### BUILD_MODE: Light vs Exact
 
 Both modes store and search the same segment layout; they differ only in how the HNSW graph is built at compaction, and in what the mutable segment retains until then.

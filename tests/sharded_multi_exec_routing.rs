@@ -12,7 +12,7 @@
 //!   1. A hash-tagged MULTI/EXEC succeeds (returns the results array, never
 //!      CROSSSLOT) from EVERY connection, and its writes are visible to others.
 //!   2. Those writes survive a kill-9 + restart (AOF persisted on the OWNER).
-//!   3. A body whose keys span shards is still rejected with CROSSSLOT.
+//!   3. A body whose keys span shards runs in parts, each durable on its shard.
 //!
 //! Skips gracefully when the moon binary is missing (MOON_BIN pin wins, then
 //! target/release, then target/debug).
@@ -353,12 +353,12 @@ fn routed_hashtag_txn_survives_restart() {
     );
 }
 
-/// INVARIANT 3: a body whose keys demonstrably span shards is still rejected
-/// with CROSSSLOT — Phase B only routes single-owner-shard bodies.
+/// INVARIANT 3: a body whose keys span shards runs in parts, and each part is
+/// on its own shard's log before EXEC answers.
 #[test]
-fn multi_shard_span_still_rejected() {
+fn multi_shard_span_survives_a_crash() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let Some(m) = spawn_moon_first(dir.path(), false) else {
+    let Some(m) = spawn_moon_first(dir.path(), true) else {
         return;
     };
     let mut c = Client::connect(m.port);
@@ -368,12 +368,24 @@ fn multi_shard_span_still_rejected() {
         let key = format!("span:{i}");
         assert_eq!(c.cmd(&["SET", &key, "x"]), Reply::Simple("QUEUED".into()));
     }
-    match c.cmd(&["EXEC"]) {
-        Reply::Error(e) => assert!(
-            e.starts_with("CROSSSLOT"),
-            "20-key span must be CROSSSLOT, got: {e}"
-        ),
-        other => panic!("20-key span must be rejected, got: {other:?}"),
+    let reply = c.cmd(&["EXEC"]);
+    assert!(
+        matches!(&reply, Reply::Array(r) if r.len() == 20),
+        "{reply:?}"
+    );
+    let port = m.port;
+    m.kill9();
+    let Some(m) = spawn_moon_restart(port, dir.path(), true) else {
+        return;
+    };
+    let mut c = Client::connect(m.port);
+    for i in 0..20 {
+        let key = format!("span:{i}");
+        assert_eq!(
+            c.cmd(&["GET", &key]),
+            Reply::Bulk(Some("x".into())),
+            "{key}"
+        );
     }
     m.kill9();
 }

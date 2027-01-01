@@ -9,7 +9,9 @@
 //! with `CROSSSLOT`; Phase B goes further and ROUTES a single-owner-shard body
 //! to its owner (so single-key and hash-tagged bodies now succeed from any
 //! connection — see `sharded_multi_exec_routing.rs`). Bodies that genuinely
-//! span shards stay rejected. Either way the golden invariant these tests pin
+//! span shards run shard by shard, or stay rejected under
+//! `--multi-exec-cross-shard refuse` and when a split would break them (WATCH,
+//! scripts, graph commands, one command over several shards). Either way the golden invariant these tests pin
 //! is unchanged:
 //!
 //!   **If EXEC returns a successful array, every write in it is visible to
@@ -68,6 +70,10 @@ impl Drop for Moon {
 }
 
 fn spawn_moon(shards: &str) -> Option<Moon> {
+    spawn_moon_with(shards, &[])
+}
+
+fn spawn_moon_with(shards: &str, extra: &[&str]) -> Option<Moon> {
     let bin = moon_binary()?;
     let tmp_dir = tempfile::tempdir().expect("tempdir");
     let dir_str = tmp_dir.path().to_str().unwrap().to_string();
@@ -88,6 +94,7 @@ fn spawn_moon(shards: &str) -> Option<Moon> {
                 "--dir",
                 &dir_str,
             ])
+            .args(extra)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -286,7 +293,9 @@ fn no_silent_divergence_across_shards() {
 /// shards), and nothing it queued is written.
 #[test]
 fn multi_shard_span_rejected() {
-    let Some(m) = spawn_moon("4") else { return };
+    let Some(m) = spawn_moon_with("4", &["--multi-exec-cross-shard", "refuse"]) else {
+        return;
+    };
     let mut c = Client::connect(m.port);
 
     assert_eq!(c.cmd(&["MULTI"]), Reply::Simple("OK".into()));
@@ -311,6 +320,63 @@ fn multi_shard_span_rejected() {
             Reply::Bulk(None),
             "rejected txn must not have written {key}"
         );
+    }
+}
+
+/// By default a batch that spans shards runs shard by shard: every reply
+/// stands where its command did, every write is visible, and the connection is
+/// out of MULTI afterwards.
+#[test]
+fn multi_shard_span_runs_in_parts() {
+    let Some(m) = spawn_moon("4") else { return };
+    let mut c = Client::connect(m.port);
+    assert_eq!(c.cmd(&["MULTI"]), Reply::Simple("OK".into()));
+    for i in 0..20 {
+        let (key, value) = (format!("span:{i}"), i.to_string());
+        for cmd in [&["SET", &key, &value][..], &["INCRBY", &key, "100"]] {
+            assert_eq!(c.cmd(cmd), Reply::Simple("QUEUED".into()));
+        }
+    }
+    // A command that fails does so in its own slot only.
+    assert_eq!(
+        c.cmd(&["LPUSH", "span:0", "x"]),
+        Reply::Simple("QUEUED".into())
+    );
+    let Reply::Array(replies) = c.cmd(&["EXEC"]) else {
+        panic!("EXEC must answer an array");
+    };
+    assert_eq!(replies.len(), 41);
+    for i in 0..20 {
+        assert_eq!(replies[2 * i], Reply::Simple("OK".into()));
+        assert_eq!(replies[2 * i + 1], Reply::Int(100 + i as i64));
+    }
+    assert!(matches!(&replies[40], Reply::Error(e) if e.starts_with("WRONGTYPE")));
+    let mut r = Client::connect(m.port);
+    for i in 0..20 {
+        let want = Reply::Bulk(Some((100 + i).to_string().into()));
+        assert_eq!(r.cmd(&["GET", &format!("span:{i}")]), want);
+    }
+    assert_eq!(c.cmd(&["SET", "after", "1"]), Reply::Simple("OK".into()));
+}
+
+/// WATCH promises that nothing changed for the WHOLE body, which parts cannot
+/// keep: refused, and nothing is written.
+#[test]
+fn a_watched_span_is_still_refused() {
+    let Some(m) = spawn_moon("4") else { return };
+    let mut c = Client::connect(m.port);
+    assert_eq!(c.cmd(&["WATCH", "span:0"]), Reply::Simple("OK".into()));
+    assert_eq!(c.cmd(&["MULTI"]), Reply::Simple("OK".into()));
+    for i in 0..20 {
+        c.cmd(&["SET", &format!("span:{i}"), "x"]);
+    }
+    let reply = c.cmd(&["EXEC"]);
+    assert!(
+        matches!(&reply, Reply::Error(e) if e.starts_with("CROSSSLOT")),
+        "{reply:?}"
+    );
+    for i in 0..20 {
+        assert_eq!(c.cmd(&["EXISTS", &format!("span:{i}")]), Reply::Int(0));
     }
 }
 

@@ -1562,6 +1562,28 @@ both RPUSH {srt}:list 3 1 2
 assert_both "SORT STORE" SORT {srt}:list STORE {srt}:sorted
 assert_both "SORT STORE result" LRANGE {srt}:sorted 0 -1
 
+# JSON documents, against Redis where it has the type (8.0 and later), and
+# against its recorded replies otherwise.
+JSON_DOC='{"a":1,"s":"hi","l":[1,2,3],"o":{"x":true,"n":null},"f":1.5}'
+if [[ "$(redis-cli -p "$PORT_REDIS" JSON.SET edge:json '$' "$JSON_DOC" 2>&1)" == OK ]]; then
+    both JSON.SET edge:json '$' "$JSON_DOC"
+    assert_both "JSON.GET" JSON.GET edge:json
+    assert_both "JSON.SET missing parent" JSON.SET edge:json '$.q.r' 1
+    assert_both "JSON.NUMINCRBY every number" JSON.NUMINCRBY edge:json '$.*' 1
+    assert_both "JSON.ARRAPPEND" JSON.ARRAPPEND edge:json '$.l' '"é"' '{"k":[]}'
+    assert_both "JSON.MERGE" JSON.MERGE edge:json '$' '{"s":null,"o":{"y":2}}'
+    assert_both "JSON.DEL by filter" JSON.DEL edge:json '$.l[?(@>1)]'
+    assert_both "JSON.GET after changes" JSON.GET edge:json
+    assert_both "JSON.TYPE" JSON.TYPE edge:json '$..*'
+fi
+redis-cli -p "$PORT_RUST" JSON.SET edge:json2 '$' "$JSON_DOC" &>/dev/null || true
+assert_eq "JSON.DEL by filter (recorded)" 2 "$(redis-cli -p "$PORT_RUST" JSON.DEL edge:json2 '$.l[?(@>1)]' 2>&1)"
+assert_eq "JSON.GET (recorded)" '{"a":1,"s":"hi","l":[1],"o":{"x":true,"n":null},"f":1.5}' \
+    "$(redis-cli -p "$PORT_RUST" JSON.GET edge:json2 2>&1)"
+redis-cli -p "$PORT_RUST" JSON.MSET ms:1 '$' 1 ms:2 '$' '[2]' ms:3 '$' '"x"' &>/dev/null || true
+assert_eq "JSON.MGET across shards (recorded)" $'[1]\n[[2]]\n\n["x"]' \
+    "$(redis-cli -p "$PORT_RUST" JSON.MGET ms:1 ms:2 ms:none ms:3 '$' 2>&1)"
+
 # GEOADD / GEOPOS / GEODIST / GEOHASH / GEOSEARCH
 both GEOADD edge:geo 13.361389 38.115556 Palermo 15.087269 37.502669 Catania
 assert_both "GEOPOS" GEOPOS edge:geo Palermo

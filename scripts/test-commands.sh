@@ -1268,6 +1268,42 @@ if should_run "key"; then
     # (SORT_RO's grammar has no STORE branch), not a SORT_RO-specific message.
     assert_moon_contains "SORT_RO rejects STORE" "syntax error" SORT_RO k:sortl STORE k:sortdst
 
+    # JSON documents. The expected replies are Redis 8.12's: the Redis builds
+    # this script usually compares with have no JSON type.
+    mcli SET k:str0 x >/dev/null 2>&1
+    assert_moon "JSON.SET \$" OK JSON.SET k:json '$' '{"a":1,"s":"hi","l":[1,2,3],"o":{"x":true,"n":null},"f":1.5}'
+    assert_moon "JSON.GET \$.o.x" '[true]' JSON.GET k:json '$.o.x'
+    assert_moon "JSON.GET .o" '{"x":true,"n":null}' JSON.GET k:json .o
+    assert_moon "JSON.TYPE \$.*" $'integer\nstring\narray\nobject\nnumber' JSON.TYPE k:json '$.*'
+    assert_moon "JSON.SET \$.new" OK JSON.SET k:json '$.new' '[1]' NX
+    assert_moon "JSON.SET NX on a present path" '' JSON.SET k:json '$.new' 2 NX
+    assert_moon "JSON.MERGE \$" OK JSON.MERGE k:json '$' '{"new":null,"m":{"z":1}}'
+    assert_moon "JSON.NUMINCRBY \$.a" '[3.5]' JSON.NUMINCRBY k:json '$.a' 2.5
+    assert_moon "JSON.NUMMULTBY \$.a" '[7.0]' JSON.NUMMULTBY k:json '$.a' 2
+    assert_moon "JSON.STRAPPEND \$.s" 8 JSON.STRAPPEND k:json '$.s' '" there"'
+    assert_moon "JSON.STRLEN \$.s" 8 JSON.STRLEN k:json '$.s'
+    assert_moon "JSON.ARRAPPEND \$.l" 5 JSON.ARRAPPEND k:json '$.l' 4 5
+    assert_moon "JSON.ARRINSERT \$.l" 6 JSON.ARRINSERT k:json '$.l' 1 9
+    assert_moon "JSON.ARRINDEX \$.l" 4 JSON.ARRINDEX k:json '$.l' 4
+    assert_moon "JSON.ARRPOP \$.l" 5 JSON.ARRPOP k:json '$.l'
+    assert_moon "JSON.ARRTRIM \$.l" 3 JSON.ARRTRIM k:json '$.l' 0 2
+    assert_moon "JSON.ARRLEN \$.l" 3 JSON.ARRLEN k:json '$.l'
+    assert_moon "JSON.OBJKEYS \$.o" $'x\nn' JSON.OBJKEYS k:json '$.o'
+    assert_moon "JSON.OBJLEN \$.o" 2 JSON.OBJLEN k:json '$.o'
+    assert_moon "JSON.TOGGLE \$.o.x" 0 JSON.TOGGLE k:json '$.o.x'
+    assert_moon "JSON.RESP \$.l" $'[\n1\n9\n2' JSON.RESP k:json '$.l'
+    assert_moon "JSON.CLEAR \$.l" 1 JSON.CLEAR k:json '$.l'
+    assert_moon "JSON.DEL \$.f" 1 JSON.DEL k:json '$.f'
+    assert_moon "JSON.FORGET \$..n" 1 JSON.FORGET k:json '$..n'
+    assert_moon "JSON.GET" '{"a":7.0,"s":"hi there","l":[],"o":{"x":false},"m":{"z":1}}' JSON.GET k:json
+    assert_moon "JSON.MSET \$" OK JSON.MSET k:j1 '$' '{"v":1}' k:j2 '$' '{"v":2}'
+    assert_moon "JSON.MGET k:none" $'[1]\n\n[2]' JSON.MGET k:j1 k:none k:j2 '$.v'
+    assert_moon "TYPE of a JSON key" ReJSON-RL TYPE k:json
+    assert_moon "GET of a JSON key" 'WRONGTYPE Operation against a key holding the wrong kind of value' GET k:json
+    assert_moon "JSON.GET of a string" 'Existing key has wrong Redis type' JSON.GET k:str0 '$'
+    assert_moon "JSON.SET of broken JSON" 'EOF while parsing an object at line 1 column 1' JSON.SET k:json '$' '{'
+    assert_moon "JSON.SET \$.a" 'ERR new objects must be created at the root' JSON.SET k:jnone '$.a' 1
+
     # GEO commands (incl. GEORADIUS/GEORADIUSBYMEMBER + _RO twins, WS1 parity)
     rcli GEOADD k:geo 13.361389 38.115556 Palermo 15.087269 37.502669 Catania >/dev/null 2>&1
     mcli GEOADD k:geo 13.361389 38.115556 Palermo 15.087269 37.502669 Catania >/dev/null 2>&1
@@ -2632,6 +2668,15 @@ if should_run "vector"; then
     # moon#681: a VECTOR clause truncated after the algorithm keyword used to
     # panic the shard thread and abort the whole process. The row that matters
     # is the PING after it -- an error reply is fine, a dead server is not.
+    # JSON indexes, rows read back by path, and result cursors.
+    assert_moon "FT.CREATE ON JSON"        "OK"    FT.CREATE jsonidx ON JSON PREFIX 1 jx: SCHEMA '$.kind' AS kind TAG '$.n' AS n NUMERIC
+    mcli JSON.SET jx:1 '$' '{"kind":"a","n":7}' >/dev/null 2>&1
+    mcli JSON.SET jx:2 '$' '{"kind":"b","n":8}' >/dev/null 2>&1
+    assert_moon "FT.SEARCH ON JSON"        $'1\njx:1\nn\n7' FT.SEARCH jsonidx '@kind:{a}' RETURN 1 n
+    assert_moon_contains "FT.AGGREGATE LOAD FILTER" "jx:2" FT.AGGREGATE jsonidx '*' LOAD 2 @__key @n FILTER '@n>7'
+    assert_moon_not_contains "FT.AGGREGATE FILTER drops rows" "jx:1" FT.AGGREGATE jsonidx '*' LOAD 2 @__key @n FILTER '@n>7'
+    assert_moon_contains "FT.CURSOR READ unknown" "Cursor not found" FT.CURSOR READ jsonidx 77
+    assert_moon "FT.DROPINDEX ON JSON"     "OK"    FT.DROPINDEX jsonidx
     TOTAL=$((TOTAL + 1)); FT_TRUNC=$(mcli FT.CREATE truncidx ON HASH PREFIX 1 t: SCHEMA v VECTOR HNSW 2>&1)
     if [ "$(mcli PING 2>&1)" = "PONG" ]; then
         PASS=$((PASS + 1)); echo "  PASS: moon#681 truncated FT.CREATE answers ($FT_TRUNC) and the server survives"
