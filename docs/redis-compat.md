@@ -84,13 +84,25 @@ These commands are deliberately not implemented — not oversights:
 
 | Command | Status |
 |---|---|
-| `FT.CREATE` | Implemented (HNSW, TurboQuant) |
+| `FT.CREATE` | Implemented (HNSW, TurboQuant; `FLAT` is accepted and served near-exact; `SCORE` other than 1 is refused; `ON HASH` only) |
 | `FT.DROPINDEX` | Implemented |
 | `FT.INFO` | Implemented |
-| `FT.SEARCH` | Implemented (KNN, hybrid filter) |
+| `FT.SEARCH` | Implemented (KNN, `VECTOR_RANGE`, tag/numeric/text filters with negation, `RETURN`, `SORTBY`, `LIMIT`; no default `LIMIT`) |
 | `FT.COMPACT` | Implemented |
 | `FT.AGGREGATE` | Implemented (`GROUPBY`/`REDUCE`/`SORTBY`/`LIMIT`, scatter-gather across shards; `APPLY` is parsed but rejected at parse time as an explicit v1 stub, and a top-level `FILTER` clause is parsed but treated as a no-op — filtering happens via the query prefix instead) |
 | `FT.ALTER` | Not implemented |
+
+### Agent libraries
+
+These run unmodified, checked in CI on 1 and 4 shards (`scripts/agent-libs/`):
+
+| Library | What is checked |
+|---|---|
+| RedisVL | filtered vector search, semantic cache, message history |
+| LangChain (`langchain-redis`) | vector store |
+| Mem0 | memory store (`redisvl==0.5.2`, which its Redis store needs) |
+
+Anything that needs the JSON type, such as the LangGraph checkpointer, does not work yet.
 
 ---
 

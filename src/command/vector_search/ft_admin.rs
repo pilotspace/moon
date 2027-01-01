@@ -48,8 +48,11 @@ pub fn ft_dropindex(
     let delete_docs = args.len() == 2
         && matches!(&args[1], Frame::BulkString(b) if b.eq_ignore_ascii_case(b"DD"));
 
+    // redis-py before 6 sends an empty word when the documents are to be kept.
+    let keep_docs = args.len() == 2 && matches!(&args[1], Frame::BulkString(b) if b.is_empty());
+
     // If DD flag provided but something other than "DD", reject as invalid
-    if args.len() == 2 && !delete_docs {
+    if args.len() == 2 && !delete_docs && !keep_docs {
         return Frame::Error(Bytes::from_static(
             b"ERR wrong number of arguments for 'FT.DROPINDEX' command",
         ));

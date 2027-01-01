@@ -210,6 +210,9 @@ pub struct TextIndex {
     /// report), so every text index is currently tagged db 0 —
     /// behavior-preserving with pre-WS5a global semantics.
     pub db_index: u8,
+    /// Every schema field in declared order, vector fields included; empty for
+    /// an index restored from an older sidecar. FT.INFO lists fields by it.
+    pub field_order: Vec<Bytes>,
 
     /// K4 (P0 fix): O(1) cached total for every `resident_bytes()`
     /// contributor EXCEPT `field_postings`/`field_term_dicts` (those already
@@ -311,6 +314,7 @@ impl TextIndex {
             #[cfg(feature = "text-index")]
             doc_numeric_entries: DocSlices::new(),
             db_index: 0,
+            field_order: Vec::new(),
             resident_bytes_extra: 0,
             recovered_from_sidecar: false,
             doc_id_to_content_checksum: DocU64s::new(),
@@ -337,6 +341,7 @@ impl TextIndex {
         // WS5a: carry the persisted db_index forward so a restart doesn't
         // silently re-home a restored text index to db 0.
         idx.db_index = meta.db_index;
+        idx.field_order = meta.field_order.clone();
         idx
     }
 
@@ -2404,6 +2409,7 @@ impl TextStore {
                 numeric_fields: idx.numeric_fields.clone(),
                 #[cfg(not(feature = "text-index"))]
                 numeric_fields: Vec::new(),
+                field_order: idx.field_order.clone(),
             })
             .collect()
     }
@@ -2509,6 +2515,7 @@ impl TextStore {
                 // would otherwise silently re-home the index to db 0 on
                 // every FLUSH.
                 let db_index = idx.db_index;
+                let field_order = std::mem::take(&mut idx.field_order);
                 *idx = TextIndex::new_with_schema(
                     idx.name.clone(),
                     idx.key_prefixes.clone(),
@@ -2518,6 +2525,7 @@ impl TextStore {
                     idx.bm25_config,
                 );
                 idx.db_index = db_index;
+                idx.field_order = field_order;
                 // The on-disk `.tpost` still holds the flushed docs: dirty
                 // the empty index so the next flush overwrites it, rather
                 // than leaving the next boot to load and then probe-delete

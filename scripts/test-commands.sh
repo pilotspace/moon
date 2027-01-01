@@ -1580,11 +1580,9 @@ if should_run "connection"; then
     assert_moon_contains "RESET arity" "wrong number of arguments" RESET now
     assert_moon_contains "CLIENT INFO laddr is not port 0" "laddr=127.0.0.1:$PORT_RUST" CLIENT INFO
     assert_moon_contains "MEMORY DOCTOR" "Per-subsystem (resident):" MEMORY DOCTOR
-    # moon#636: clients feature-detect with MODULE LIST on connect. An empty
-    # array is the truthful answer; an unknown-command error reads as broken.
-    # Not `assert_match` — redis 8.x ships `vectorset`, so ITS list is not
-    # empty; moon loading nothing is the correct answer, not a divergence.
-    assert_moon "MODULE LIST is empty" "" MODULE LIST
+    # moon#636: clients feature-detect with MODULE LIST on connect. RedisVL
+    # refuses a server that names no search module of a recent enough version.
+    assert_moon_contains "MODULE LIST names search" "search" MODULE LIST
     assert_match "MODULE unknown sub"  MODULE BOGUS
     # task #511: MEMORY USAGE must hash the KEY, not the literal "USAGE".
     # Single-shard here, so this catches the arity/shape regression; the
@@ -2621,15 +2619,15 @@ if should_run "vector"; then
     # why nothing flagged the expectation as unsupported.
     assert_moon "FT.CREATE basic"          "OK"    FT.CREATE myidx ON HASH PREFIX 1 doc: SCHEMA embedding VECTOR HNSW 6 DIM 4 DISTANCE_METRIC L2 TYPE FLOAT32
 
-    # FLAT is a real RediSearch algorithm moon does not implement. Assert the
-    # refusal explicitly rather than letting it hide inside a row that expected
-    # success -- a gap that is asserted is a gap someone can find.
-    TOTAL=$((TOTAL + 1)); FT_FLAT=$(mcli FT.CREATE flatidx ON HASH PREFIX 1 f: SCHEMA v VECTOR FLAT 6 DIM 4 DISTANCE_METRIC L2 TYPE FLOAT32 2>&1)
-    if echo "$FT_FLAT" | qgrep -q "expected HNSW algorithm"; then
-        PASS=$((PASS + 1)); echo "  PASS: FT.CREATE VECTOR FLAT refused (moon implements HNSW only)"
-    else
-        FAIL=$((FAIL + 1)); echo "  FAIL: FT.CREATE VECTOR FLAT expected 'expected HNSW algorithm', got: $FT_FLAT"
-    fi
+    # What RedisVL and LangChain send by default: SCORE, and a FLAT field next
+    # to its filter fields.
+    assert_moon "FT.CREATE FLAT + SCORE"   "OK"    FT.CREATE flatidx ON HASH PREFIX 1 f: SCORE 1.0 SCHEMA u TAG n NUMERIC SORTABLE v VECTOR FLAT 6 DIM 4 DISTANCE_METRIC L2 TYPE FLOAT32
+    mcli HSET f:1 u 42 n 1 v 000A000A000A000A >/dev/null 2>&1
+    mcli HSET f:2 u 42 n 2 v 00zA000A000A000A >/dev/null 2>&1
+    mcli HSET f:3 u 7 n 3 v 000A000A000A000A >/dev/null 2>&1
+    assert_moon "FT.SEARCH KNN fields and order" $'2\nf:2\nn\n2\nf:1\nn\n1' FT.SEARCH flatidx "@u:{42}=>[KNN 2 @v \$q AS d]" PARAMS 2 q 000A000A000A000A RETURN 1 n SORTBY n DESC
+    assert_moon "FT.SEARCH negation NOCONTENT"   $'1\nf:3' FT.SEARCH flatidx "-@u:{42}" NOCONTENT
+    mcli FT.DROPINDEX flatidx >/dev/null 2>&1
 
     # moon#681: a VECTOR clause truncated after the algorithm keyword used to
     # panic the shard thread and abort the whole process. The row that matters
@@ -4101,7 +4099,7 @@ if should_run "temporal"; then
 
     FT_ASOF_OUT=$(PORT_RUST="$PORT_RUST" python3 - <<'PYEOF'
 import os, sys, time, struct, redis
-r = redis.Redis(host="127.0.0.1", port=int(os.environ["PORT_RUST"]))
+r = redis.Redis(host="127.0.0.1", port=int(os.environ["PORT_RUST"]), protocol=2)
 r.execute_command("FT.CREATE", "asidx", "ON", "HASH", "PREFIX", "1", "as:",
                   "SCHEMA", "vec", "VECTOR", "HNSW", "6",
                   "DIM", "4", "TYPE", "FLOAT32", "DISTANCE_METRIC", "L2")
@@ -4178,9 +4176,9 @@ import os, sys, time, struct, redis
 port = int(os.environ["PORT_RUST"])
 # Two independent redis.Redis() instances → two independent TCP sessions on
 # the server side (required for cross-client TXN isolation).
-a = redis.Redis(host="127.0.0.1", port=port, single_connection_client=True)
-b = redis.Redis(host="127.0.0.1", port=port, single_connection_client=True)
-setup = redis.Redis(host="127.0.0.1", port=port)
+a = redis.Redis(host="127.0.0.1", port=port, single_connection_client=True, protocol=2)
+b = redis.Redis(host="127.0.0.1", port=port, single_connection_client=True, protocol=2)
+setup = redis.Redis(host="127.0.0.1", port=port, protocol=2)
 try:
     setup.execute_command("FT.CREATE", "txidx", "ON", "HASH", "PREFIX", "1", "tx:",
                           "SCHEMA", "vec", "VECTOR", "HNSW", "6",

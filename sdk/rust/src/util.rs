@@ -72,12 +72,45 @@ pub fn parse_flat_kv(arr: &[Value]) -> HashMap<String, String> {
 
 // ── FT.SEARCH response ───────────────────────────────────────────────────────
 
+fn flat_pairs(pairs: Vec<(Value, Value)>) -> Vec<Value> {
+    pairs.into_iter().flat_map(|(k, v)| [k, v]).collect()
+}
+
+/// A RESP3 `FT.SEARCH` map as the list RESP2 sends.
+fn flat_search(reply: Vec<(Value, Value)>) -> Vec<Value> {
+    let mut out = vec![Value::Int(0)];
+    for (name, value) in reply {
+        match (value_to_string(&name).as_str(), value) {
+            ("total_results", total) => out[0] = total,
+            ("results", Value::Array(docs)) => {
+                for doc in docs {
+                    let Value::Map(doc) = doc else { continue };
+                    let (mut id, mut fields) = (Value::Nil, Vec::new());
+                    for (name, value) in doc {
+                        match (value_to_string(&name).as_str(), value) {
+                            ("id", key) => id = key,
+                            ("extra_attributes", Value::Map(m)) => fields = flat_pairs(m),
+                            _ => {}
+                        }
+                    }
+                    out.extend([id, Value::Array(fields)]);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parse the RESP2 response of FT.SEARCH / FT.RECOMMEND / FT.NAVIGATE / FT.EXPAND.
 ///
 /// Moon returns: `[total_count, key1, [field1, val1, ...], key2, [...], ...]`
+///
+/// Over RESP3 `FT.SEARCH` answers a map instead, read by [`flat_search`].
 pub fn parse_search_results(raw: Value) -> Vec<SearchResult> {
     let arr = match raw {
         Value::Array(a) => a,
+        Value::Map(m) => flat_search(m),
         _ => return vec![],
     };
     if arr.is_empty() {
@@ -151,6 +184,7 @@ pub fn parse_cache_search_results(raw: Value) -> CacheSearchResult {
 pub fn parse_index_info(name: String, raw: Value) -> IndexInfo {
     let arr = match raw {
         Value::Array(a) => a,
+        Value::Map(m) => flat_pairs(m),
         _ => {
             return IndexInfo {
                 name,
@@ -386,4 +420,40 @@ pub fn parse_graph_edge(raw: Value) -> Option<GraphEdge> {
         weight,
         properties,
     })
+}
+
+#[cfg(test)]
+mod resp3_tests {
+    use super::*;
+
+    fn s(v: &str) -> Value {
+        Value::BulkString(v.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn a_resp3_search_reads_like_a_resp2_one() {
+        let doc = Value::Map(vec![
+            (s("id"), s("doc:1")),
+            (
+                s("extra_attributes"),
+                Value::Map(vec![(s("__vec_score"), s("0.5")), (s("t"), s("x"))]),
+            ),
+            (s("values"), Value::Array(vec![])),
+        ]);
+        let got = parse_search_results(Value::Map(vec![
+            (s("attributes"), Value::Array(vec![])),
+            (s("total_results"), Value::Int(1)),
+            (s("results"), Value::Array(vec![doc])),
+        ]));
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].key.as_str(), got[0].score), ("doc:1", 0.5));
+        assert_eq!(got[0].fields.get("t").map(String::as_str), Some("x"));
+    }
+
+    #[test]
+    fn a_resp3_info_reads_like_a_resp2_one() {
+        let raw = Value::Map(vec![(s("num_docs"), Value::Int(7)), (s("dim"), Value::Int(4))]);
+        let info = parse_index_info("i".into(), raw);
+        assert_eq!((info.num_docs, info.dimension), (7, 4));
+    }
 }

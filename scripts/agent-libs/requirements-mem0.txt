@@ -1,0 +1,6 @@
+# Mem0 2.2.1 calls SearchIndex.set_client, which redisvl removed after 0.5, so
+# it needs its own environment.
+mem0ai==2.2.1
+redisvl==0.5.2
+redis==5.3.1
+numpy==2.6.0

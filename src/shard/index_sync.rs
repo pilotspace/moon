@@ -116,6 +116,7 @@ fn fill_first_vectors(s: &mut ShardSlice, budget: Option<std::time::Duration>) {
 /// `FT.*` command runs on this shard; the caller holds no database guard.
 pub(crate) fn before_ft_command(s: &mut ShardSlice, db_index: usize) {
     arm_index_journal();
+    crate::shard::index_backfill::first_slice(s);
     if db_index >= s.databases.db_count() {
         return;
     }

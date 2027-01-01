@@ -53,6 +53,7 @@ fn vector_meta() -> IndexMeta {
         metric: DistanceMetric::L2,
         quantization: QuantizationConfig::Sq8,
         build_mode: crate::vector::turbo_quant::collection::BuildMode::Light,
+        flat: false,
     };
     IndexMeta {
         name: b("ix"),

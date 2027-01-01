@@ -85,6 +85,37 @@ class TestParseSearchResults:
         assert results[0].fields["title"] == "World"
 
 
+class TestResp3Replies:
+    """redis-py 8 negotiates RESP3, where these replies are maps."""
+
+    RAW = {
+        b"attributes": [],
+        b"total_results": 1,
+        b"results": [
+            {b"id": b"doc:1", b"extra_attributes": {b"__vec_score": b"0.5", b"t": b"x"}, b"values": []}
+        ],
+        b"format": b"STRING",
+        b"warning": [],
+    }
+
+    def test_search(self) -> None:
+        (hit,) = _parse_search_results(self.RAW)
+        assert (hit.key, hit.score, hit.fields) == ("doc:1", 0.5, {"t": "x"})
+
+    def test_hybrid_stream_counts(self) -> None:
+        from moondb.text import _parse_text_search_results
+
+        hits, streams = _parse_text_search_results(
+            {**self.RAW, b"bm25_hits": 3, b"dense_hits": 2}, return_stream_hits=True
+        )
+        assert [h.id for h in hits] == ["doc:1"]
+        assert streams == {"bm25": 3, "dense": 2}
+
+    def test_info(self) -> None:
+        info = _parse_index_info("i", {b"num_docs": 7, b"dimension": 4, b"distance_metric": b"IP"})
+        assert (info.num_docs, info.dimension, info.distance_metric) == (7, 4, "IP")
+
+
 class TestParseCacheSearchResults:
     """Test FT.CACHESEARCH response parsing."""
 

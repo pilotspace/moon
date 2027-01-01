@@ -9,11 +9,12 @@
 //! Module-level imports use `crate::` paths per CLAUDE.md Module Structure rule.
 
 use bytes::Bytes;
-use ordered_float::OrderedFloat;
 
 use crate::command::vector_search::{extract_bulk, matches_keyword, parse_u32};
 use crate::protocol::Frame;
 use crate::vector::filter::FilterExpr;
+
+use super::filter_grammar::{FilterTree, parse_filter_tree};
 
 // -- KNN query string parsing --
 
@@ -53,7 +54,8 @@ pub(crate) fn parse_knn_query(query: &[u8]) -> Option<(usize, Option<Bytes>, Byt
     // param (e.g. `$vec AS score`). The closing `]` may also be glued onto
     // the alias rather than the param. Take only the first whitespace-bounded
     // token, then strip a trailing `]`.
-    let param_str = param_start.trim().trim_end_matches(']');
+    // What follows the bracket (`=>{$YIELD_DISTANCE_AS: d}`) is not the param.
+    let param_str = param_start.split(']').next().unwrap_or("").trim();
     let param_token = param_str.split_whitespace().next().unwrap_or("");
     let param_token = param_token.trim_end_matches(']');
     if !param_token.starts_with('$') {
@@ -183,6 +185,15 @@ impl FilterParse {
         }
     }
 
+    fn from_tree(tree: Option<FilterTree>) -> FilterParse {
+        match tree {
+            Some(FilterTree::Expr(e)) => FilterParse::parsed(e),
+            // `(*)`: the caller spelled "every document" as a filter.
+            Some(FilterTree::All) => FilterParse::Absent,
+            None => FilterParse::Invalid(ERR_INVALID_FILTER),
+        }
+    }
+
     /// Collapse to the `Option` the search path wants, or the error frame the
     /// dispatch layer must return instead.
     pub(crate) fn into_option(self) -> Result<Option<FilterExpr>, Frame> {
@@ -207,10 +218,7 @@ pub(crate) fn parse_filter_clause(args: &[Frame]) -> FilterParse {
             let Some(filter_str) = extract_bulk(&args[i]) else {
                 return FilterParse::Invalid(ERR_INVALID_FILTER);
             };
-            return match parse_filter_string(&filter_str) {
-                Some(e) => FilterParse::parsed(e),
-                None => FilterParse::Invalid(ERR_INVALID_FILTER),
-            };
+            return FilterParse::from_tree(parse_filter_tree(&filter_str));
         }
         i += 1;
     }
@@ -237,9 +245,16 @@ pub(crate) fn parse_inline_filter(query: &[u8]) -> FilterParse {
     if prefix.is_empty() || prefix == "*" {
         return FilterParse::Absent;
     }
-    match parse_filter_string(prefix.as_bytes()) {
-        Some(e) => FilterParse::parsed(e),
-        None => FilterParse::Invalid(ERR_INVALID_FILTER),
+    FilterParse::from_tree(parse_filter_tree(prefix.as_bytes()))
+}
+
+/// Parse an inline prefilter and, when it reads, evaluate it: the fuzz target's
+/// way in. Evaluation is included because a range the parser lets through can
+/// still panic `BTreeMap::range`.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_prefilter(query: &[u8], index: &crate::vector::filter::PayloadIndex, rows: u32) {
+    if let FilterParse::Parsed(expr) = parse_inline_filter(query) {
+        let _ = index.evaluate_bitmap(&expr, rows);
     }
 }
 
@@ -287,7 +302,7 @@ pub fn parse_session_clause(args: &[Frame]) -> Option<Bytes> {
 /// for the entire filter expression, which the caller then read as "no filter".
 /// The three now agree on syntax; the layering rule (`text/` must not import
 /// from `command/`) is why the code is not literally shared.
-fn parse_numeric_bound(s: &str) -> Option<(f64, bool)> {
+pub(super) fn parse_numeric_bound(s: &str) -> Option<(f64, bool)> {
     let (body, excl) = match s.strip_prefix('(') {
         Some(rest) => (rest, true),
         None => (s, false),
@@ -297,7 +312,7 @@ fn parse_numeric_bound(s: &str) -> Option<(f64, bool)> {
 
 /// A finite number or a case-insensitive ±infinity sentinel. NaN is rejected:
 /// it would make every `OrderedFloat` comparison downstream meaningless.
-fn parse_plain_number(s: &str) -> Option<f64> {
+pub(super) fn parse_plain_number(s: &str) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
@@ -312,160 +327,16 @@ fn parse_plain_number(s: &str) -> Option<f64> {
 
 /// The most conditions one KNN prefilter may AND together — the inline
 /// `<prefilter>=>[KNN …]` prefix and the explicit `FILTER` clause alike, since
-/// both are read by `parse_filter_string`. One more is `ERR invalid FILTER
+/// both are read by `parse_filter_tree`. One more is `ERR invalid FILTER
 /// expression`, the reply for any filter that cannot be honoured as written.
 ///
 /// An input limit, for parity with the limits `HybridFilter` already puts on
 /// its own filters at parse time (depth 4, 16 leaves; `hybrid_filter.rs`) and
 /// for a bounded evaluation cost: every condition resolves a bitmap over the
 /// index's payload and is intersected with the rest, so the work one query can
-/// ask for grows with the count. This grammar is a flat AND (no OR, NOT or
-/// nesting), so it gets more room than HybridFilter's 16 leaves: 128 is 8×
-/// that, where the prefilters in this repository's scripts and functional
-/// tests use at most two conditions. A flat AND of more conditions has no use
-/// a narrower filter cannot express.
+/// ask for grows with the count. It counts leaves across the whole expression,
+/// groups and alternatives included.
 pub(crate) const MAX_KNN_FILTER_CONDITIONS: usize = 128;
-
-/// Parse filter string like "@field:{value}" or "@field:[min max]" or "@field:[lon lat radius_km]"
-/// Multiple conditions are implicitly ANDed, at most [`MAX_KNN_FILTER_CONDITIONS`] of them.
-/// Datetime filtering: epoch seconds use NumRange -- no special handling needed (FNDN-02).
-fn parse_filter_string(s: &[u8]) -> Option<FilterExpr> {
-    let s = std::str::from_utf8(s).ok()?;
-    let mut exprs: Vec<FilterExpr> = Vec::new();
-    let mut pos = 0;
-    while pos < s.len() {
-        // Skip whitespace
-        while pos < s.len() && s.as_bytes()[pos] == b' ' {
-            pos += 1;
-        }
-        if pos >= s.len() {
-            break;
-        }
-        // One more condition than the input limit allows: refused before it
-        // is read (see `MAX_KNN_FILTER_CONDITIONS`).
-        if exprs.len() == MAX_KNN_FILTER_CONDITIONS {
-            return None;
-        }
-        if s.as_bytes()[pos] != b'@' {
-            return None;
-        }
-        pos += 1; // skip @
-
-        // Read field name until : or { or [
-        let field_start = pos;
-        while pos < s.len() && !matches!(s.as_bytes()[pos], b':' | b'{' | b'[') {
-            pos += 1;
-        }
-        let field = Bytes::from(s[field_start..pos].to_owned());
-        if pos >= s.len() {
-            return None;
-        }
-
-        // Determine type
-        if s.as_bytes()[pos] == b':' {
-            pos += 1; // skip :
-        }
-
-        if pos < s.len() && s.as_bytes()[pos] == b'{' {
-            // Tag: @field:{value}
-            pos += 1;
-            let val_start = pos;
-            while pos < s.len() && s.as_bytes()[pos] != b'}' {
-                pos += 1;
-            }
-            let val_str = &s[val_start..pos];
-            if pos < s.len() {
-                pos += 1; // skip }
-            }
-            // Boolean detection: "true"/"false" (case-insensitive) -> BoolEq
-            if val_str.eq_ignore_ascii_case("true") {
-                exprs.push(FilterExpr::BoolEq { field, value: true });
-            } else if val_str.eq_ignore_ascii_case("false") {
-                exprs.push(FilterExpr::BoolEq {
-                    field,
-                    value: false,
-                });
-            } else if val_str.contains(' ') {
-                // Multi-word content -> full-text match (AND semantics)
-                let terms: Vec<Bytes> = val_str
-                    .split_whitespace()
-                    .map(|t| Bytes::from(t.to_owned()))
-                    .collect();
-                exprs.push(FilterExpr::TextMatch { field, terms });
-            } else {
-                let value = Bytes::from(val_str.to_owned());
-                exprs.push(FilterExpr::TagEq { field, value });
-            }
-        } else if pos < s.len() && s.as_bytes()[pos] == b'[' {
-            // Numeric range: @field:[min max]
-            pos += 1;
-            let range_start = pos;
-            while pos < s.len() && s.as_bytes()[pos] != b']' {
-                pos += 1;
-            }
-            let range_str = &s[range_start..pos];
-            if pos < s.len() {
-                pos += 1; // skip ]
-            }
-            let parts: Vec<&str> = range_str.split_whitespace().collect();
-            if parts.len() == 3 {
-                // Geo radius: @field:[lon lat radius_km]
-                let lon: f64 = parse_plain_number(parts[0])?;
-                let lat: f64 = parse_plain_number(parts[1])?;
-                let radius_km: f64 = parse_plain_number(parts[2])?;
-                exprs.push(FilterExpr::GeoRadius {
-                    field,
-                    lon,
-                    lat,
-                    radius_km,
-                });
-            } else if parts.len() == 2 {
-                let (min, min_excl) = parse_numeric_bound(parts[0])?;
-                let (max, max_excl) = parse_numeric_bound(parts[1])?;
-                // An inverted range is REJECTED, not swapped and not tolerated:
-                // `BTreeMap::range(min..=max)` panics when start > end, and a
-                // shard-thread panic aborts the whole process (moon#664).
-                //
-                // The comparison is plain `min > max`, with no is-finite
-                // conjunct: `[-inf +inf]` and every half-open form already
-                // satisfy `min <= max`, so guarding on finiteness excluded
-                // nothing except the inverted infinite ranges (`[+inf 5]`) it
-                // then let through. All three FT.SEARCH numeric grammars now
-                // apply this identical rule -- text/query/parse.rs always did.
-                if min > max {
-                    return None;
-                }
-                if (min - max).abs() < f64::EPSILON && !min_excl && !max_excl {
-                    exprs.push(FilterExpr::NumEq {
-                        field,
-                        value: OrderedFloat(min),
-                    });
-                } else {
-                    exprs.push(FilterExpr::NumRange {
-                        field,
-                        min: OrderedFloat(min),
-                        max: OrderedFloat(max),
-                        min_excl,
-                        max_excl,
-                    });
-                }
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    // Combine with AND
-    if exprs.is_empty() {
-        return None;
-    }
-    let mut result = exprs.remove(0);
-    for expr in exprs {
-        result = FilterExpr::And(Box::new(result), Box::new(expr));
-    }
-    Some(result)
-}
 
 // -- SPARSE clause parsing --
 
@@ -574,6 +445,13 @@ pub(crate) fn parse_as_of_clause(args: &[Frame]) -> Option<i64> {
 mod tests {
     use super::*;
 
+    fn parse_expr(s: &[u8]) -> Option<FilterExpr> {
+        match parse_filter_tree(s)? {
+            FilterTree::Expr(e) => Some(e),
+            FilterTree::All => None,
+        }
+    }
+
     /// `n` conditions, cycling through every condition kind the grammar reads.
     fn conditions(n: usize) -> String {
         const KINDS: [&str; 5] = [
@@ -622,7 +500,7 @@ mod tests {
             MAX_KNN_FILTER_CONDITIONS,
         ] {
             let s = conditions(n);
-            let e = parse_filter_string(s.as_bytes()).expect("within the limit");
+            let e = parse_expr(s.as_bytes()).expect("within the limit");
             assert_eq!(leaves(&e), n, "{n} conditions");
             // Both entry points accept it.
             let inline = format!("{s}=>[KNN 3 @vec $q]");
@@ -641,10 +519,7 @@ mod tests {
     fn a_prefilter_over_the_condition_limit_is_an_invalid_filter() {
         for n in [MAX_KNN_FILTER_CONDITIONS + 1, MAX_KNN_FILTER_CONDITIONS + 2] {
             let s = conditions(n);
-            assert!(
-                parse_filter_string(s.as_bytes()).is_none(),
-                "{n} conditions"
-            );
+            assert!(parse_expr(s.as_bytes()).is_none(), "{n} conditions");
             let inline = format!("{s}=>[KNN 3 @vec $q]");
             assert!(
                 is_invalid_filter(parse_inline_filter(inline.as_bytes())),
@@ -657,6 +532,6 @@ mod tests {
         }
         // Trailing whitespace after the last allowed condition is not a condition.
         let s = format!("{}   ", conditions(MAX_KNN_FILTER_CONDITIONS));
-        assert!(parse_filter_string(s.as_bytes()).is_some());
+        assert!(parse_expr(s.as_bytes()).is_some());
     }
 }
