@@ -533,6 +533,18 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **BEHAVIOUR CHANGE: an evicting policy no longer refuses writes with `-OOM`
+  while disk offload is on** (moon#1156). Rewriting a key that had been spilled
+  leaves a dead slot in its spill file, whose bookkeeping counts towards
+  `maxmemory` but cannot be evicted. Past half a shard's budget every write
+  answered `-OOM`, and because the compaction that frees it compared against a
+  larger limit than the write gate (the footprint correction was missing), a
+  shard could go on refusing after the load had stopped. Now the two use the
+  same budget, and the policies that evict admit the write. If the bookkeeping
+  alone exceeds the budget, or the spill queue is full, victims are dropped as
+  redis drops them (counted in `evicted_keys`) instead of spilled. `noeviction`
+  is unchanged.
+
 - **A `kill -9` during an AOF rewrite loses no acknowledged write**
   (moon#1266). Under `everysec` and `no`, records acknowledged while a rewrite
   ran were queued in memory until it ended, so a kill inside it lost all of
