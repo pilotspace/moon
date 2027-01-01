@@ -139,9 +139,9 @@ per the CI gate · Blocking `—` = tracked but never blocks a tag (see Out of S
 
 | Status | ID | Item | Evidence | Blocking |
 |---|---|---|---|---|
-| ⬜ | CLUSTER-01 | Cluster bus + gossip run on the production (monoio) runtime | `src/main.rs`: gossip/bus spawn only inside the tokio startup block; the monoio branch's own comment reads *"Monoio listener: simplified startup. Cluster bus and gossip not yet supported under monoio."* Cluster mode today only runs under `runtime-tokio`, i.e. **not** the production default. ROADMAP v0.8.0 task `C-1`. | GA |
-| ⬜ | CLUSTER-02 | Slot migration atomicity soak (MIGRATING/IMPORTING under load, crash mid-migration) | Not found; ROADMAP v0.8.0 task `C-2` | GA |
-| ⬜ | CLUSTER-03 | `CLUSTER SHARDS`, `cluster-announce-ip/port`, `cluster-config-file` parity | Not verified present; ROADMAP v0.8.0 task `C-4` | GA |
+| ⬜ | CLUSTER-01 | Cluster bus + gossip run on the production (monoio) runtime | `src/main.rs`: gossip/bus spawn only inside the tokio startup block; the monoio branch's own comment reads *"Monoio listener: simplified startup. Cluster bus and gossip not yet supported under monoio."* Cluster mode today only runs under `runtime-tokio`, i.e. **not** the production default. ROADMAP v0.8.0 task `C-1`. | — |
+| ⬜ | CLUSTER-02 | Slot migration atomicity soak (MIGRATING/IMPORTING under load, crash mid-migration) | Not found; ROADMAP v0.8.0 task `C-2` | — |
+| ⬜ | CLUSTER-03 | `CLUSTER SHARDS`, `cluster-announce-ip/port`, `cluster-config-file` parity | Not verified present; ROADMAP v0.8.0 task `C-4` | — |
 
 ### F. Security
 
@@ -154,7 +154,7 @@ per the CI gate · Blocking `—` = tracked but never blocks a tag (see Out of S
 | ✅ | SEC-02 | SBOM (CycloneDX) generated per release; artifacts signed via cosign (keyless, Fulcio cert) | `release.yml` jobs `sign`: `cargo cyclonedx` (3 variant SBOMs), `cosign sign-blob --output-certificate` over every artifact + `SHA256SUMS.txt` | GA |
 | ✅ | THREAT-01 | `docs/THREAT-MODEL.md` published | `docs/THREAT-MODEL.md` | GA |
 | ✅ | SEC-07 | `SECURITY.md` disclosure policy is accurate | Fixed by ROADMAP `H-4`: `SECURITY.md` now states the release-agnostic policy — only the latest released minor line gets security fixes pre-1.0; 18-month LTS begins at v1.0.0. No per-release staleness possible anymore. | GA |
-| ⬜ | ENCRYPT-01 | Encryption at rest (WAL/AOF/RDB) | No `encryption`/`AES` feature or config surface found. ROADMAP v0.9.0 task `E-1`. | GA |
+| ⬜ | ENCRYPT-01 | Encryption at rest (WAL/AOF/RDB) | No `encryption`/`AES` feature or config surface found. ROADMAP v0.9.0 task `E-1`. | — |
 
 `SUPPLY-01` (`cargo audit`/`cargo deny` not CI-wired) also belongs here conceptually — tracked once,
 in the Toolchain & Release Hygiene table above, to avoid double-counting the same gap.
@@ -167,7 +167,7 @@ in the Toolchain & Release Hygiene table above, to avoid double-counting the sam
 | ✅ | SLOWLOG-01 | Redis-compatible `SLOWLOG` | `src/admin/slowlog.rs`, dispatch entries in `src/command/mod.rs` / `metadata.rs` | GA |
 | ✅ | HEALTH-01 | `/healthz` + `/readyz` endpoints | `src/admin/http_server.rs` | GA |
 | ✅ | CONFIG-01 | `moon --check-config` validator | `src/config.rs` (`check_config` flag), `src/main.rs`, `src/config/conf_file.rs` | GA |
-| ⬜ | OTEL-01 | OTLP trace export | Feature namespace `otel` reserved in `Cargo.toml` but unwired (no `tracing-opentelemetry`/`opentelemetry-otlp` dependency yet). ROADMAP v0.9.0 task `E-5`. | GA |
+| ⬜ | OTEL-01 | OTLP trace export | Feature namespace `otel` reserved in `Cargo.toml` but unwired (no `tracing-opentelemetry`/`opentelemetry-otlp` dependency yet). ROADMAP v0.9.0 task `E-5`. | — |
 | ⬜ | LOGFMT-01 | `--log-format json` structured logs | Not found. ROADMAP v0.9.0 task `E-5`. | GA |
 
 ### H. Compatibility & Ecosystem
@@ -192,6 +192,18 @@ in the Toolchain & Release Hygiene table above, to avoid double-counting the sam
 | ✅ | REL-07 | Tag-triggered release pipeline | `.github/workflows/release.yml` (`on: push: tags: 'v[0-9]*'`) | GA |
 | ⬜ | REL-08 | Performance regression suite pinned in CI (bench-compare vs recorded baselines) | Not found — see `PERF-01` above | GA |
 
+### J. Agent memory
+
+The v1.0 goal: a self-hosted memory database for AI agents.
+
+| Status | ID | Item | Evidence | Blocking |
+|---|---|---|---|---|
+| ⬜ | AGENT-INSTALL-01 | The installer and Docker image of the newest release work on a clean machine, checked on every release | Releases v0.8.5–v0.8.9 have no assets; `install.sh` stops with a 404 (checked 2027-01-01) | GA |
+| ⬜ | AGENT-LIBS-01 | RedisVL (filtered search, semantic cache, message history), LangChain vector store, LangGraph checkpoints and store, and Mem0 pass unmodified on 1 and 4 shards, in CI | 0 of 7 pass on `1f42e0f`; Redis 8.12.2 passes 7 (checked 2027-01-01). Blockers: `FT.CREATE` `SCORE` and `FLAT`, filter syntax, no JSON type, no search module version | GA |
+| ⬜ | AGENT-TRUST-01 | Crash matrix green 14 nights in a row, and no open issue loses confirmed writes, keeps half a transaction or returns deleted data | Open: moon#1266, moon#1300, moon#1243 | GA |
+| ⬜ | AGENT-SPEED-01 | 1M real 384-d embeddings: recall ≥ 0.95, at least as fast as Redis 8 on the same Linux machine | Not measured on current code; see `VEC-384-01` | GA |
+| ⬜ | AGENT-USERS-01 | Three projects outside the team have each run Moon for 30 days | None known | GA |
+
 ## Out of Scope
 
 Never blocks any tag (deliberate, standing non-goals — see ROADMAP §7):
@@ -203,6 +215,7 @@ Never blocks any tag (deliberate, standing non-goals — see ROADMAP §7):
 | Multi-master / active-active, cross-region replication | Not in Moon's architectural scope; single-datacenter async replication only |
 | Redis dense/sparse HLL internals (`PFDEBUG`/`PFSELFTEST`) | Not reimplemented |
 | Decode+re-encode vector segment merging | Recall collapse (0.73→0.0005, measured); GraphUnion merge only |
+| Cluster mode (`CLUSTER-01..03`), encryption at rest (`ENCRYPT-01`), trace export (`OTEL-01`) | Moved after v1.0 on 2027-01-01 with the agent-memory goal; rows stay tracked |
 | GPU vector acceleration (`gpu-cuda`) | Feature-gated, not on the default path |
 | DiskANN GA, HexaHNSW GA | Experimental; recall gains not validated on real datasets at production scale |
 | Redis Functions (scripting v2) | Deferred; EVAL/EVALSHA covers scripting needs |
