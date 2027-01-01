@@ -631,11 +631,14 @@ mod tests {
                     idx.index_document(hash("k"), b"k", &hset_args(w));
                 }
                 let doc = idx.key_hash_to_doc_id[&hash("k")];
-                let stats: Vec<_> = idx
-                    .field_stats
-                    .iter()
-                    .map(|s| (s.num_docs, s.total_field_length))
-                    .collect();
+                let stats_of = |idx: &TextIndex| -> Vec<_> {
+                    let stats = idx.field_stats.iter();
+                    stats.map(|s| (s.num_docs, s.total_field_length)).collect()
+                };
+                let stats = stats_of(&idx);
+                // What a boot computes from the persisted lengths.
+                idx.recompute_field_stats();
+                assert_eq!(stats_of(&idx), stats, "a restart moves no score");
                 let lens: Vec<_> = (0..2).map(|f| idx.doc_field_lengths.get(doc, f)).collect();
                 (stats, lens)
             };

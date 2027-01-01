@@ -677,16 +677,12 @@ impl TextIndex {
         self.doc_id_to_content_checksum.get(doc_id).copied()
     }
 
-    /// `field_stats` from first principles: `num_docs` = every tracked doc
-    /// (what `index_document` counts for a new doc, for every field) and
-    /// `total_field_length` = Σ per-doc lengths. This is what a rebuild
-    /// produces; the live incremental accounting can drift from it
-    /// (`remove_doc_by_doc_id` only decrements `num_docs` for non-empty
-    /// fields), so a loaded index recomputes instead of trusting the file.
+    /// `field_stats` from first principles: `num_docs` = docs with terms in
+    /// the field and `total_field_length` = Σ per-doc lengths, which is what
+    /// `index_document` and `remove_doc_by_doc_id` keep incrementally.
     pub fn recompute_field_stats(&mut self) {
-        let docs = self.doc_id_to_key.len() as u32;
         for (f, stats) in self.field_stats.iter_mut().enumerate() {
-            stats.num_docs = docs;
+            stats.num_docs = self.doc_field_lengths.count_nonzero(f);
             stats.total_field_length = self.doc_field_lengths.sum_field(f);
         }
     }

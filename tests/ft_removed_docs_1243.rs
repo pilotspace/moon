@@ -151,15 +151,19 @@ fn assert_live(c: &mut common::Conn, live: &[String], ctx: &str) {
         "AS",
         "cnt",
     ]);
-    if live.is_empty() {
-        assert!(!agg.contains("cnt"), "{ctx}: FT.AGGREGATE {agg:?}");
-    } else {
-        let n = live.len().to_string();
-        assert!(
-            agg.split("\r\n").any(|l| l == n || l == format!(":{n}")),
-            "{ctx}: FT.AGGREGATE must count {n}: {agg:?}"
-        );
-    }
+    // One row, `[@tag, t, cnt, N]`, or none.
+    let want = match live.len() {
+        0 => "*1\r\n:0\r\n".to_owned(),
+        n => {
+            let n = n.to_string();
+            format!("\r\n$3\r\ncnt\r\n${}\r\n{n}\r\n", n.len())
+        }
+    };
+    assert!(
+        agg.starts_with('*') && agg.ends_with(&want),
+        "{ctx}: FT.AGGREGATE must count {}: {agg:?}",
+        live.len()
+    );
 }
 
 /// One route out of the keyspace: a name, and the commands that take `KEY`.

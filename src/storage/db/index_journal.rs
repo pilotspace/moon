@@ -149,6 +149,25 @@ impl Database {
         }
     }
 
+    /// The tiered copy of `key` is about to go: stop watching its deadline.
+    /// Call while its TTL can still be read. One load when nothing is watched.
+    #[inline]
+    pub(super) fn forget_tiered_deadline(&mut self, key: &[u8]) {
+        if self.index_journal.tiered_deadlines.is_empty() {
+            return;
+        }
+        let in_flight = self.spill_inflight.get(key).and_then(|p| p.ttl_ms);
+        let landed = self.cold_index.as_ref().and_then(|ci| ci.lookup(key));
+        for ttl in [in_flight, landed.and_then(|loc| loc.ttl_ms)]
+            .into_iter()
+            .flatten()
+        {
+            self.index_journal
+                .tiered_deadlines
+                .remove(&(ttl, CompactKey::from(key)));
+        }
+    }
+
     /// Withdraw every record of `key`: the caller rebuilds its documents.
     pub(crate) fn forget_index_removal(&mut self, key: &[u8]) {
         self.index_journal.removed.retain(|k| k.as_bytes() != key);
@@ -292,5 +311,29 @@ mod tests {
         db.journal_tiered(b"k", Some(now + 10));
         assert!(!db.has_index_removals(now + 10));
         assert_eq!(taken(&mut db, now + 11), [b"k"]);
+    }
+
+    #[test]
+    fn deleting_a_tiered_hash_records_it_and_drops_its_deadline_watch() {
+        arm_index_journal();
+        let now = current_time_ms();
+        let mut db = Database::new();
+        hash(&mut db, b"k");
+        db.remove(b"k");
+        db.journal_tiered(b"k", Some(now + 10));
+        // Left RAM, not on disk yet: the in-flight record is the only copy.
+        db.spill_inflight_mark(
+            Bytes::from_static(b"k"),
+            crate::storage::db::PendingSpill {
+                req_id: 1,
+                value_type: crate::persistence::kv_page::ValueType::Hash,
+                value_bytes: Bytes::from_static(b"v"),
+                ttl_ms: Some(now + 10),
+            },
+        );
+        assert!(!db.has_index_removals(now));
+        db.remove(b"k");
+        assert_eq!(taken(&mut db, now), [b"k"]);
+        assert!(!db.has_index_removals(now + 11), "no watch left");
     }
 }

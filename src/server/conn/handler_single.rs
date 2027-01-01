@@ -1647,12 +1647,12 @@ pub async fn handle_connection(
                                                             // TXN support; return value discarded.
                                                             let _ = crate::shard::spsc_handler::auto_index_hset_public(
                                                                 &mut store, &mut *ts_guard, key_bytes, a,
-                                                                conn.selected_db as u8,
+                                                                txn_db as u8,
                                                             );
                                                         } else {
                                                             let _ = crate::shard::spsc_handler::auto_index_hset_public(
                                                                 &mut store, &mut fallback_ts, key_bytes, a,
-                                                                conn.selected_db as u8,
+                                                                txn_db as u8,
                                                             );
                                                         }
                                                     }
@@ -1669,7 +1669,7 @@ pub async fn handle_connection(
                                                         &mut store,
                                                         ts_guard.as_deref_mut().unwrap_or(&mut fallback_ts),
                                                         a,
-                                                        conn.selected_db as u8,
+                                                        txn_db as u8,
                                                     );
                                                 } else if c.eq_ignore_ascii_case(b"HDEL")
                                                     && i < txn_results.len()
@@ -1684,7 +1684,7 @@ pub async fn handle_connection(
                                                             &mut store,
                                                             ts_guard.as_deref_mut().unwrap_or(&mut no_ts),
                                                             a,
-                                                            conn.selected_db as u8,
+                                                            txn_db as u8,
                                                         );
                                                         }
                                                 } else if (c.eq_ignore_ascii_case(b"FLUSHDB")
@@ -1700,11 +1700,11 @@ pub async fn handle_connection(
                                                     // every db.
                                                     if c.eq_ignore_ascii_case(b"FLUSHDB") {
                                                         vs.lock().clear_all_contents_for_db(
-                                                            conn.selected_db as u8,
+                                                            txn_db as u8,
                                                         );
                                                         if let Some(ref ts) = text_store {
                                                             ts.lock().clear_all_contents_for_db(
-                                                                conn.selected_db as u8,
+                                                                txn_db as u8,
                                                             );
                                                         }
                                                     } else {

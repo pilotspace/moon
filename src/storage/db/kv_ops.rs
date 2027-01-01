@@ -649,9 +649,10 @@ impl Database {
     /// spill landed — and committed to the manifest, so it survived restart.
     #[inline]
     fn remove_cold_only(&mut self, key: &[u8]) -> bool {
-        self.spill_inflight_forget(key);
+        self.forget_tiered_deadline(key);
+        let in_flight = self.spill_inflight_forget(key);
         let removed = self.cold_index.as_mut().is_some_and(|ci| ci.remove(key));
-        if removed {
+        if removed || in_flight {
             self.journal_removed_cold(key);
         }
         removed

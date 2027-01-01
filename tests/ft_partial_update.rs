@@ -227,14 +227,14 @@ fn an_expired_field_leaves_the_indexes() {
                 ]),
                 ":5\r\n"
             );
-            let r = c.send(&["HPEXPIRE", &key, "50", "FIELDS", "1", field]);
-            assert!(r.contains(":1"), "HPEXPIRE {field}: {r:?}");
             assert_found(
                 &mut c,
                 &key,
                 &[],
                 &format!("shards={shards} {field}: before"),
             );
+            let r = c.send(&["HPEXPIRE", &key, "50", "FIELDS", "1", field]);
+            assert!(r.contains(":1"), "HPEXPIRE {field}: {r:?}");
         }
         std::thread::sleep(Duration::from_millis(600));
         for field in ["body", "tag", "n"] {
@@ -334,6 +334,44 @@ fn a_vector_written_last_is_found_through_every_prefilter() {
         ]);
         let found = r.split("\r\n").filter(|l| l.starts_with("d:")).count();
         assert_eq!(found, 6, "shards={shards}: late and moved: {r:?}");
+        drop(c);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Each vector field numbers its vectors itself, and prefilter values are kept
+/// under the first field's numbers. `A` has no second vector, so the two
+/// numberings differ from the first document on.
+#[test]
+fn a_prefilter_on_a_second_vector_field_matches_by_document() {
+    for shards in [1usize, 4] {
+        let dir = common::unique_test_dir(&format!("ft-second-vec-s{shards}"));
+        let (guard, mut c) = spawn(&dir, shards);
+        let mut cmd = vec!["FT.CREATE", "two", "ON", "HASH", "PREFIX", "1", "d:"];
+        cmd.extend(["SCHEMA", "tag", "TAG"]);
+        for name in ["v1", "v2"] {
+            cmd.extend([name, "VECTOR", "HNSW", "6", "TYPE", "FLOAT32"]);
+            cmd.extend(["DIM", "4", "DISTANCE_METRIC", "L2"]);
+        }
+        let r = c.send(&cmd);
+        assert!(r.starts_with("+OK"), "FT.CREATE: {r:?}");
+        c.send(&["HSET", "d:{x}A", "tag", "red", "v1", VEC]);
+        c.send(&["HSET", "d:{x}B", "tag", "blue", "v1", VEC, "v2", VEC]);
+        // More near misses than the first round of candidates holds.
+        for i in 0..40 {
+            let key = format!("d:{{x}}{i}");
+            c.send(&["HSET", &key, "tag", "green", "v1", VEC, "v2", VEC]);
+        }
+        c.send(&["HSET", "d:{x}far", "tag", "rare", "v1", VEC, "v2", VEC2]);
+        for (tag, want) in [("red", ""), ("blue", "d:{x}B"), ("rare", "d:{x}far")] {
+            let query = format!("@tag:{{{tag}}}=>[KNN 2 @v2 $q]");
+            let r = c.send(&["FT.SEARCH", "two", &query, "PARAMS", "2", "q", VEC]);
+            assert!(r.starts_with('*'), "{query}: {r:?}");
+            let found: Vec<&str> = r.split("\r\n").filter(|l| l.starts_with("d:")).collect();
+            let want: Vec<&str> = [want].into_iter().filter(|w| !w.is_empty()).collect();
+            assert_eq!(found, want, "shards={shards} {query}");
+        }
         drop(c);
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);

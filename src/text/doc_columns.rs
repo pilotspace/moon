@@ -302,6 +302,16 @@ impl DocLengths {
         }
     }
 
+    /// Docs whose `field` has a length.
+    #[must_use]
+    pub fn count_nonzero(&self, field: usize) -> u32 {
+        if field >= self.stride {
+            return 0;
+        }
+        let lens = self.vals.iter().skip(field).step_by(self.stride);
+        lens.filter(|&&v| v != 0).count() as u32
+    }
+
     /// Σ over every doc of `field`'s length.
     #[must_use]
     pub fn sum_field(&self, field: usize) -> u64 {
@@ -482,6 +492,7 @@ mod tests {
         assert_eq!(l.get(4, 2), 0, "out-of-stride field reads 0");
         assert_eq!(l.sum_field(0), 10);
         assert_eq!(l.sum_field(1), 9);
+        assert_eq!((l.count_nonzero(0), l.count_nonzero(9)), (2, 0));
         l.clear(4);
         assert_eq!(l.sum_field(0), 3);
         assert_eq!(l.row(1), Some(&[3u32, 0][..]));

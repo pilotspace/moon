@@ -3431,6 +3431,7 @@ pub fn auto_hdel_fields(
 
     let key_hash = xxhash_rust::xxh64::xxh64(key.as_ref(), 0);
     let matching = vector_store.find_matching_index_names_for_db(key.as_ref(), db_index);
+    let mut payload_changed = false;
     for idx_name in matching {
         let Some(idx) = vector_store.get_index_mut(&idx_name) else {
             continue;
@@ -3447,9 +3448,13 @@ pub fn auto_hdel_fields(
             vector_store.mark_deleted_for_key_in_index(&idx_name, key.as_ref());
         } else if let Some(&global_id) = idx.key_hash_to_global_id.get(&key_hash) {
             for field in &fields {
+                payload_changed |= idx.payload_index.holds(field, global_id);
                 idx.payload_index.remove_field(field, global_id);
             }
         }
+    }
+    if payload_changed {
+        vector_store.bump_version();
     }
 }
 
