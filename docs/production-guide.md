@@ -851,6 +851,9 @@ Do not wait for `LASTSAVE` to change instead: it has one-second resolution
 and moves only when a save succeeds, so after a failed save (a full disk, an
 unwritable directory) an unbounded `while LASTSAVE == before` loop never ends.
 
+Moon writes one snapshot per shard, `shard-N/shard-N.rrdshard`. It does not
+write a `dump.rdb`. A snapshot holds the keyspace at the moment of the save.
+
 ### AOF backup
 
 ```bash
