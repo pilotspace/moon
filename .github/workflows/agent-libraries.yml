@@ -1,0 +1,57 @@
+name: Agent libraries
+# RedisVL, LangChain and Mem0, unmodified, against moon on 1 and 4 shards.
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "scripts/agent-libs/**"
+      - ".github/workflows/agent-libraries.yml"
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-libraries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  moon:
+    name: Moon, 1 and 4 shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: agent-libraries
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build moon
+        run: cargo build --profile release-fast
+      - name: Run the libraries
+        run: scripts/agent-libs/run.sh target/release-fast/moon
+
+  # The same checks against Redis itself: a check that fails here is wrong, not
+  # a moon bug.
+  redis:
+    name: Redis 8 (reference)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:8
+        ports: ["6379:6379"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Run the libraries
+        run: scripts/agent-libs/run.sh redis://127.0.0.1:6379

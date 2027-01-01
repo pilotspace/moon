@@ -27,6 +27,8 @@ pub enum QueryNode {
     And(Vec<QueryNode>),
     /// Union (the `|` operator). Always ≥2 children.
     Or(Vec<QueryNode>),
+    /// Complement (`-x`): every document in the index that `x` does not match. Scores nothing.
+    Not(Box<QueryNode>),
     /// TAG membership filter `@field:{a|b}` — `values` are OR-unioned within the tag field.
     Tag { field: Bytes, values: Vec<Bytes> },
     /// NUMERIC range filter `@field:[min max]`, inclusive unless the matching bound is exclusive.

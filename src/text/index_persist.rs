@@ -41,6 +41,12 @@
 //! `version = 2`: a v2 reader stops after `count` indexes and an older binary
 //! keeps restoring the TEXT definitions it understands. Layout in
 //! `serialize_text_index_metas`.
+//!
+//! ## `TMX4` block (appended after `TMX3`)
+//!
+//! The order FT.CREATE declared the fields in. Fields are stored by kind, and
+//! clients that compare the schema FT.INFO reports with the one they want do
+//! so in order.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -105,12 +111,18 @@ pub struct TextIndexMeta {
     pub tag_fields: Vec<TagFieldDef>,
     /// NUMERIC field definitions, same block as `tag_fields`.
     pub numeric_fields: Vec<NumericFieldDef>,
+    /// Every field of the schema in the order FT.CREATE declared them, vector
+    /// fields included. Empty when the sidecar predates the `TMX4` block.
+    pub field_order: Vec<Bytes>,
 }
 
 /// Magic of the extension block appended AFTER the v2 body. A v2 reader
 /// stops after `count` indexes and never looks at it, so the file keeps
 /// `version = 2` and an older binary still restores every TEXT definition.
 const EXT_MAGIC: &[u8; 4] = b"TMX3";
+
+/// Magic of the field-order block, appended after `TMX3` by the same rule.
+const ORDER_MAGIC: &[u8; 4] = b"TMX4";
 
 /// Serialize text index metadata to bytes (current v2 format — WS5a db_index).
 pub fn serialize_text_index_metas(indexes: &[TextIndexMeta]) -> Vec<u8> {
@@ -178,7 +190,39 @@ pub fn serialize_text_index_metas(indexes: &[TextIndexMeta]) -> Vec<u8> {
         }
     }
 
+    // `TMX4` block: per index `[count: u16]` per field `[name_len: u16] [name]`.
+    buf.extend_from_slice(ORDER_MAGIC);
+    for idx in indexes {
+        buf.extend_from_slice(&(idx.field_order.len() as u16).to_le_bytes());
+        for name in &idx.field_order {
+            buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            buf.extend_from_slice(name);
+        }
+    }
+
     buf
+}
+
+/// Parse the optional `TMX4` block; same rules as [`deserialize_ext_block`].
+fn deserialize_order_block(
+    data: &[u8],
+    cursor: &mut usize,
+    metas: &mut [TextIndexMeta],
+) -> io::Result<()> {
+    if data.get(*cursor..*cursor + ORDER_MAGIC.len()) != Some(ORDER_MAGIC.as_slice()) {
+        return Ok(());
+    }
+    *cursor += ORDER_MAGIC.len();
+    for meta in metas.iter_mut() {
+        let count = read_u16(data, cursor)? as usize;
+        let mut order = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            let len = read_u16(data, cursor)? as usize;
+            order.push(Bytes::copy_from_slice(read_bytes(data, cursor, len)?));
+        }
+        meta.field_order = order;
+    }
+    Ok(())
 }
 
 /// Parse the `TMX3` block that follows the v2 body, filling `metas` in place.
@@ -232,6 +276,7 @@ fn deserialize_ext_block(
 pub fn deserialize_text_index_metas(data: &[u8]) -> io::Result<Vec<TextIndexMeta>> {
     let (mut metas, mut cursor) = deserialize_body(data)?;
     deserialize_ext_block(data, &mut cursor, &mut metas)?;
+    deserialize_order_block(data, &mut cursor, &mut metas)?;
     Ok(metas)
 }
 
@@ -309,6 +354,7 @@ fn deserialize_body(data: &[u8]) -> io::Result<(Vec<TextIndexMeta>, usize)> {
             db_index,
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
+            field_order: Vec::new(),
         });
     }
 
@@ -680,6 +726,7 @@ mod tests {
             db_index: 0,
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
+            field_order: Vec::new(),
         }
     }
 
@@ -793,7 +840,13 @@ mod tests {
     fn a_torn_extension_block_is_rejected() {
         let data = serialize_text_index_metas(&[meta_with_tag_and_numeric()]);
         let ext_at = ext_block_offset(&data);
-        for cut in ext_at + 4..data.len() {
+        // Cutting at the start of `TMX4` or inside its magic leaves an older
+        // writer's file: complete, without the field order.
+        let order_at = data
+            .windows(ORDER_MAGIC.len())
+            .rposition(|w| w == ORDER_MAGIC)
+            .expect("order block");
+        for cut in (ext_at + 4..order_at).chain(order_at + 4..data.len()) {
             assert!(
                 deserialize_text_index_metas(&data[..cut]).is_err(),
                 "cut at {cut} of {} accepted a torn block",
@@ -970,6 +1023,7 @@ mod tests {
             db_index: 0,
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
+            field_order: vec![Bytes::from_static(b"n"), Bytes::from_static(b"v")],
         };
 
         let data = serialize_text_index_metas(&[meta]);
@@ -1036,6 +1090,7 @@ mod tests {
             db_index: 0,
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
+            field_order: Vec::new(),
         };
 
         let data = serialize_text_index_metas(&[meta]);

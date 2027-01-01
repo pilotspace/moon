@@ -185,7 +185,7 @@ class CrossTierTest:
 
     def get_redis(self):
         import redis
-        return redis.Redis(host="127.0.0.1", port=self.port, decode_responses=False)
+        return redis.Redis(host="127.0.0.1", port=self.port, decode_responses=False, protocol=2)
 
     def assert_true(self, condition, msg, phase):
         if not condition:

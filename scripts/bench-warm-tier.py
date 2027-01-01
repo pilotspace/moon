@@ -218,7 +218,7 @@ class WarmTierBenchmark:
 
     def __init__(self, args):
         self.args = args
-        self.client = redis.Redis(host=args.host, port=args.port, decode_responses=False)
+        self.client = redis.Redis(host=args.host, port=args.port, decode_responses=False, protocol=2)
         self.vectors = None
         self.queries = None
         self.ground_truth = None

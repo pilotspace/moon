@@ -67,7 +67,7 @@ def bench_moon(vectors, queries, ground_truth, port, k, ef, moon_bin, dim):
         proc.kill()
         return None
 
-    r = redis.Redis(host="127.0.0.1", port=port, decode_responses=False)
+    r = redis.Redis(host="127.0.0.1", port=port, decode_responses=False, protocol=2)
 
     try:
         # Create index
@@ -185,7 +185,7 @@ def bench_redis(vectors, queries, ground_truth, port, k, dim):
             proc.kill()
             return None
 
-    r = redis.Redis(host="127.0.0.1", port=port, decode_responses=False)
+    r = redis.Redis(host="127.0.0.1", port=port, decode_responses=False, protocol=2)
 
     try:
         r.execute_command(

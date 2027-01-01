@@ -3502,6 +3502,7 @@ pub fn auto_index_hset_recover(
         text_unchanged,
         false,
         true,
+        None,
     )
 }
 
@@ -3525,7 +3526,32 @@ pub(crate) fn auto_index_whole_hash(
         &[],
         true,
         true,
+        None,
     )
+}
+
+/// Index a whole hash into the one index named, leaving every other index that
+/// covers the key as it is (`FT.CREATE` over documents that already exist).
+pub(crate) fn index_hash_into(
+    vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
+    key: &[u8],
+    args: &[crate::protocol::Frame],
+    db_index: u8,
+    index: &bytes::Bytes,
+) {
+    let _ = auto_index_hset_inner(
+        vector_store,
+        text_store,
+        key,
+        args,
+        0,
+        db_index,
+        &[],
+        true,
+        true,
+        Some(index),
+    );
 }
 
 fn auto_index_hset(
@@ -3546,6 +3572,7 @@ fn auto_index_hset(
         &[],
         true,
         false,
+        None,
     )
 }
 
@@ -3562,10 +3589,15 @@ fn auto_index_hset_inner(
     text_unchanged: &[bytes::Bytes],
     live: bool,
     whole: bool,
+    only: Option<&bytes::Bytes>,
 ) -> smallvec::SmallVec<[(bytes::Bytes, u64); 4]> {
     let mut inserted: smallvec::SmallVec<[(bytes::Bytes, u64); 4]> = smallvec::SmallVec::new();
-    let matching_names = vector_store.find_matching_index_names_for_db(key, db_index);
+    let mut matching_names = vector_store.find_matching_index_names_for_db(key, db_index);
     let mut text_matching = text_store.find_matching_index_names_for_db(key, db_index);
+    if let Some(only) = only {
+        matching_names.retain(|n| n == only);
+        text_matching.retain(|n| n == only);
+    }
     if !text_unchanged.is_empty() {
         text_matching.retain(|n| !text_unchanged.contains(n));
     }
@@ -3608,6 +3640,20 @@ fn auto_index_hset_inner(
             None => continue,
         };
         let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+
+        // The TAG declarations (separator, CASESENSITIVE) live in the text
+        // index created by the same FT.CREATE.
+        #[cfg(feature = "text-index")]
+        if let Some(text) = text_store.get_index_for_db(&idx_name, db_index) {
+            let rules = text.tag_fields.iter().filter(|t| !t.noindex).map(|t| {
+                crate::vector::filter::payload_index::TagRule {
+                    field: t.field_name.clone(),
+                    separator: t.separator,
+                    case_sensitive: t.case_sensitive,
+                }
+            });
+            idx.payload_index.set_tag_rules(rules);
+        }
 
         // Iterate ALL vector fields defined in the index.
         // For single-field indexes, this is exactly one iteration (backward compatible).
@@ -4022,6 +4068,7 @@ fn index_payload_field(
     use crate::vector::filter::payload_index::{
         payload_text_index_enabled, tag_value_is_matchable,
     };
+    payload_index.insert_declared_tag(field, value, global_id);
     if let Ok(val_str) = std::str::from_utf8(value) {
         // Geo detection: "lon,lat" pattern (two floats separated by comma)
         if let Some((lon, lat)) = parse_geo_value(val_str) {

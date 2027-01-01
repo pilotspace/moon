@@ -1492,6 +1492,7 @@ impl super::Shard {
                     // moon#1288: adaptive fast expiry slice (see the monoio
                     // tick below); this loop never stretches its 1 ms period,
                     // so the pending answer is not needed here.
+                    let _ = crate::shard::index_backfill::run_tick();
                     let _ = timers::run_active_expiry_fast(
                         &shard_databases,
                         shard_id,
@@ -2883,6 +2884,9 @@ impl super::Shard {
                         .as_ref()
                         .is_some_and(|m| m.load(std::sync::atomic::Ordering::Acquire)),
                 );
+                // FT.CREATE over existing documents: likewise one slice per
+                // tick, and no idle park before it is done.
+                let backfill_pending = crate::shard::index_backfill::run_tick();
                 let lazy_free_pending = crate::server::expiration::drain_lazy_free_tick_scaled(
                     shard_databases.db_count(),
                     per_tick_scale,
@@ -2905,7 +2909,8 @@ impl super::Shard {
                     && !hit_cap
                     && !spsc_had_work
                     && !lazy_free_pending
-                    && !expiry_backlog;
+                    && !expiry_backlog
+                    && !backfill_pending;
                 let was_idle = idle_park.is_idle();
                 let now_idle = idle_park.on_timer_tick(
                     crate::admin::metrics_setup::this_thread_commands(),

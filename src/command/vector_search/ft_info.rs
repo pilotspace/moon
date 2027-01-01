@@ -106,13 +106,7 @@ pub fn ft_info(
         Frame::BulkString(Bytes::from_static(b"index_name")),
         Frame::BulkString(idx.meta.name.clone()),
         Frame::BulkString(Bytes::from_static(b"index_definition")),
-        Frame::Array(
-            vec![
-                Frame::BulkString(Bytes::from_static(b"key_type")),
-                Frame::BulkString(Bytes::from_static(b"HASH")),
-            ]
-            .into(),
-        ),
+        index_definition(&idx.meta.key_prefixes),
         Frame::BulkString(Bytes::from_static(b"num_docs")),
         Frame::Integer(num_docs as i64),
         Frame::BulkString(Bytes::from_static(b"dimension")),
@@ -278,7 +272,201 @@ pub fn ft_info(
         items.push(Frame::Integer(1));
     }
 
+    push_indexing(&mut items, &name, db_index);
+    items.push(bulk(b"attributes"));
+    items.push(attributes(
+        Some(&idx.meta),
+        text_store.get_index_for_db(&name, db_index),
+    ));
+
     Frame::Array(items.into())
+}
+
+fn bulk(s: &'static [u8]) -> Frame {
+    Frame::BulkString(Bytes::from_static(s))
+}
+
+fn decimal(n: u32) -> Frame {
+    Frame::BulkString(Bytes::copy_from_slice(
+        itoa::Buffer::new().format(n).as_bytes(),
+    ))
+}
+
+/// `indexing`: 1 while documents older than the index are still being added.
+fn push_indexing(items: &mut Vec<Frame>, name: &[u8], db_index: u8) {
+    items.push(bulk(b"indexing"));
+    let busy = crate::shard::index_backfill::is_indexing(name, db_index);
+    items.push(Frame::Integer(i64::from(busy)));
+}
+
+/// `index_definition` as RediSearch words it. An index created without a
+/// `PREFIX` covers every hash, which RediSearch spells as one empty prefix.
+fn index_definition(prefixes: &[Bytes]) -> Frame {
+    let prefixes: Vec<Frame> = if prefixes.is_empty() {
+        vec![bulk(b"")]
+    } else {
+        prefixes.iter().cloned().map(Frame::BulkString).collect()
+    };
+    Frame::Array(
+        vec![
+            bulk(b"key_type"),
+            bulk(b"HASH"),
+            bulk(b"prefixes"),
+            Frame::Array(prefixes.into()),
+            bulk(b"default_score"),
+            bulk(b"1"),
+        ]
+        .into(),
+    )
+}
+
+/// The valueless words that may close an `attributes` entry.
+const ATTRIBUTE_FLAGS: [&[u8]; 4] = [b"CASESENSITIVE", b"NOSTEM", b"SORTABLE", b"NOINDEX"];
+
+/// The declared schema as RediSearch's `attributes`: one
+/// `[identifier, f, attribute, f, type, T, <options>…, <flags>…]` per field.
+/// Clients rebuild an index definition from it.
+fn attributes(
+    vector: Option<&crate::vector::store::IndexMeta>,
+    text: Option<&crate::text::store::TextIndex>,
+) -> Frame {
+    fn entry(field: &Bytes, kind: &'static [u8]) -> Vec<Frame> {
+        vec![
+            bulk(b"identifier"),
+            Frame::BulkString(field.clone()),
+            bulk(b"attribute"),
+            Frame::BulkString(field.clone()),
+            bulk(b"type"),
+            bulk(kind),
+        ]
+    }
+    fn flag(e: &mut Vec<Frame>, set: bool, word: &'static [u8]) {
+        if set {
+            e.push(bulk(word));
+        }
+    }
+    let mut out: Vec<(&Bytes, Frame)> = Vec::new();
+    if let Some(text) = text {
+        for f in &text.text_fields {
+            let mut e = entry(&f.field_name, b"TEXT");
+            e.push(bulk(b"WEIGHT"));
+            e.push(Frame::BulkString(Bytes::from(f.weight.to_string())));
+            flag(&mut e, f.nostem, b"NOSTEM");
+            flag(&mut e, f.sortable, b"SORTABLE");
+            flag(&mut e, f.noindex, b"NOINDEX");
+            out.push((&f.field_name, Frame::Array(e.into())));
+        }
+        #[cfg(feature = "text-index")]
+        for f in &text.tag_fields {
+            let mut e = entry(&f.field_name, b"TAG");
+            e.push(bulk(b"SEPARATOR"));
+            e.push(Frame::BulkString(Bytes::copy_from_slice(&[f.separator])));
+            flag(&mut e, f.case_sensitive, b"CASESENSITIVE");
+            flag(&mut e, f.sortable, b"SORTABLE");
+            flag(&mut e, f.noindex, b"NOINDEX");
+            out.push((&f.field_name, Frame::Array(e.into())));
+        }
+        #[cfg(feature = "text-index")]
+        for f in &text.numeric_fields {
+            let mut e = entry(&f.field_name, b"NUMERIC");
+            flag(&mut e, f.sortable, b"SORTABLE");
+            flag(&mut e, f.noindex, b"NOINDEX");
+            out.push((&f.field_name, Frame::Array(e.into())));
+        }
+    }
+    if let Some(meta) = vector {
+        for f in &meta.vector_fields {
+            let mut e = entry(&f.field_name, b"VECTOR");
+            e.extend([
+                bulk(b"algorithm"),
+                bulk(if f.flat { b"FLAT" } else { b"HNSW" }),
+                bulk(b"data_type"),
+                bulk(b"FLOAT32"),
+                bulk(b"dim"),
+                Frame::Integer(i64::from(f.dimension)),
+                bulk(b"distance_metric"),
+                Frame::BulkString(metric_to_bytes(f.metric)),
+            ]);
+            if !f.flat {
+                e.extend([
+                    bulk(b"M"),
+                    decimal(meta.hnsw_m),
+                    bulk(b"ef_construction"),
+                    decimal(meta.hnsw_ef_construction),
+                ]);
+            }
+            out.push((&f.field_name, Frame::Array(e.into())));
+        }
+    }
+    // Declared order: clients compare it with the order they asked for.
+    if let Some(text) = text {
+        let rank = |name: &Bytes| text.field_order.iter().position(|f| f == name);
+        out.sort_by_key(|(name, _)| rank(name).unwrap_or(usize::MAX));
+    }
+    Frame::Array(out.into_iter().map(|(_, e)| e).collect::<Vec<_>>().into())
+}
+
+/// An FT.INFO reply as RESP3 clients expect it: maps instead of flat pairs,
+/// with a field's valueless words gathered under `flags`.
+pub(crate) fn ft_info_resp3(reply: Frame) -> Frame {
+    fn pairs_to_map(frame: Frame) -> Frame {
+        let Frame::Array(items) = frame else {
+            return frame;
+        };
+        let mut pairs = Vec::with_capacity(items.len() / 2);
+        let mut items = items.iter().cloned();
+        while let (Some(k), Some(v)) = (items.next(), items.next()) {
+            pairs.push((k, v));
+        }
+        Frame::Map(pairs)
+    }
+    fn attribute_to_map(frame: Frame) -> Frame {
+        let Frame::Array(items) = frame else {
+            return frame;
+        };
+        let (flags, pairs): (Vec<(usize, Frame)>, Vec<(usize, Frame)>) =
+            items.iter().cloned().enumerate().partition(|(i, f)| {
+                // Names sit in the first six slots and may spell anything.
+                *i >= 6
+                    && matches!(f, Frame::BulkString(b) if ATTRIBUTE_FLAGS.contains(&b.as_ref()))
+            });
+        let pairs: Vec<Frame> = pairs.into_iter().map(|(_, f)| f).collect();
+        let flags: Vec<Frame> = flags.into_iter().map(|(_, f)| f).collect();
+        let Frame::Map(mut map) = pairs_to_map(Frame::Array(pairs.into())) else {
+            return Frame::Null;
+        };
+        map.push((bulk(b"flags"), Frame::Array(flags.into())));
+        Frame::Map(map)
+    }
+    fn each(frame: Frame, f: fn(Frame) -> Frame) -> Frame {
+        match frame {
+            Frame::Array(a) => Frame::Array(a.iter().cloned().map(f).collect::<Vec<_>>().into()),
+            other => other,
+        }
+    }
+    let Frame::Map(pairs) = pairs_to_map(reply.clone()) else {
+        return reply;
+    };
+    Frame::Map(
+        pairs
+            .into_iter()
+            .map(|(k, v)| {
+                let v = match &k {
+                    Frame::BulkString(b) if b.as_ref() == b"index_definition" => pairs_to_map(v),
+                    Frame::BulkString(b) if b.as_ref() == b"attributes" => {
+                        each(v, attribute_to_map)
+                    }
+                    Frame::BulkString(b)
+                        if matches!(b.as_ref(), b"vector_fields" | b"text_fields") =>
+                    {
+                        each(v, pairs_to_map)
+                    }
+                    _ => v,
+                };
+                (k, v)
+            })
+            .collect(),
+    )
 }
 
 /// Merge per-shard FT.INFO responses into one cluster-wide response
@@ -406,6 +594,14 @@ pub fn merge_ft_info_responses(local: Frame, remotes: &[Frame]) -> Frame {
                 }
             }
         }
+        // Busy anywhere is busy.
+        if let (Some(li), Some(ri)) = (
+            value_idx(&items, b"indexing"),
+            value_idx(r_items, b"indexing"),
+        ) && int_at(r_items, ri) == Some(1)
+        {
+            items[li] = Frame::Integer(1);
+        }
         for list_key in [b"vector_fields".as_slice(), b"text_fields".as_slice()] {
             let (Some(li), Some(ri)) = (value_idx(&items, list_key), value_idx(r_items, list_key))
             else {
@@ -474,13 +670,7 @@ fn ft_info_text_only(
         Frame::BulkString(Bytes::from_static(b"index_name")),
         Frame::BulkString(idx.name.clone()),
         Frame::BulkString(Bytes::from_static(b"index_definition")),
-        Frame::Array(
-            vec![
-                Frame::BulkString(Bytes::from_static(b"key_type")),
-                Frame::BulkString(Bytes::from_static(b"HASH")),
-            ]
-            .into(),
-        ),
+        index_definition(&idx.key_prefixes),
         Frame::BulkString(Bytes::from_static(b"num_docs")),
         Frame::Integer(idx.num_docs() as i64),
         Frame::BulkString(Bytes::from_static(b"num_terms")),
@@ -563,6 +753,10 @@ fn ft_info_text_only(
     items.push(Frame::Integer(idx.recovered_from_sidecar as i64));
     items.push(Frame::BulkString(Bytes::from_static(b"text_indexes_total")));
     items.push(Frame::Integer(1));
+
+    push_indexing(&mut items, &idx.name, idx.db_index);
+    items.push(bulk(b"attributes"));
+    items.push(attributes(None, Some(idx)));
 
     Frame::Array(items.into())
 }

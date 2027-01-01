@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow. The LangGraph checkpointer still needs the JSON type.
+  - `FT.CREATE` accepts `SCORE 1.0` and `FLAT`. `FLAT` is served near-exact: see `docs/vector-search-guide.md`.
+  - `FT.CREATE` indexes the hashes that already exist, as RediSearch does, without blocking other commands; `FT.INFO` reports `indexing`. Before, only later writes were indexed until a restart, so re-creating an index lost every document from search.
+  - `FT.SEARCH` honours `RETURN` (with `AS`), `SORTBY`, `LIMIT`, `NOCONTENT`, `WITHSCORES` and `VECTOR_RANGE`. Filters read negation, alternatives, nesting and escaped tags.
+  - `FT.INFO` reports the key prefixes and every field as it was declared, in order, also after a restart.
+  - `MODULE LIST` names a `search` module, version 2.6.0, which these libraries look for.
+
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching
   redis 8.6.1 byte for byte: flags (`on`/`off`, `bcast`, `optin`,
   `caching-yes`, `optout`, `caching-no`, `noloop`, `broken_redirect`), the
@@ -37,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named there.)
 
 ### Changed
+
+- **BEHAVIOUR CHANGE — `FT.SEARCH` replies follow RediSearch more closely.**
+  - Without `RETURN`, a document comes with all its fields. A KNN that does not name its distance with `AS` still answers the key and `__vec_score`.
+  - A distance named with `AS` is RediSearch's: `1 - cos` for COSINE and IP. `__vec_score` keeps its earlier scale, twice that.
+  - Over RESP3, `FT.SEARCH` and `FT.INFO` answer maps. moondb (Python and Rust) reads both shapes.
+  - None of this applies to `FT.SEARCH` inside `MULTI` or Lua.
 
 - **BEHAVIOUR CHANGE — SWAPDB is refused while either database has cold-tier data** (moon#1237). This covers spilled keys, and spill files not yet reclaimed, on any shard. Error: `ERR SWAPDB is not allowed while either database has keys or unreclaimed spill files in the disk-offload cold tier; after deleting or reading back its cold keys, run BGREWRITEAOF (appendonly yes) or BGSAVE (appendonly no) and retry`.
   - If another shard holds a database through the whole bounded check (a few ms), SWAPDB answers `ERR SWAPDB could not check the disk-offload cold tier of every shard, try again` and swaps nothing.
@@ -471,6 +484,9 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   and reads in chunks on a CDC read pool (a poll at a ~1M-record tail 5.8 s → 0.17 ms).
 
 ### Fixed
+
+- **A filtered KNN no longer returns documents outside its filter.** Once an index had more than one compacted segment, the graph search of every segment after the first tested the wrong document ids: in a reproduction with 3,000 documents, 86 of 200 results were outside a numeric filter. An index partitioned by a user or tenant tag could answer another user's documents.
+- **Small `k` on a small index no longer misses a true neighbour**: at least 256 candidates are re-ranked with exact distances, not `4 * k`.
 
 - **A document leaves `FT.*` results the moment its key leaves the keyspace** (moon#1243). `DEL` and `UNLINK` reached only the vector index, so full-text, tag and numeric searches returned the deleted document until a restart. Expiry, eviction, an overwriting `SET`, `RENAME`, `MOVE`, `HDEL` of the last field, and any of these from a script reached neither index.
   - Removals are now recorded where a hash leaves the table, not per command name, and applied before the next `FT.*` command on each shard it reaches. A key past its TTL is left out as soon as `GET` would miss it, whether or not a sweep has reaped it.

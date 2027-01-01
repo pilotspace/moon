@@ -132,7 +132,7 @@ def main():
         proc.kill()
         return
 
-    r = redis.Redis(host="127.0.0.1", port=args.port, decode_responses=False)
+    r = redis.Redis(host="127.0.0.1", port=args.port, decode_responses=False, protocol=2)
     try:
         r.execute_command(
             "FT.CREATE", "warm_idx", "ON", "HASH", "PREFIX", "1", "doc:",
@@ -191,7 +191,7 @@ def main():
         proc.kill()
         return
 
-    r2 = redis.Redis(host="127.0.0.1", port=args.port + 1, decode_responses=False)
+    r2 = redis.Redis(host="127.0.0.1", port=args.port + 1, decode_responses=False, protocol=2)
     try:
         r2.execute_command(
             "FT.CREATE", "warm_idx", "ON", "HASH", "PREFIX", "1", "doc:",
