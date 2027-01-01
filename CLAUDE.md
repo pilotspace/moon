@@ -123,9 +123,7 @@ scripts/ci-local.sh --quick   # host lint only — NOT the merge bar
 **Exit 4 = the moon-dev VM is unreachable**, and the run refuses before doing anything:
 with no VM every VM leg fails at 0s, and the old behaviour was to continue for ~20 more
 minutes and then blame your tests. Recreate it per
-[`docs/internal/orbstack-linux-parity.md`](docs/internal/orbstack-linux-parity.md) — and
-reinstall the Actions runner, which dies with the machine and otherwise leaves the hosted
-monoio and client-compat legs queued forever. `CI_LOCAL_VM_SEQUENTIAL=1` runs the two VM
+[`docs/internal/orbstack-linux-parity.md`](docs/internal/orbstack-linux-parity.md). `CI_LOCAL_VM_SEQUENTIAL=1` runs the two VM
 suites one after another again; they are concurrent by default (measured -44.5%, zero
 retries), and that knob is the rollback if a wall-clock-sensitive test starts failing.
 
@@ -135,7 +133,7 @@ retries), and that knob is the rollback if a wall-clock-sensitive test starts fa
 
 **Windows cannot run locally.** Before merging, always dispatch the hosted matrix — `gh workflow run ci.yml --ref <branch>` (add `console-integration.yml` / `crash-matrix.yml` when warranted). It runs only what no local gate can produce: Check (Windows), MSRV 1.94, memory steady-state.
 
-**Per-PR (hosted, ~5–8m):** Lint (`cargo fmt --check`, unsafe/unwrap audits, CHANGELOG gate — `skip-changelog` is the escape hatch) · Check (clippy ×3 + tokio nextest under `MOON_NO_URING=1`) · MSRV · memory steady-state. Fuzz and integration legs run only behind labels; console legs (`console-integration.yml`, unit + integration) run on a plain `console/**` path trigger, no label needed. **Main-push** (post-merge net, not a gate): monoio self-hosted with io_uring live, client-compat against a real redis-server, macOS, console feature. **Scheduled:** fuzz nightly 5h, crash matrix nightly + weekly soak, CodeQL and supply-chain weekly.
+**Per-PR (hosted, ~5–8m):** Lint (`cargo fmt --check`, unsafe/unwrap audits, CHANGELOG gate — `skip-changelog` is the escape hatch) · Check (clippy ×3 + tokio nextest under `MOON_NO_URING=1`) · MSRV · memory steady-state. Fuzz and integration legs run only behind labels; console legs (`console-integration.yml`, unit + integration) run on a plain `console/**` path trigger, no label needed. **Main-push** (post-merge net, not a gate): monoio on hosted arm64 with io_uring live (`scripts/ci-assert-uring.sh` proves it), client-compat against a real redis-server, macOS, console feature. **Scheduled:** fuzz nightly 5h, crash matrix nightly + weekly soak, CodeQL and supply-chain weekly.
 
 <!-- ADD:BEGIN — managed by `add.py sync-guidelines`; do not edit inside -->
 ## Parallel workstreams (multi-agent waves)

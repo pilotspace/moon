@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **CI: no workflow needs the self-hosted `moon-dev` runner any more.** The crash matrix, the default-runtime (monoio) suite and client-compat run on GitHub-hosted arm64, after every run since 2026-09-25 had expired waiting for a runner that no longer existed.
+  - `scripts/ci-assert-uring.sh` fails the monoio job if the runner would silently put moon on the epoll fallback instead of io_uring.
+  - The crash matrix steps now run with `pipefail`. Before, a failing `cargo test ... | tee` reported success.
+  - The Durability Tests job installs `redis-cli`, which its routed-script guards need.
 - **BEHAVIOUR CHANGE — SWAPDB is refused while either database has cold-tier data** (moon#1237). This covers spilled keys, and spill files not yet reclaimed, on any shard. Error: `ERR SWAPDB is not allowed while either database has keys or unreclaimed spill files in the disk-offload cold tier; after deleting or reading back its cold keys, run BGREWRITEAOF (appendonly yes) or BGSAVE (appendonly no) and retry`.
   - If another shard holds a database through the whole bounded check (a few ms), SWAPDB answers `ERR SWAPDB could not check the disk-offload cold tier of every shard, try again` and swaps nothing.
   - Redis never refuses SWAPDB. The alternative, re-tagging spill files at swap time, cannot be made crash-consistent with the logged SWAPDB record without a format change.
