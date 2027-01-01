@@ -616,8 +616,9 @@ fn recover_finish_keeps_a_document_a_live_write_recreated_mid_walk() {
         &hset(3, 777),
         0,
     );
-    crate::shard::spsc_handler::auto_delete_vectors(
+    crate::shard::spsc_handler::auto_delete_documents(
         &mut fresh,
+        &mut text_store,
         &[Frame::BulkString(Bytes::from_static(b"doc:3"))],
         0,
     );

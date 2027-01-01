@@ -1647,12 +1647,12 @@ pub async fn handle_connection(
                                                             // TXN support; return value discarded.
                                                             let _ = crate::shard::spsc_handler::auto_index_hset_public(
                                                                 &mut store, &mut *ts_guard, key_bytes, a,
-                                                                conn.selected_db as u8,
+                                                                txn_db as u8,
                                                             );
                                                         } else {
                                                             let _ = crate::shard::spsc_handler::auto_index_hset_public(
                                                                 &mut store, &mut fallback_ts, key_bytes, a,
-                                                                conn.selected_db as u8,
+                                                                txn_db as u8,
                                                             );
                                                         }
                                                     }
@@ -1663,21 +1663,30 @@ pub async fn handle_connection(
                                                 {
                                                     // Auto-delete vectors (parity with
                                                     // the HSET auto-index arm above).
-                                                    crate::shard::spsc_handler::auto_delete_vectors(
-                                                        &mut vs.lock(),
+                                                    let mut store = vs.lock();
+                                                    let mut ts_guard = text_store.as_ref().map(|t| t.lock());
+                                                    crate::shard::spsc_handler::auto_delete_documents(
+                                                        &mut store,
+                                                        ts_guard.as_deref_mut().unwrap_or(&mut fallback_ts),
                                                         a,
-                                                        conn.selected_db as u8,
+                                                        txn_db as u8,
                                                     );
                                                 } else if c.eq_ignore_ascii_case(b"HDEL")
                                                     && i < txn_results.len()
                                                     && !matches!(txn_results[i], Frame::Error(_))
                                                 {
                                                     // R4 parity inside MULTI/EXEC.
-                                                    crate::shard::spsc_handler::auto_hdel_vectors(
-                                                        &mut vs.lock(),
-                                                        a,
-                                                        conn.selected_db as u8,
-                                                    );
+                                                    {
+                                                        let mut store = vs.lock();
+                                                        let mut ts_guard = text_store.as_ref().map(|t| t.lock());
+                                                        let mut no_ts = crate::text::store::TextStore::new();
+                                                        crate::shard::spsc_handler::auto_hdel_fields(
+                                                            &mut store,
+                                                            ts_guard.as_deref_mut().unwrap_or(&mut no_ts),
+                                                            a,
+                                                            txn_db as u8,
+                                                        );
+                                                        }
                                                 } else if (c.eq_ignore_ascii_case(b"FLUSHDB")
                                                     || c.eq_ignore_ascii_case(b"FLUSHALL"))
                                                     && i < txn_results.len()
@@ -1691,11 +1700,11 @@ pub async fn handle_connection(
                                                     // every db.
                                                     if c.eq_ignore_ascii_case(b"FLUSHDB") {
                                                         vs.lock().clear_all_contents_for_db(
-                                                            conn.selected_db as u8,
+                                                            txn_db as u8,
                                                         );
                                                         if let Some(ref ts) = text_store {
                                                             ts.lock().clear_all_contents_for_db(
-                                                                conn.selected_db as u8,
+                                                                txn_db as u8,
                                                             );
                                                         }
                                                     } else {
@@ -3017,24 +3026,34 @@ pub async fn handle_connection(
                                         || d_cmd.eq_ignore_ascii_case(b"UNLINK"))
                                 {
                                     if let Some(ref vs) = vector_store {
-                                        crate::shard::spsc_handler::auto_delete_vectors(
-                                            &mut vs.lock(),
+                                        let mut store = vs.lock();
+                                        let mut ts_guard = text_store.as_ref().map(|t| t.lock());
+                                        let mut fallback_ts = crate::text::store::TextStore::new();
+                                        crate::shard::spsc_handler::auto_delete_documents(
+                                            &mut store,
+                                            ts_guard.as_deref_mut().unwrap_or(&mut fallback_ts),
                                             d_args,
                                             conn.selected_db as u8,
                                         );
                                     }
                                 }
 
-                                // R4: HDEL of an indexed vector field tombstones it.
+                                // R4: HDEL of an indexed field takes it out of the indexes.
                                 if !matches!(&response, Frame::Error(_))
                                     && d_cmd.eq_ignore_ascii_case(b"HDEL")
                                 {
                                     if let Some(ref vs) = vector_store {
-                                        crate::shard::spsc_handler::auto_hdel_vectors(
-                                            &mut vs.lock(),
-                                            d_args,
-                                            conn.selected_db as u8,
-                                        );
+                                        {
+                                            let mut store = vs.lock();
+                                            let mut ts_guard = text_store.as_ref().map(|t| t.lock());
+                                            let mut no_ts = crate::text::store::TextStore::new();
+                                            crate::shard::spsc_handler::auto_hdel_fields(
+                                                &mut store,
+                                                ts_guard.as_deref_mut().unwrap_or(&mut no_ts),
+                                                d_args,
+                                                conn.selected_db as u8,
+                                            );
+                                            }
                                     }
                                 }
 

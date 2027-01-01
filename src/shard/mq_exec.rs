@@ -395,7 +395,7 @@ fn replicate_mq_record(
 // `replay_mq_wal` had no way to represent "this queue was deleted after
 // these pushes": a kill-9 after such a delete resurrected the full
 // pre-delete content on restart. These hooks mirror the vector/text
-// index-parity hooks (`auto_delete_vectors` / `auto_flush_indexes` in
+// index-parity hooks (`auto_delete_documents` / `auto_flush_indexes` in
 // `spsc_handler.rs`) and the WS.DROP `WorkspaceDrop` precedent, and are
 // called from every connection-layer write path AFTER the generic command
 // already succeeded (same call shape as those hooks) — using DIRECT field

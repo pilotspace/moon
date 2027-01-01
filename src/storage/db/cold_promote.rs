@@ -146,6 +146,9 @@ impl Database {
             }
             return false;
         };
+        // The hot deadline index takes over; an expired copy above keeps its
+        // watch, which is what tells the search indexes.
+        self.forget_tiered_deadline(key);
         self.spill_inflight_forget(key);
         // moon#1232: a read's promotion is no keyspace change.
         let _quiet = crate::admin::metrics_setup::mute_keyspace_changes();
@@ -240,7 +243,8 @@ impl Database {
                     // moon#1232: bringing a cold value back into RAM changes
                     // nothing in the keyspace — a GET must not count.
                     let _quiet = crate::admin::metrics_setup::mute_keyspace_changes();
-                    self.set(key, entry);
+                    // Nor is it an overwrite: the document is still right.
+                    self.without_index_removals(|db| db.set(key, entry));
                 }
                 if let Some(ref mut ci) = self.cold_index {
                     ci.remove(key);
@@ -345,7 +349,7 @@ impl Database {
     /// and disk access to do safely) — the proactive sweep and the
     /// promoting paths handle reclamation.
     #[inline]
-    pub(super) fn cold_contains_alive(&self, key: &[u8], now_ms: u64) -> bool {
+    pub(crate) fn cold_contains_alive(&self, key: &[u8], now_ms: u64) -> bool {
         // A key whose spill is still in flight is in neither hot nor cold,
         // but it exists — the client's write was acked and nothing deleted
         // it. Answering `false` here is what made EXISTS deny live keys and

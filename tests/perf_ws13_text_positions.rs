@@ -76,7 +76,12 @@ fn golden_corpus() -> TextIndex {
         index(&mut idx, d, &args);
     }
     for d in (0..900u32).step_by(7) {
-        let args = body_frames(b"body", text(d, 99, 2 + d % 13));
+        // Name every field the document has: an update that leaves one out keeps it indexed, and
+        // the pinned bytes are about the layout, not about what a partial update keeps.
+        let mut args = body_frames(b"body", text(d, 99, 2 + d % 13)).to_vec();
+        if d % 4 != 0 {
+            args.extend(body_frames(b"title", text(d, 7, 1 + d % 3)));
+        }
         index(&mut idx, d, &args);
     }
     for d in (3..2_400u32).step_by(17) {
@@ -93,7 +98,11 @@ fn golden_corpus() -> TextIndex {
 /// deletes 141 documents it never re-adds: its file is now the same layout with every doc id
 /// replaced by its rank among the live ids (same length, 293,326 bytes). Verified when the value
 /// was taken: with the renumbering disabled the encoding still hashes to `0xe4dc_7f45_6580_79e0`.
-const GOLDEN_TPOST_XXH64: u64 = 0x6424_a6f3_373f_a40d;
+///
+/// Until partial updates kept the fields they do not name, the corpus re-indexed 129 documents
+/// with `body` alone and the pin was `0x6424_a6f3_373f_a40d`. The corpus now names every field on
+/// an update. Same layout: the code before that change gives this value for this corpus too.
+const GOLDEN_TPOST_XXH64: u64 = 0x6630_cca4_7991_7bbd;
 
 #[test]
 fn tpost_bytes_are_unchanged_by_the_position_layout() {
@@ -129,9 +138,9 @@ fn golden_corpus_with_reuse() -> TextIndex {
     idx
 }
 
-/// xxh64 of `golden_corpus_with_reuse()`'s encoding (311,915 bytes) — the same with and without
+/// xxh64 of `golden_corpus_with_reuse()`'s encoding (314,511 bytes) — the same with and without
 /// the moon#1220 renumbering (the index has no holes; both were checked when it was taken).
-const GOLDEN_REUSE_TPOST_XXH64: u64 = 0x0e9d_e59f_a98b_a6de;
+const GOLDEN_REUSE_TPOST_XXH64: u64 = 0xce69_fb0a_d770_b59a;
 
 /// moon#1226: a doc-id-reuse case in the golden set — reused ids interleave with old ones in
 /// every posting, and the file must still round-trip and stay stable.

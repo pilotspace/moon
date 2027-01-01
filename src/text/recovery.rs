@@ -265,7 +265,7 @@ mod tests {
     /// are the live copies) and still remove `t:3`.
     #[test]
     fn finish_keeps_docs_the_live_path_wrote_during_the_walk() {
-        use crate::shard::spsc_handler::{auto_delete_vectors, auto_index_hset_public};
+        use crate::shard::spsc_handler::{auto_delete_documents, auto_index_hset_public};
         use crate::vector::store::VectorStore;
 
         let (mut store, mut rec) = store_with_loaded_index();
@@ -282,7 +282,7 @@ mod tests {
             let args = frames(k, &[("body", body)]);
             let _ = auto_index_hset_public(&mut vs, &mut store, k.as_bytes(), &args, 0);
         }
-        auto_delete_vectors(&mut vs, &frames("t:3", &[]), 0);
+        auto_delete_documents(&mut vs, &mut store, &frames("t:3", &[]), 0);
 
         rec.finish(&mut store, vs.recovery_live_writes());
         let idx = store.get_index(b"ix").unwrap();

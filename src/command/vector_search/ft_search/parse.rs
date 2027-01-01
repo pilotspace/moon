@@ -183,16 +183,6 @@ impl FilterParse {
         }
     }
 
-    /// Try `next` only when nothing was supplied here. An `Invalid` short-
-    /// circuits: falling through from an unreadable explicit FILTER to the
-    /// inline prefix is how a rejected filter turned back into no filter.
-    pub(crate) fn or_else(self, next: impl FnOnce() -> FilterParse) -> FilterParse {
-        match self {
-            FilterParse::Absent => next(),
-            other => other,
-        }
-    }
-
     /// Collapse to the `Option` the search path wants, or the error frame the
     /// dispatch layer must return instead.
     pub(crate) fn into_option(self) -> Result<Option<FilterExpr>, Frame> {
@@ -251,6 +241,22 @@ pub(crate) fn parse_inline_filter(query: &[u8]) -> FilterParse {
         Some(e) => FilterParse::parsed(e),
         None => FilterParse::Invalid(ERR_INVALID_FILTER),
     }
+}
+
+/// The KNN prefilter of an `FT.SEARCH`: its `FILTER` clause AND its inline
+/// `<prefilter>=>[KNN …]` prefix (moon#1239). Given both, a document has to
+/// meet both; the prefix used to be ignored beside a clause, which answered
+/// rows the query had excluded.
+///
+/// The single resolution for every shard count. Either one unreadable is the
+/// ERR, judged clause first (moon#648).
+pub(crate) fn parse_knn_filter(args: &[Frame], query: &[u8]) -> Result<Option<FilterExpr>, Frame> {
+    let clause = parse_filter_clause(args).into_option()?;
+    let inline = parse_inline_filter(query).into_option()?;
+    Ok(match (clause, inline) {
+        (Some(a), Some(b)) => Some(FilterExpr::And(Box::new(a), Box::new(b))),
+        (a, b) => a.or(b),
+    })
 }
 
 /// Parse SESSION clause from FT.SEARCH args.

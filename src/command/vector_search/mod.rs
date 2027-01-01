@@ -43,8 +43,8 @@ pub use ft_match_all::{match_all_local, try_match_all_vector_only, vector_only_m
 #[cfg(feature = "graph")]
 pub use ft_search::ft_search_with_graph;
 pub use ft_search::{
-    FtSearchPlan, ft_search, ft_search_capture, merge_search_results, parse_ft_search_args,
-    parse_session_clause, search_local, search_local_filtered,
+    FtSearchArgs, FtSearchPlan, ft_search, ft_search_capture, merge_search_results,
+    parse_ft_search_args, parse_session_clause, search_local, search_local_filtered,
 };
 #[cfg(feature = "text-index")]
 pub use ft_text_search::{

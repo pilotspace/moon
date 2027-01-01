@@ -164,6 +164,12 @@ impl Database {
         if credit > 0 {
             self.credit_memory(credit);
         }
+        if matches!(
+            outcome,
+            ReapOutcome::FieldsRemoved | ReapOutcome::Downgraded
+        ) {
+            self.journal_removed_fields(key);
+        }
         outcome
     }
 }

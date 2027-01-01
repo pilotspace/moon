@@ -1728,7 +1728,11 @@ fn evict_batch_durable(
             // `Database::remove` ALSO clears any cold copy of the key (D1: DEL must
             // not resurrect a stale cold entry via read-through) -- so the ColdIndex
             // insert MUST come AFTER remove, or `remove` wipes out the entry added.
-            victim::remove(db, &entry.key);
+            if db.cold_index.is_some() {
+                victim::remove_tiered(db, &entry.key, entry.ttl_ms);
+            } else {
+                victim::remove(db, &entry.key);
+            }
             if let Some(ref mut ci) = db.cold_index {
                 ci.insert(
                     entry.key,
@@ -1840,7 +1844,7 @@ fn evict_one_async_spill(
         // itself. Both calls run synchronously on the shard thread with no
         // `.await` between them, so no reader can catch the key between
         // planes.
-        victim::remove(db, key.as_bytes());
+        victim::remove_tiered(db, key.as_bytes(), ttl_ms);
 
         // NOTE: we still do NOT insert a tentative cold_index entry here.
         // Under batching the (page_idx, slot_idx) are unknown at evict time;

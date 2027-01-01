@@ -685,8 +685,8 @@ fn multishard_text_search_cross_db_invisible() {
     thread::sleep(Duration::from_millis(200));
 
     // A db-3 connection must NEVER see real hits from db-0's index. Under
-    // multi-shard fan-out, `merge_search_results`/text-merge deliberately
-    // "skip errored shards" (each shard independently returns "Unknown Index
+    // multi-shard fan-out the text merge deliberately
+    // "skips errored shards" (each shard independently returns "Unknown Index
     // name" / "no such index" for a foreign db_index, then the coordinator
     // merges the survivors) — so the wire-visible outcome here is a
     // zero-result OK array, not a propagated error (that differs from the
@@ -738,12 +738,9 @@ fn multishard_knn_search_cross_db_invisible() {
     hset_vec(&mut c0, "msknn:1", [1.0, 0.0, 0.0, 0.0]).unwrap();
     thread::sleep(Duration::from_millis(200));
 
-    // Same merge-skips-errored-shards nuance as the text case above: a
-    // foreign db_index yields an empty OK array (all 4 shards independently
-    // returned "Unknown Index name" for db 3, and the coordinator's
-    // `merge_search_results` drops errored-shard responses rather than
-    // propagating them) rather than a hard error. Either shape is safe; the
-    // regression to guard against is `msknn:1` actually appearing.
+    // No shard knows the index from db 3, and a shard's error is the reply
+    // (moon#1239). An empty array would be safe too; the regression to guard
+    // against is `msknn:1` actually appearing.
     let resp = ft_search_knn(&mut c3, "ms_knn_idx", [1.0, 0.0, 0.0, 0.0]);
     match resp {
         Err(_) => {}
@@ -806,7 +803,7 @@ fn multishard_ft_list_scoped_per_db() {
 // Round 3 closed the READ-path leak (a foreign db's FT.SEARCH/scatter could
 // see another db's index). A follow-up adversarial review found the
 // auto-index/auto-unindex WRITE-path hooks (`auto_index_hset`,
-// `auto_delete_vectors` in `src/shard/spsc_handler.rs`) were never
+// `auto_delete_documents` in `src/shard/spsc_handler.rs`) were never
 // db-scoped despite the round-2 CHANGELOG claiming they were: a HSET/DEL
 // issued from ANY db, matching an index's PREFIX by pure string match, fed
 // or tombstoned that index regardless of which db actually owns it. This is
@@ -875,7 +872,7 @@ fn write_path_auto_index_does_not_leak_across_db() {
 /// db 0's own index), then `DEL doc:y` issued from db 5 (same key, foreign
 /// db — a purely coincidental key collision across independent keyspaces,
 /// which Redis dbs are supposed to be). Round 4's fix
-/// (`auto_delete_vectors` -> `mark_deleted_for_key_for_db`) must make db 5's
+/// (`auto_delete_documents` -> `mark_deleted_for_key_for_db`) must make db 5's
 /// DEL a no-op against db 0's index: `doc:y` must remain searchable from
 /// db 0 afterward.
 #[test]
@@ -921,7 +918,7 @@ fn write_path_auto_delete_does_not_leak_across_db() {
                 matches!(items.first(), Some(redis::Value::Int(n)) if *n > 0),
                 "doc:y must remain searchable (real hits) from db 0 after db \
                  5's same-name DEL — this is adversarial review round-4 \
-                 finding (auto_delete_vectors unscoped by db_index), got {r0:?}"
+                 finding (auto_delete_documents unscoped by db_index), got {r0:?}"
             );
         }
         other => panic!(

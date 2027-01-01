@@ -486,6 +486,20 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **A document leaves `FT.*` results the moment its key leaves the keyspace** (moon#1243). `DEL` and `UNLINK` reached only the vector index, so full-text, tag and numeric searches returned the deleted document until a restart. Expiry, eviction, an overwriting `SET`, `RENAME`, `MOVE`, `HDEL` of the last field, and any of these from a script reached neither index.
+  - Removals are now recorded where a hash leaves the table, not per command name, and applied before the next `FT.*` command on each shard it reaches. A key past its TTL is left out as soon as `GET` would miss it, whether or not a sweep has reaped it.
+  - A key that is deleted and re-created keeps nothing of its old document. A hash spilled to the cold tier stays searchable.
+  - The first `FT.*` command after a mass expiry pays for that cleanup.
+- **Changing some fields of an indexed hash no longer disturbs the others.** `HSET` of any field, declared or not, took the document out of full-text search for every `TEXT` field the command did not name, until those fields were written again or the server restarted.
+  - `HSET` of the vector alone also lost the `TAG`, `NUMERIC` and `TEXT` values that `<prefilter>=>[KNN …]` reads.
+  - A field removed by `HDEL`, `HGETDEL` or a field TTL now leaves the indexes. It stayed searchable, as text, tag, number and KNN prefilter.
+  - A vector written in a later command than the document's other fields, or written again after `HDEL`, is now found through a KNN prefilter on those fields.
+  - Not covered: `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` do not update the indexes.
+- **A KNN prefilter or `FILTER` on a vector field other than the index's first one matched the wrong documents.** It compared that field's vector numbers with the first field's. It now matches by document. A filter that few documents pass is slower on such a field, because the search widens until it has found them.
+- **KNN `FT.SEARCH` answers the same at every shard count** (moon#1239). At `--shards > 1` the scatter ignored `LIMIT`, searched the default vector field whatever `@field` named, ignored `RANGE` and `SESSION`, and folded a shard's error (unknown index, unknown field, wrong dimension) into an empty or partial page. All of them now answer the bytes `--shards 1` answers.
+  - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
+  - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
+  - Documents at exactly equal distance are ordered by key at `--shards > 1`, so `LIMIT` pages neither repeat nor skip one. `--shards 1` keeps insertion order for such ties.
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`

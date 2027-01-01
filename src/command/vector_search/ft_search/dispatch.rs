@@ -25,9 +25,8 @@ use super::execute::{
     search_local_filtered_with_text, search_local_raw,
 };
 use super::parse::{
-    extract_param_blob, parse_as_of_clause, parse_filter_clause, parse_inline_filter,
-    parse_knn_query, parse_limit_clause, parse_range_clause, parse_session_clause,
-    parse_sparse_clause,
+    extract_param_blob, parse_as_of_clause, parse_knn_filter, parse_knn_query, parse_limit_clause,
+    parse_range_clause, parse_session_clause, parse_sparse_clause,
 };
 use super::response::{build_hybrid_response, build_search_response};
 
@@ -137,13 +136,10 @@ pub fn ft_search(
         return Frame::Error(Bytes::from_static(b"ERR invalid KNN query syntax"));
     }
 
-    // Parse optional FILTER clause: explicit FILTER keyword OR inline prefix in
+    // Parse optional FILTER clause: explicit FILTER keyword AND inline prefix in
     // query string. An unreadable filter is an ERROR here, never a fall-through
     // to an unfiltered search (moon#648) -- see `FilterParse`.
-    let filter_expr = match parse_filter_clause(args)
-        .or_else(|| parse_inline_filter(&query_str))
-        .into_option()
-    {
+    let filter_expr = match parse_knn_filter(args, &query_str) {
         Ok(f) => f,
         Err(e) => return e,
     };
@@ -560,10 +556,7 @@ pub fn ft_search_capture(
             return FtSearchPlan::Sync(ft_search(store, args, db, text_store, as_of_lsn, db_index));
         }
     };
-    let filter_expr = match parse_filter_clause(args)
-        .or_else(|| parse_inline_filter(&query_str))
-        .into_option()
-    {
+    let filter_expr = match parse_knn_filter(args, &query_str) {
         Ok(f) => f,
         // Same rule on the planning path: a filter that cannot be honoured is
         // an error, not a silently wider search (moon#648).
