@@ -42,6 +42,25 @@ def cosine(a, b):
     return 1 - a @ b / np.linalg.norm(a) / np.linalg.norm(b)
 
 
+def settle():
+    """Let Redis finish its background scan of every new index.
+
+    Until then its KNN can come back short (137 of 300 tries, 0 of 300 after
+    waiting). Moon indexes before FT.CREATE answers, so it gets no such help.
+    """
+    client = redis.Redis.from_url(URL, protocol=2, decode_responses=True)
+    if "moon_version" in client.info("server"):
+        return
+    deadline = time.monotonic() + 30
+    for name in client.execute_command("FT._LIST"):
+        while True:
+            info = client.execute_command("FT.INFO", name)
+            if int(info[info.index("indexing") + 1]) == 0:
+                break
+            assert time.monotonic() < deadline, f"{name} is still indexing"
+            time.sleep(0.005)
+
+
 # ── RedisVL ──────────────────────────────────────────────────────────────────
 
 
@@ -80,6 +99,7 @@ def index(algorithm):
     )
     ix.create(overwrite=True, drop=True)
     ix.load(docs(), id_field="id")
+    settle()
     return ix
 
 
@@ -215,6 +235,7 @@ def semantic_cache():
     c = open_cache()
     for i, t in enumerate(TEXTS):
         c.store(t, f"answer {i}", metadata={"i": i}, filters={"tenant": str(i % 2)})
+    settle()
     c = open_cache()  # a second process finds the same index and accepts it
     for i, t in enumerate(TEXTS):
         hit = c.check(t + "?")
@@ -239,6 +260,7 @@ def message_history():
     for i in range(12):
         h.store(f"question {i}", f"answer {i}")
     h.store("other", "session", session_tag="user-2")
+    settle()
     got = h.get_recent(top_k=4)
     assert [(m["role"], m["content"]) for m in got] == [
         ("user", "question 10"), ("llm", "answer 10"), ("user", "question 11"), ("llm", "answer 11"),
@@ -254,6 +276,7 @@ def message_history():
         s = SemanticMessageHistory(name="recall", redis_url=URL, vectorizer=vectorizer(), distance_threshold=0.1)
     for i, t in enumerate(TEXTS):
         s.store(t, f"answer {i}")
+    settle()
     got = s.get_relevant(TEXTS[1] + "?")
     assert TEXTS[1] in [m["content"] for m in got] and TEXTS[0] not in [m["content"] for m in got], got
 
@@ -286,6 +309,7 @@ def vector_store():
     meta = [{"topic": "ab"[i % 2], "year": 2000 + i} for i in range(N)]
     ids = store.add_texts(words, meta, keys=[f"k{i}" for i in range(N)])
     assert len(ids) == N
+    settle()
 
     want = ranked(VECS[4], lambda i: True)[:5]
     out = store.similarity_search_with_score(words[4], k=5)
