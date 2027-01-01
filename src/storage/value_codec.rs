@@ -19,6 +19,7 @@
 //! | Set    | `count:u32` then `count` × `len:u32 member`                     |
 //! | ZSet   | `count:u32` then `count` × (`len:u32 member` `score:f64`)       |
 //! | Stream | `entry_count:u64` `last_id.ms:u64` `last_id.seq:u64`, entries, then `group_count:u32` + groups (see code) |
+//! | Json   | `len:u32 text`                                                 |
 //!
 //! Strings have no collection body — the container stores their bytes
 //! directly. [`encode_value_body`] returns [`ValueCodecError::StringHasNoBody`]
@@ -109,6 +110,7 @@ pub fn value_type_of(val: &RedisValueRef) -> ValueType {
         | RedisValueRef::SortedSetBPTree { .. }
         | RedisValueRef::SortedSetListpack(_) => ValueType::ZSet,
         RedisValueRef::Stream(_) => ValueType::Stream,
+        RedisValueRef::Json(_) => ValueType::Json,
     }
 }
 
@@ -146,6 +148,7 @@ pub fn encode_value_body(
 ) -> Result<(), ValueCodecError> {
     match value {
         RedisValueRef::String(_) => return Err(ValueCodecError::StringHasNoBody),
+        RedisValueRef::Json(text) => put_len_bytes(buf, text),
 
         RedisValueRef::Hash(map) => {
             put_u32(buf, map.len() as u32);
@@ -599,6 +602,7 @@ pub fn decode_value_body(
                 members: Box::new(members),
             })
         }
+        ValueType::Json => get_len_bytes(cursor, "json text").map(RedisValue::Json),
         ValueType::Stream => {
             let entry_count = get_u64(cursor, "stream entry count")? as usize;
             let last_id = StreamId {

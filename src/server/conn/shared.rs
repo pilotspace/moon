@@ -1530,6 +1530,17 @@ pub(crate) fn extract_primary_key<'a>(cmd: &[u8], args: &'a [Frame]) -> Option<&
             _ => None,
         };
     }
+    // JSON.DEBUG MEMORY <key> [path]: the same layout, and the same rule.
+    if (len, b0) == (10, b'j') && cmd.eq_ignore_ascii_case(b"JSON.DEBUG") {
+        return match (args.first(), args.get(1)) {
+            (Some(Frame::BulkString(sub)), Some(Frame::BulkString(key)))
+                if sub.eq_ignore_ascii_case(b"MEMORY") =>
+            {
+                Some(key)
+            }
+            _ => None,
+        };
+    }
     // XGROUP <subcommand> <key> ...: args[0] is the subcommand ("CREATE",
     // "SETID", "DESTROY", "DELCONSUMER", "CREATECONSUMER") and args[1] is
     // the stream key. Same pattern as OBJECT above.
@@ -2480,6 +2491,10 @@ pub(crate) fn is_multi_key_command(cmd: &[u8], args: &[Frame]) -> bool {
     let b0 = cmd[0] | 0x20;
     match (len, b0) {
         (4, b'm') => cmd.eq_ignore_ascii_case(b"MGET") || cmd.eq_ignore_ascii_case(b"MSET"),
+        // Split by the coordinator into one sub-command per owning shard.
+        (9, b'j') => {
+            cmd.eq_ignore_ascii_case(b"JSON.MGET") || cmd.eq_ignore_ascii_case(b"JSON.MSET")
+        }
         // MSETNX: atomic multi-key write; the coordinator rejects it (CROSSSLOT) when
         // keys span shards, and runs it atomically when they are co-located.
         (6, b'm') => cmd.eq_ignore_ascii_case(b"MSETNX"),

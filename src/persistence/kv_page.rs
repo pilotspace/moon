@@ -49,6 +49,7 @@ pub enum ValueType {
     Set = 3,
     ZSet = 4,
     Stream = 5,
+    Json = 6,
 }
 
 impl ValueType {
@@ -62,6 +63,7 @@ impl ValueType {
             3 => Some(Self::Set),
             4 => Some(Self::ZSet),
             5 => Some(Self::Stream),
+            6 => Some(Self::Json),
             _ => None,
         }
     }
@@ -78,6 +80,7 @@ impl ValueType {
             Self::Set => "set",
             Self::ZSet => "zset",
             Self::Stream => "stream",
+            Self::Json => crate::json::TYPE_NAME,
         }
     }
 }

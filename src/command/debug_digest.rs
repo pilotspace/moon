@@ -73,6 +73,7 @@ const OBJ_LIST: u32 = 1;
 const OBJ_SET: u32 = 2;
 const OBJ_ZSET: u32 = 3;
 const OBJ_HASH: u32 = 4;
+const OBJ_MODULE: u32 = 5;
 const OBJ_STREAM: u32 = 6;
 
 /// Marker xored into a key's digest when the KEY carries a TTL. Redis mixes
@@ -191,6 +192,7 @@ fn object_type(value: &RedisValueRef<'_>) -> u32 {
         | RedisValueRef::SortedSetBPTree { .. }
         | RedisValueRef::SortedSetListpack(_) => OBJ_ZSET,
         RedisValueRef::Stream(_) => OBJ_STREAM,
+        RedisValueRef::Json(_) => OBJ_MODULE,
     }
 }
 
@@ -199,6 +201,8 @@ fn object_type(value: &RedisValueRef<'_>) -> u32 {
 fn fold_value(d: &mut Digest, value: &RedisValueRef<'_>) {
     match value {
         RedisValueRef::String(s) => mix_digest(d, s),
+        // Documents are stored in one canonical spelling, so the text decides.
+        RedisValueRef::Json(text) => mix_digest(d, text),
 
         // ---- lists: ORDER MATTERS ----
         RedisValueRef::List(deque) => {

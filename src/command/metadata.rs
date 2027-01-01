@@ -108,6 +108,7 @@ impl AclCategories {
     pub const READ_CAT: Self = Self(1 << 17);
     pub const SEARCH: Self = Self(1 << 18);
     pub const GRAPH: Self = Self(1 << 19);
+    pub const JSON: Self = Self(1 << 20);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -177,6 +178,7 @@ const TXN: AclCategories = AclCategories::TRANSACTIONS;
 const DNG: AclCategories = AclCategories::DANGEROUS;
 const SRCH: AclCategories = AclCategories::SEARCH;
 const GRF: AclCategories = AclCategories::GRAPH;
+const JSN: AclCategories = AclCategories::JSON;
 
 // ---------------------------------------------------------------------------
 // Static registry — phf perfect-hash map keyed by uppercase command name
@@ -184,6 +186,32 @@ const GRF: AclCategories = AclCategories::GRAPH;
 
 /// Static command metadata registry. Keys are uppercase ASCII command names.
 pub static COMMAND_META: phf::Map<&'static str, CommandMeta> = phf_map! {
+    // ---- JSON documents ----
+    "JSON.SET" => CommandMeta { name: "JSON.SET", arity: -4, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.GET" => CommandMeta { name: "JSON.GET", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.MGET" => CommandMeta { name: "JSON.MGET", arity: -3, flags: RP, first_key: 1, last_key: -2, step: 1, acl_categories: JSN },
+    "JSON.MSET" => CommandMeta { name: "JSON.MSET", arity: -4, flags: WP, first_key: 1, last_key: -1, step: 3, acl_categories: JSN },
+    "JSON.MERGE" => CommandMeta { name: "JSON.MERGE", arity: -4, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.DEL" => CommandMeta { name: "JSON.DEL", arity: -2, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.FORGET" => CommandMeta { name: "JSON.FORGET", arity: -2, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.TYPE" => CommandMeta { name: "JSON.TYPE", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.NUMINCRBY" => CommandMeta { name: "JSON.NUMINCRBY", arity: 4, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.NUMMULTBY" => CommandMeta { name: "JSON.NUMMULTBY", arity: 4, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.STRAPPEND" => CommandMeta { name: "JSON.STRAPPEND", arity: -3, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.STRLEN" => CommandMeta { name: "JSON.STRLEN", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.ARRAPPEND" => CommandMeta { name: "JSON.ARRAPPEND", arity: -3, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.ARRINDEX" => CommandMeta { name: "JSON.ARRINDEX", arity: -4, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.ARRINSERT" => CommandMeta { name: "JSON.ARRINSERT", arity: -5, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.ARRLEN" => CommandMeta { name: "JSON.ARRLEN", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.ARRPOP" => CommandMeta { name: "JSON.ARRPOP", arity: -2, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.ARRTRIM" => CommandMeta { name: "JSON.ARRTRIM", arity: 5, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.OBJKEYS" => CommandMeta { name: "JSON.OBJKEYS", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.OBJLEN" => CommandMeta { name: "JSON.OBJLEN", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.CLEAR" => CommandMeta { name: "JSON.CLEAR", arity: -2, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.TOGGLE" => CommandMeta { name: "JSON.TOGGLE", arity: 3, flags: WP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    "JSON.RESP" => CommandMeta { name: "JSON.RESP", arity: -2, flags: RP, first_key: 1, last_key: 1, step: 1, acl_categories: JSN },
+    // moon reads the key after MEMORY at a fixed place, as OBJECT does.
+    "JSON.DEBUG" => CommandMeta { name: "JSON.DEBUG", arity: -2, flags: RP, first_key: 2, last_key: 2, step: 1, acl_categories: JSN },
     // ---- String commands ----
     "GET" => CommandMeta { name: "GET", arity: 2, flags: RFP, first_key: 1, last_key: 1, step: 1, acl_categories: STR },
     "SET" => CommandMeta { name: "SET", arity: -3, flags: WFP, first_key: 1, last_key: 1, step: 1, acl_categories: STR },

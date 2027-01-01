@@ -149,6 +149,8 @@ impl TwoShards {
         let clock = CachedClock::new();
         let mut barrier = false;
         block_on_with_timer(super::coordinate_mset(
+            b"MSET",
+            2,
             args,
             0,
             2,
@@ -297,6 +299,8 @@ fn mset_all_local_fast_path_captures_every_pre_image() {
     snapshot_cow::disarm();
     snapshot_cow::arm();
     let reply = block_on_with_timer(super::coordinate_mset(
+        b"MSET",
+        2,
         &args,
         0,
         1,

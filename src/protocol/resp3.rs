@@ -70,6 +70,11 @@ pub enum Resp3Shape {
     /// `[[member, .., [x, y]], ...]` -> the same with Double coordinates.
     /// The GEOSEARCH/GEORADIUS family with WITHCOORD (moon#568).
     GeoCoords,
+    /// Any reply -> the same in a one-element array. JSON.TYPE.
+    Wrapped,
+    /// Bulk holding a JSON number, or a list of them -> array of Integer,
+    /// Double and Null. JSON.NUMINCRBY/JSON.NUMMULTBY.
+    JsonNumbers,
     /// Bulk -> VerbatimString. INFO, LOLWUT, CLIENT INFO, CLIENT LIST,
     /// MEMORY DOCTOR.
     Verbatim,
@@ -135,6 +140,8 @@ pub fn resp3_shape_of(cmd_upper: &[u8], args: &[Frame]) -> Resp3Shape {
         b"ZSCORE" | b"ZINCRBY" => Resp3Shape::Double,
         b"ZMSCORE" => Resp3Shape::DoubleArray,
         b"GEOPOS" => Resp3Shape::CoordPairs,
+        b"JSON.TYPE" => Resp3Shape::Wrapped,
+        b"JSON.NUMINCRBY" | b"JSON.NUMMULTBY" => Resp3Shape::JsonNumbers,
         // XREAD/XREADGROUP are keyed by STREAM NAME on RESP3 (moon#577). The
         // shape is unconditional: every mode of both commands answers the same
         // `[[name, entries], ...]` container, and the miss — a null array,
@@ -287,6 +294,26 @@ pub fn apply_shape(shape: Resp3Shape, response: Frame, proto: u8) -> Frame {
         Resp3Shape::StreamMap => stream_map(response),
         Resp3Shape::GeoCoords => map_elements(response, geo_coords),
         Resp3Shape::Verbatim => bulk_to_verbatim(response),
+        Resp3Shape::Wrapped => Frame::Array(vec![response].into()),
+        Resp3Shape::JsonNumbers => json_numbers(response),
+    }
+}
+
+/// `3` -> `[3]` and `[3,null,1.5]` -> the same as an array.
+fn json_numbers(frame: Frame) -> Frame {
+    use serde_json::Value;
+    let Frame::BulkString(text) = &frame else {
+        return frame;
+    };
+    let number = |v: &Value| match (v.as_i64(), v.as_f64()) {
+        (Some(i), _) => Frame::Integer(i),
+        (None, Some(f)) => Frame::Double(f),
+        (None, None) => Frame::Null,
+    };
+    match serde_json::from_slice(text) {
+        Ok(Value::Array(items)) => Frame::Array(items.iter().map(number).collect()),
+        Ok(one @ Value::Number(_)) => Frame::Array(std::iter::once(number(&one)).collect()),
+        _ => frame,
     }
 }
 

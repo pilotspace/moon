@@ -206,6 +206,15 @@ pub fn generate_rewrite_commands(databases: &[Database]) -> BytesMut {
                     }
                     serialize::serialize(&Frame::Array(args.into()), &mut buf);
                 }
+                RedisValueRef::Json(text) => {
+                    let frame = Frame::Array(framevec![
+                        Frame::BulkString(Bytes::from_static(b"JSON.SET")),
+                        Frame::BulkString(key.to_bytes()),
+                        Frame::BulkString(Bytes::from_static(b"$")),
+                        Frame::BulkString(text.clone()),
+                    ]);
+                    serialize::serialize(&frame, &mut buf);
+                }
                 RedisValueRef::Stream(stream) => {
                     for (id, fields) in &stream.entries {
                         let mut args = vec![
