@@ -1029,15 +1029,23 @@ pub fn evict_to_budget(
     // this function behaves exactly as it did.
     let ledger = run.ledger.unwrap_or_else(|| cold_ledger_bytes(db));
     let target = eviction_target(budget, ledger);
+    // A write gate; the tick and the cascade pass the shard's total.
+    let admitting = run.total_memory.is_none();
     // moon#1156: an evicting policy admits writes whatever the ledger holds
     // (below), so something has to bound it if the reclaim cannot keep up: a
     // spilled victim is a future ledger entry. Once the ledger alone is over
-    // the budget, victims are dropped instead, until the reclaim has caught
-    // up. Judged on the database's own ledger: the tick's runs pass
-    // `.ledger(0)`, and they spill too.
-    let drop_victims = cold_ledger_bytes(db) > budget;
-    // A write gate; the tick and the cascade pass the shard's total.
-    let admitting = run.total_memory.is_none();
+    // the budget, each admitted write pays with one victim DROPPED instead of
+    // spilled, here or at a later tick. Only writes earn that: reads that
+    // promote cold keys grow the ledger too, and must not cost a key. Judged
+    // on the database's own ledger, as the tick's runs pass `.ledger(0)`.
+    let over = cold_ledger_bytes(db) > budget;
+    if let Some(ci) = db.cold_index.as_mut() {
+        if !over {
+            ci.drop_credit = 0;
+        } else if admitting {
+            ci.drop_credit = ci.drop_credit.saturating_add(1);
+        }
+    }
 
     let mut sink = run.sink;
     let mut noop = |_: &[u8]| {};
@@ -1096,8 +1104,15 @@ pub fn evict_to_budget(
         let before_probe = EvictionProgress::probe(db);
         let before = before_probe.memory;
         let deficit = current_total.saturating_sub(target);
+        let drop_victim = match db.cold_index.as_mut() {
+            Some(ci) if ci.drop_credit > 0 => {
+                ci.drop_credit -= 1;
+                true
+            }
+            _ => false,
+        };
         let progressed = match &mut sink {
-            _ if drop_victims => evict_one_with_spill(db, config, &policy, None, on_plain_drop),
+            _ if drop_victim => evict_one_with_spill(db, config, &policy, None, on_plain_drop),
             EvictionSink::Plain | EvictionSink::SyncSpill(None) => {
                 evict_one_with_spill(db, config, &policy, None, on_plain_drop)
             }
@@ -1207,8 +1222,8 @@ pub fn evict_to_budget(
     // policy never refuses for bytes eviction cannot free (moon#1156): the
     // hot set is at `target`, and the overshoot is the ledger past half the
     // budget, which the cold reclaim is already bringing down
-    // (`cold_reclaim_tick::reclaim_threshold`) and which `drop_victims`
-    // bounds.
+    // (`cold_reclaim_tick::reclaim_threshold`) and which the
+    // drops above bound.
     if current_total
         .saturating_sub(settling)
         .saturating_add(ledger)

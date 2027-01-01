@@ -540,9 +540,10 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   answered `-OOM`, and because the compaction that frees it compared against a
   larger limit than the write gate (the footprint correction was missing), a
   shard could go on refusing after the load had stopped. Now the two use the
-  same budget, and the policies that evict admit the write. If the bookkeeping
-  alone exceeds the budget, or the spill queue is full, victims are dropped as
-  redis drops them (counted in `evicted_keys`) instead of spilled. `noeviction`
+  same budget, and the policies that evict admit the write. While the
+  bookkeeping alone exceeds the budget, each write evicts one key for good
+  instead of moving it to disk, and a full spill queue drops victims too, as
+  redis does (`evicted_keys` counts them). Reads never cost a key. `noeviction`
   is unchanged.
 
 - **A `kill -9` during an AOF rewrite loses no acknowledged write**

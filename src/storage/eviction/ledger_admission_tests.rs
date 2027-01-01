@@ -117,8 +117,7 @@ fn a_small_ledger_is_paid_for_by_eviction_and_the_write_is_admitted() {
 
 /// (ii) large ledger: an evicting policy takes the hot set down to half the
 /// budget and no further, and ADMITS the write (moon#1156) — also the next
-/// one, which takes no victim. Victims are spilled while the ledger fits the
-/// budget and dropped past it (a spill is a future ledger entry). `noeviction` refuses and takes nothing.
+/// one, which takes no victim. `noeviction` refuses and takes nothing.
 #[test]
 fn a_ledger_past_half_the_budget_neither_refuses_writes_nor_drains_the_hot_set() {
     let mut db = db_with_keys(64, 64);
@@ -126,7 +125,6 @@ fn a_ledger_past_half_the_budget_neither_refuses_writes_nor_drains_the_hot_set()
     let budget = run_budget(&cfg, 0);
     let one_key = db.estimated_memory() / 64;
     add_ledger(&mut db, budget);
-
     let refused = evict_to_budget(
         &mut db,
         &config(cfg.maxmemory, "noeviction"),
@@ -137,28 +135,52 @@ fn a_ledger_past_half_the_budget_neither_refuses_writes_nor_drains_the_hot_set()
         "noeviction: {refused:?}"
     );
     assert_eq!(db.len(), 64);
-
-    let (tx, rx) = flume::unbounded();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mut next_file_id = 1;
-    let mut dropped = 0usize;
-    let r = evict_to_budget(
-        &mut db,
-        &cfg,
-        EvictionRun::async_spill(&tx, dir.path(), &mut next_file_id, 0, None)
-            .report(&mut |_| dropped += 1),
-    );
+    let r = evict_to_budget(&mut db, &cfg, EvictionRun::plain());
     assert!(r.is_ok(), "an evicting policy never refuses: {r:?}");
-    assert!(rx.is_empty(), "no victim is spilled");
     let left = db.estimated_memory();
     assert!(
         left <= budget / 2 && left + 2 * one_key > budget / 2,
         "evicted down to half the budget and no further (left {left}, budget {budget})"
     );
     let keys_left = db.len();
-    assert_eq!(dropped, 64 - keys_left, "every drop is reported");
     assert!(evict_to_budget(&mut db, &cfg, EvictionRun::plain()).is_ok());
     assert_eq!(db.len(), keys_left, "no further victim");
+}
+
+/// With the ledger alone over the budget, a tick spills every victim (reads
+/// may have caused the pressure), and each admitted write drops one.
+#[test]
+fn a_ledger_over_the_budget_costs_one_dropped_victim_per_admitted_write() {
+    let mut db = db_with_keys(64, 64);
+    let cfg = RuntimeConfig {
+        appendonly: "yes".to_string(),
+        ..config(db.estimated_memory(), "allkeys-lru")
+    };
+    add_ledger(&mut db, run_budget(&cfg, 0));
+    let (tx, rx) = flume::unbounded();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut next_file_id = 1;
+    let mut dropped = 0usize;
+    let mut run = |db: &mut Database, tick: bool, dropped: &mut usize| {
+        let mut count = |_: &[u8]| *dropped += 1;
+        let run = EvictionRun::async_spill(&tx, dir.path(), &mut next_file_id, 0, None)
+            .report(&mut count);
+        let total = db.estimated_memory() + 200;
+        evict_to_budget(
+            db,
+            &cfg,
+            if tick {
+                run.total(total).ledger(0)
+            } else {
+                run
+            },
+        )
+    };
+    assert!(run(&mut db, true, &mut dropped).is_ok());
+    assert!(!rx.is_empty(), "the tick spills");
+    assert_eq!(dropped, 0);
+    assert!(run(&mut db, false, &mut dropped).is_ok());
+    assert_eq!(dropped, 1, "one write, one drop; the other victims spill");
 }
 
 /// A ledger between half the budget and the budget: still no refusal, and the

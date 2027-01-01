@@ -115,6 +115,47 @@ fn never_refuses(shards: usize) {
     }
 }
 
+/// Reading through a spilled dataset leaves dead slots too (each read promotes
+/// its key). No write is at stake, so no key may be dropped for them.
+#[test]
+#[ignore = "spawns real servers"]
+fn reading_cold_keys_drops_none() {
+    const N: usize = 250_000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_server, port) = common::spawn_listening_guarded(|port| start_moon(port, dir.path(), 1));
+    let mut c = common::Conn::open(port);
+    let value = "v".repeat(100);
+    let keys: Vec<String> = (0..N).map(|i| format!("doc:{i:0>40}")).collect();
+    for chunk in keys.chunks(250) {
+        let cmds: Vec<[&str; 3]> = chunk.iter().map(|k| ["SET", k, &value]).collect();
+        let refs: Vec<&[&str]> = cmds.iter().map(|c| &c[..]).collect();
+        let replies = c.pipeline(&refs);
+        assert!(!replies.contains('-'), "{replies}");
+    }
+    let evicted = |c: &mut common::Conn| -> u64 {
+        c.send(&["INFO", "stats"])
+            .lines()
+            .find_map(|l| l.strip_prefix("evicted_keys:"))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("evicted_keys")
+    };
+    let before = evicted(&mut c);
+    let mut missing = 0;
+    for _ in 0..2 {
+        for chunk in keys.chunks(250) {
+            let cmds: Vec<[&str; 2]> = chunk.iter().map(|k| ["GET", k]).collect();
+            let refs: Vec<&[&str]> = cmds.iter().map(|c| &c[..]).collect();
+            missing += c.pipeline(&refs).matches("$-1").count();
+        }
+    }
+    println!(
+        "{before} evicted by the load, {} by the reads",
+        evicted(&mut c) - before
+    );
+    assert_eq!(evicted(&mut c), before, "reads evicted keys");
+    assert_eq!(missing as u64, before);
+}
+
 #[test]
 #[ignore = "spawns real servers"]
 fn allkeys_lru_never_refuses_a_write_s1() {
