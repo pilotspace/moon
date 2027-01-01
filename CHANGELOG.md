@@ -569,7 +569,8 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   writes that were never logged, while `INFO` said `aof_last_write_status:ok`.
   Write commands now answer `-MISCONF Errors writing to the AOF file...`, as
   redis does, and `INFO` says `err`. So do a script's first write and an `EXEC`
-  with a write in it (`-EXECABORT`). Reads still answer. Moon requests a rewrite
+  with a write command in it (`-EXECABORT`; a
+  script queued in it gets its error in the reply array). Reads still answer. Moon requests a rewrite
   by itself, retries it every 5 s while it fails, and accepts writes again as
   soon as one has written a clean generation.
 

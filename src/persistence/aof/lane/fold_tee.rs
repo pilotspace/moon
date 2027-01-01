@@ -208,6 +208,8 @@ impl FoldStream<'_> {
         snapshot: FoldEpoch,
     ) -> Result<(), MoonError> {
         let lane = self.lane;
+        // Before any return: a stale one would abort the rewrite that heals it.
+        lane.new_incr_failed.store(false, Ordering::Release);
         if !lane.on || self.always() {
             return Ok(());
         }
@@ -222,7 +224,6 @@ impl FoldStream<'_> {
             }
             .into()
         };
-        lane.new_incr_failed.store(false, Ordering::Release);
         let mut dup = Some(file.try_clone().map_err(io)?);
         let mut direct = DirectCtx {
             rec: std::mem::take(ctx),
@@ -391,6 +392,11 @@ impl FoldStream<'_> {
                         frame(&mut buf, &mut rec, tee.framed, r);
                     }
                     write_all(&mut file, &buf).map_err(io)?;
+                    if self.always() {
+                        // Switched to `always` since `begin`, which may have
+                        // acknowledged some of these as durable.
+                        file.sync_data().map_err(io)?;
+                    }
                     buf.clear();
                     tee.new = Some(NewIncr { file, rec, buf });
                     return Ok(());
@@ -590,6 +596,14 @@ mod tests {
             assert!(f.stream().new_incr_failed().load(Ordering::Acquire));
             f.lane.end_fold(&mut f.ctx, committed);
             assert_eq!(f.ctx.is_torn(), committed);
+            // That failure was this fold's: the next one, which heals it, may
+            // commit.
+            let mut old = f.old.reopen().expect("reopen");
+            let mut ctx = std::mem::replace(&mut f.ctx, RecordCtx::new());
+            f.stream()
+                .begin(&f.rx, &mut old, &mut ctx, OLD, NEW)
+                .expect("begin");
+            assert!(!f.stream().new_incr_failed().load(Ordering::Acquire));
         }
     }
 }

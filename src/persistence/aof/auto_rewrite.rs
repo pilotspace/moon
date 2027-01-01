@@ -377,7 +377,9 @@ fn monitor_loop(
     use crate::command::persistence::{AOF_REWRITE_IN_PROGRESS, SAVE_IN_PROGRESS};
     use crate::protocol::Frame;
 
-    let mut cooldown_until = std::time::Instant::now();
+    // When the last rewrite of ours failed. The wait after it is judged on
+    // every tick: a write fault that began since then shortens it.
+    let mut failed_at: Option<std::time::Instant> = None;
     let mut saw_in_progress = false;
     let mut forced_pending = force_once;
     // Which forced rewrite is pending: the boot's moon#914 repair, or one
@@ -439,7 +441,7 @@ fn monitor_loop(
 
         let busy = in_progress
             || SAVE_IN_PROGRESS.load(Ordering::SeqCst)
-            || std::time::Instant::now() < cooldown_until;
+            || failed_at.is_some_and(|t| t.elapsed() < failed_rewrite_cooldown());
         busy_last_tick = busy;
         let base = AOF_BASE_SIZE.load(Ordering::Relaxed);
         let compactions = crate::storage::tiered::cold_reclaim::awaiting_fold();
@@ -522,7 +524,7 @@ fn monitor_loop(
                     String::from_utf8_lossy(&e),
                     failed_rewrite_cooldown()
                 );
-                cooldown_until = std::time::Instant::now() + failed_rewrite_cooldown();
+                failed_at = Some(std::time::Instant::now());
             }
             _ => {
                 // Started. Wait for completion here (bounded) so the rebase
@@ -575,7 +577,7 @@ fn monitor_loop(
                     );
                     forced_by_boot &= forced_pending;
                     if forced_pending {
-                        cooldown_until = std::time::Instant::now() + failed_rewrite_cooldown();
+                        failed_at = Some(std::time::Instant::now());
                     }
                 }
             }

@@ -425,7 +425,9 @@ after the write; no fsync)
 (`tests/aof_shard_write_1266.rs`: a pipeline sent right after the first `PING`,
 and right after leaving `always`, survives a kill -9 on its last ack). (After
 a failed AOF write, write commands are refused with `-MISCONF` until a rewrite,
-which moon requests itself, has written a clean generation — moon#1314.)
+which moon requests itself, has written a clean generation — moon#1314. A
+failed rewrite is tried again after 5 s; once the disk has space,
+`BGREWRITEAOF` ends the refusal without that wait.)
 
 **redis's own `everysec` is not absolutely kill-9-safe either.** When the
 previous background fsync is still running, redis *postpones the write* of its

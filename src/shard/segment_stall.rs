@@ -163,6 +163,17 @@ pub fn stall_refusal(cmd: &[u8], sources: StallSources) -> Option<&'static [u8]>
     None
 }
 
+/// Whether a queued command writes. `GRAPH.QUERY` carries the WRITE flag for
+/// any query; the executor decides by its text, so this does too.
+fn writes(cmd: &[u8], args: &[crate::protocol::Frame]) -> bool {
+    #[cfg(feature = "graph")]
+    if cmd.eq_ignore_ascii_case(b"GRAPH.QUERY") {
+        return crate::command::graph::is_cypher_write_query(args);
+    }
+    let _ = args;
+    crate::command::metadata::is_write(cmd)
+}
+
 /// What an `EXEC` whose body writes owes its client while an AOF write fault is
 /// active (moon#1314), or `None` to run the body. The queued commands passed no
 /// gate, and the fault may be younger than the queue. redis's reply.
@@ -174,7 +185,7 @@ pub fn exec_fault_refusal(queue: &[crate::protocol::Frame]) -> Option<crate::pro
     queue
         .iter()
         .filter_map(crate::server::conn::util::extract_command)
-        .any(|(cmd, _)| crate::command::metadata::is_write(cmd))
+        .any(|(cmd, args)| writes(cmd, args))
         .then(|| {
             crate::protocol::Frame::Error(bytes::Bytes::from_static(
                 b"EXECABORT Transaction discarded because of: MISCONF Errors writing to the \
@@ -288,10 +299,17 @@ mod tests {
             )
         };
         let read = [cmd(&[b"GET", b"k"])];
+        #[cfg(feature = "graph")]
+        let graph = |q| [cmd(&[b"GRAPH.QUERY", b"g", q])];
         let write = [cmd(&[b"GET", b"k"]), cmd(&[b"SET", b"k", b"v"])];
         assert!(exec_fault_refusal(&write).is_none());
         FAULT_FOR_TEST.set(true);
         assert!(exec_fault_refusal(&read).is_none());
+        #[cfg(feature = "graph")]
+        {
+            assert!(exec_fault_refusal(&graph(b"MATCH (n) RETURN n")).is_none());
+            assert!(exec_fault_refusal(&graph(b"CREATE (n:A) RETURN n")).is_some());
+        }
         let refused = exec_fault_refusal(&write);
         FAULT_FOR_TEST.set(false);
         assert!(matches!(refused, Some(Frame::Error(m)) if m.starts_with(b"EXECABORT")));
