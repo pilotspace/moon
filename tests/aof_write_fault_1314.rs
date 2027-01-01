@@ -15,6 +15,10 @@
 //! - `a_write_fault_heals_*`: the log outgrows the limit but the dataset is
 //!   small, so the rewrite the server requests succeeds. Writes are accepted
 //!   again with no operator action, and survive a kill -9.
+//! - `a_failed_rewrite_is_retried_*`: the dataset is over the limit when the
+//!   log hits it, so the first requested rewrite FAILS. The keys then expire,
+//!   which makes room: a later attempt must succeed and let writes in again
+//!   with no operator action.
 //!
 //! ```text
 //! MOON_BIN=/path/to/moon cargo test --test aof_write_fault_1314 -- --include-ignored
@@ -87,24 +91,27 @@ fn not_logged(reply: &str) -> bool {
         || reply.starts_with("-ERR AOF fsync failed; write not durable")
 }
 
+/// 1000 incompressible bytes, so the base a rewrite writes is as large as the
+/// data.
+fn noise(seed: &mut u64) -> String {
+    (0..1000)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            char::from(b'!' + (*seed % 90) as u8)
+        })
+        .collect()
+}
+
 fn refuses_writes(shards: usize) {
     let dir = tempfile::tempdir().expect("tempdir");
     let (server, port) =
         common::spawn_listening_guarded(|port| start_moon(port, dir.path(), shards, LIMIT_BLOCKS));
     let mut c = ready(port);
     std::thread::sleep(Duration::from_millis(300));
-    // Incompressible, so the base a rewrite writes is as large as the data.
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    let mut value = || -> String {
-        (0..1000)
-            .map(|_| {
-                seed ^= seed << 13;
-                seed ^= seed >> 7;
-                seed ^= seed << 17;
-                char::from(b'!' + (seed % 90) as u8)
-            })
-            .collect()
-    };
+    let mut value = || noise(&mut seed);
     let first = value();
     let mut acked = Vec::new();
     let mut refused_since = None::<Instant>;
@@ -205,6 +212,72 @@ fn heals(shards: usize) {
             want
         );
     }
+}
+
+fn retries_a_failed_rewrite(shards: usize) {
+    const TTL_MS: u64 = 12_000;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (server, port) =
+        common::spawn_listening_guarded(|port| start_moon(port, dir.path(), shards, LIMIT_BLOCKS));
+    let mut c = ready(port);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut refused_since = None::<Instant>;
+    let mut n = 0usize;
+    // Refused for 3 s without a break: the requested rewrite ran, and failed.
+    let filled = Instant::now();
+    while refused_since.is_none_or(|t| t.elapsed() < Duration::from_secs(3)) {
+        assert!(
+            filled.elapsed() < Duration::from_secs(60),
+            "the log never stayed at the limit: {n} written"
+        );
+        let key = format!("k{n}");
+        let ttl = TTL_MS.to_string();
+        let reply = c.send(&["SET", &key, &noise(&mut seed), "PX", &ttl]);
+        if reply.starts_with("+OK") {
+            n += 1;
+            refused_since = None;
+        } else {
+            assert!(not_logged(&reply), "{reply}");
+            refused_since.get_or_insert_with(Instant::now);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let info = c.send(&["INFO", "persistence"]);
+    assert!(info.contains("aof_last_bgrewrite_status:err"), "{info}");
+    assert!(info.contains("aof_last_write_status:err"), "{info}");
+
+    // The keys expire, and the retry comes every 5 s.
+    let wait = Instant::now();
+    loop {
+        let reply = c.send(&["SET", "after", "v"]);
+        if reply.starts_with("+OK") {
+            break;
+        }
+        assert!(not_logged(&reply), "{reply}");
+        assert!(
+            wait.elapsed() < Duration::from_secs(40),
+            "the failed rewrite was never retried"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let info = c.send(&["INFO", "persistence"]);
+    assert!(info.contains("aof_last_bgrewrite_status:ok"), "{info}");
+    assert!(info.contains("aof_last_write_status:ok"), "{info}");
+    let (_server, mut c) = restart(server, port, dir.path(), shards);
+    assert!(c.send(&["GET", "after"]).contains("v"));
+}
+
+#[test]
+#[ignore = "spawns real servers"]
+fn a_failed_rewrite_is_retried_s1() {
+    retries_a_failed_rewrite(1);
+}
+
+#[test]
+#[ignore = "spawns real servers"]
+fn a_failed_rewrite_is_retried_s4() {
+    retries_a_failed_rewrite(4);
 }
 
 #[test]

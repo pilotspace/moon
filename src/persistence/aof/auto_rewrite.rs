@@ -520,9 +520,9 @@ fn monitor_loop(
                 warn!(
                     "aof-auto-rewrite: dispatch failed ({}); retrying in {:?}",
                     String::from_utf8_lossy(&e),
-                    FAILED_DISPATCH_COOLDOWN
+                    failed_rewrite_cooldown()
                 );
-                cooldown_until = std::time::Instant::now() + FAILED_DISPATCH_COOLDOWN;
+                cooldown_until = std::time::Instant::now() + failed_rewrite_cooldown();
             }
             _ => {
                 // Started. Wait for completion here (bounded) so the rebase
@@ -613,7 +613,8 @@ fn finish_forced_rewrite(still_running: bool, last_ok: bool) -> bool {
 /// moon#914 repair (its wording is what tests and operators grep for), or a
 /// rewrite requested at runtime ([`request_rewrite`]).
 const BOOT_REWRITE: &str = "boot-time moon#914 rewrite";
-const REQUESTED_REWRITE: &str = "requested rewrite (replica sync / promotion rollback)";
+const REQUESTED_REWRITE: &str =
+    "requested rewrite (replica sync / promotion rollback / AOF write error)";
 
 /// [`finish_forced_rewrite`] for the forced rewrite named `what`.
 fn finish_forced_rewrite_of(what: &str, still_running: bool, last_ok: bool) -> bool {
