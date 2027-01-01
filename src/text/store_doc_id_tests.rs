@@ -414,3 +414,39 @@ fn removal_under_a_synthetic_key_hash_leaves_no_stale_hash() {
     assert_eq!(idx.key_hash_to_doc_id.len(), 2);
     assert_eq!(idx.resident_bytes(), idx.resident_bytes_ground_truth());
 }
+
+/// The stamp vouches for a document's postings, so there is none while they
+/// hold a field the last write did not name.
+#[test]
+fn a_partial_write_leaves_no_stamp_while_another_field_is_indexed() {
+    let all = [
+        ("title", "anchor"),
+        ("body", "beacon"),
+        ("cat", "c"),
+        ("n", "1"),
+    ];
+    let kh = xxhash_rust::xxh64::xxh64(b"d:1", 0);
+    for field in all {
+        let mut idx = schema_index();
+        put(&mut idx, "d:1", &all, 1);
+        put(&mut idx, "d:1", &[field], 2);
+        assert_eq!(idx.stored_content_checksum(kh), None, "{field:?}");
+        // Every field named again: the boot may skip it again.
+        put(&mut idx, "d:1", &all, 3);
+        let whole = Some(idx.content_checksum(&frames(&all)));
+        assert_eq!(idx.stored_content_checksum(kh), whole, "{field:?}");
+
+        // Nothing else was ever indexed: the stamp is right as it is.
+        let mut idx = schema_index();
+        put(&mut idx, "d:1", &[field], 1);
+        put(&mut idx, "d:1", &[field], 2);
+        let only = Some(idx.content_checksum(&frames(&[field])));
+        assert_eq!(idx.stored_content_checksum(kh), only, "{field:?}");
+
+        // One field left over is enough.
+        let mut idx = schema_index();
+        put(&mut idx, "d:1", &[field], 1);
+        put(&mut idx, "d:1", &[("other", "x")], 2);
+        assert_eq!(idx.stored_content_checksum(kh), None, "{field:?}");
+    }
+}

@@ -666,13 +666,46 @@ impl TextIndex {
     /// Stamp the doc for `key_hash` with `content_checksum(args)`. Call after
     /// the text/tag/numeric indexing of the same `args`; a no-op for a key the
     /// index does not track.
+    ///
+    /// A partial write keeps what the fields it does not name had indexed. The
+    /// stamp would then vouch for `args` alone, and a boot that finds a hash of
+    /// just those fields would keep the rest, deleted or not. Such a document
+    /// gets no stamp: the boot derives it again.
     pub fn record_content_checksum(&mut self, key_hash: u64, args: &[crate::protocol::Frame]) {
         let Some(&doc_id) = self.key_hash_to_doc_id.get(&key_hash) else {
             return;
         };
-        let sum = self.content_checksum(args);
+        let sum = if self.holds_unnamed_field(doc_id, args) {
+            0 // "unknown": clears the stamp
+        } else {
+            self.content_checksum(args)
+        };
         self.doc_id_to_content_checksum.insert(doc_id, sum);
         self.mark_dirty();
+    }
+
+    /// Whether `doc_id` has anything indexed under a field `args` do not name.
+    fn holds_unnamed_field(&self, doc_id: u32, args: &[crate::protocol::Frame]) -> bool {
+        let unnamed = |name: &[u8]| find_field_value(args, name).is_none();
+        let text = self
+            .text_fields
+            .iter()
+            .enumerate()
+            .any(|(i, f)| self.doc_field_lengths.get(doc_id, i) > 0 && unnamed(&f.field_name));
+        #[cfg(feature = "text-index")]
+        let text =
+            text || self.doc_tag_entries.get(doc_id).is_some_and(|entries| {
+                entries.iter().any(|(fi, _)| {
+                    let field = self.tag_fields.get(*fi as usize);
+                    field.is_none_or(|f| unnamed(&f.field_name))
+                })
+            }) || self.doc_numeric_entries.get(doc_id).is_some_and(|entries| {
+                entries.iter().any(|(fi, _)| {
+                    let field = self.numeric_fields.get(*fi as usize);
+                    field.is_none_or(|f| unnamed(&f.field_name))
+                })
+            });
+        text
     }
 
     /// Stored stamp for a tracked key, if any.
@@ -2616,8 +2649,8 @@ impl TextStore {
                 index.tag_index_document(key_hash, key, &args);
                 index.numeric_index_document(key_hash, key, &args);
             }
-            // Not the stamp of the whole hash, so a boot re-derives the
-            // document (`content_checksum`).
+            // No stamp while another field is still indexed: a boot derives
+            // the document again.
             index.record_content_checksum(key_hash, &args);
             changed = true;
         }
