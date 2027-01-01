@@ -353,7 +353,7 @@ fn multi_shard_span_runs_in_parts() {
     assert!(matches!(&replies[40], Reply::Error(e) if e.starts_with("WRONGTYPE")));
     let mut r = Client::connect(m.port);
     for i in 0..20 {
-        let want = Reply::Bulk(Some((100 + i).to_string().into()));
+        let want = Reply::Bulk(Some((100 + i).to_string()));
         assert_eq!(r.cmd(&["GET", &format!("span:{i}")]), want);
     }
     assert_eq!(c.cmd(&["SET", "after", "1"]), Reply::Simple("OK".into()));

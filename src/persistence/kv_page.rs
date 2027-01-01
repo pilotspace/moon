@@ -973,7 +973,8 @@ mod tests {
     fn test_value_type_from_u8() {
         assert_eq!(ValueType::from_u8(0), Some(ValueType::String));
         assert_eq!(ValueType::from_u8(5), Some(ValueType::Stream));
-        assert_eq!(ValueType::from_u8(6), None);
+        assert_eq!(ValueType::from_u8(6), Some(ValueType::Json));
+        assert_eq!(ValueType::from_u8(7), None);
         assert_eq!(ValueType::from_u8(255), None);
     }
 
