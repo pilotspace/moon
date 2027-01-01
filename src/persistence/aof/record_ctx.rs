@@ -216,6 +216,11 @@ pub struct RecordCtx {
     session_owed: Option<PathBuf>,
     /// moon#1300: the transaction the stream is in (0 = none).
     txn: u64,
+    /// moon#1314: an append to the stream failed, so it may end in a partial
+    /// record and lacks at least one: nothing more may be written to it. Set
+    /// for a rewrite fold's drains; a new generation ([`Self::reset`]) is
+    /// clean.
+    torn: bool,
 }
 
 impl RecordCtx {
@@ -253,6 +258,20 @@ impl RecordCtx {
         self.ts_ms = 0;
         self.session_owed = None;
         self.txn = 0;
+        self.torn = false;
+    }
+
+    /// Mark the stream torn or clean (see the field doc).
+    #[inline]
+    pub(crate) fn set_torn(&mut self, torn: bool) {
+        self.torn = torn;
+    }
+
+    /// Whether nothing more may be written to the stream.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_torn(&self) -> bool {
+        self.torn
     }
 
     /// The db a replay of the stream so far has selected ([`UNKNOWN_DB`]

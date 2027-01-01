@@ -177,6 +177,8 @@ pub struct AofLane {
     /// This lane is held (mirrors the protocol's flag; set under the lock,
     /// read without it by [`Self::is_held`]).
     held: AtomicBool,
+    /// This writer's append failed and no rewrite healed it yet (moon#1314).
+    fault: super::write_fault::WriteFault,
     /// Direct writes issued (tests).
     #[cfg(test)]
     writes: AtomicU64,
@@ -192,9 +194,32 @@ impl std::fmt::Debug for AofLane {
     }
 }
 
+/// `write_all` that leaves no partial record behind: a failed write is cut
+/// back to where it started (as redis does), so the log still ends in a
+/// complete record. Best effort — a tail that cannot be cut is repaired at
+/// the next boot (`torn_tail`).
 fn write_all(file: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    file.write_all(buf)
+    let mut done = 0;
+    while done < buf.len() {
+        let err = match file.write(&buf[done..]) {
+            Ok(0) => std::io::ErrorKind::WriteZero.into(),
+            Ok(n) => {
+                done += n;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        if done > 0
+            && let Ok(meta) = file.metadata()
+            && let Err(cut) = file.set_len(meta.len().saturating_sub(done as u64))
+        {
+            error!("AOF direct write failed and its partial record could not be cut: {cut}");
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Append one record (`[u64 lsn][u32 len]`-framed or bare) to `buf`.
@@ -237,6 +262,7 @@ impl AofLane {
             flushes: AtomicU64::new(0),
             holds,
             held: AtomicBool::new(false),
+            fault: super::write_fault::WriteFault::default(),
             #[cfg(test)]
             writes: AtomicU64::new(0),
         })
@@ -434,11 +460,15 @@ impl AofLane {
                 self.writes.fetch_add(1, Ordering::Relaxed);
                 self.written.store(true, Ordering::Release);
             }
-            Flushed::Failed => error!(
-                "AOF direct write failed: the stream may be torn; the AOF writer latches \
-                 its write error and appends nothing more until a rewrite. Persistence \
-                 degraded."
-            ),
+            Flushed::Failed => {
+                // On the thread that saw it: the next command on any shard is
+                // already refused (moon#1314).
+                self.fault.set();
+                error!(
+                    "AOF direct write failed: write commands are refused (MISCONF) until \
+                     an AOF rewrite succeeds; one was requested. Check the disk."
+                );
+            }
         }
     }
 
@@ -478,6 +508,17 @@ impl AofLane {
         self.count_hold(was, core.is_held());
         self.after_write(taken.flushed);
         taken
+    }
+
+    /// The writer's view of its stream, on every wake: latched (`true`) or
+    /// clean. Clears the fault only if no direct write failed since the
+    /// writer last took the position back.
+    pub(crate) fn publish_fault(&self, write_error: bool) {
+        if write_error {
+            self.fault.set();
+        } else if !self.core.lock().has_failed_write() {
+            self.fault.clear();
+        }
     }
 
     /// Whether the writer may try to hand the append position over now (a

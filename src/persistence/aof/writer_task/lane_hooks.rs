@@ -137,6 +137,7 @@ pub(super) fn offer(
     floor: FoldEpoch,
     file: &impl DupFile,
 ) {
+    lane.publish_fault(write_error);
     if write_error {
         lane.unhold();
         return;

@@ -575,11 +575,22 @@ fn monitor_loop(
                     );
                     forced_by_boot &= forced_pending;
                     if forced_pending {
-                        cooldown_until = std::time::Instant::now() + FAILED_DISPATCH_COOLDOWN;
+                        cooldown_until = std::time::Instant::now() + failed_rewrite_cooldown();
                     }
                 }
             }
         }
+    }
+}
+
+/// Wait before a failed requested rewrite is dispatched again. Shorter while
+/// an AOF write fault refuses client writes (moon#1314): that rewrite is what
+/// lets them in again, and the operator may have just freed the disk.
+fn failed_rewrite_cooldown() -> std::time::Duration {
+    if super::aof_write_fault_active() {
+        std::time::Duration::from_secs(5)
+    } else {
+        FAILED_DISPATCH_COOLDOWN
     }
 }
 
@@ -623,7 +634,7 @@ fn finish_forced_rewrite_of(what: &str, still_running: bool, last_ok: bool) -> b
         warn!(
             "aof-auto-rewrite: the {what} FAILED; the previous AOF generation stays. \
              Retrying in {:?}",
-            FAILED_DISPATCH_COOLDOWN
+            failed_rewrite_cooldown()
         );
         true
     }

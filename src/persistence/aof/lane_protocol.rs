@@ -319,6 +319,13 @@ impl<C, F> LaneCore<C, F> {
         Ok(())
     }
 
+    /// Whether a direct write failed that the writer has not taken back yet.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_failed_write(&self) -> bool {
+        self.write_failed
+    }
+
     /// Whether [`Self::release`] could succeed now, the channel aside (a
     /// cheap pre-check before the caller dups its file).
     #[inline]

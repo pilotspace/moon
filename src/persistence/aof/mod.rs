@@ -186,6 +186,7 @@ pub static AOF_WRITERS_MISSING_APPENDS: std::sync::atomic::AtomicUsize =
 #[inline]
 pub fn aof_last_append_ok() -> bool {
     AOF_WRITERS_MISSING_APPENDS.load(std::sync::atomic::Ordering::Acquire) == 0
+        && !aof_write_fault_active()
 }
 
 /// Whether the last AOF rewrite (`BGREWRITEAOF`, or the #433 auto-rewrite)
@@ -842,6 +843,7 @@ pub mod rewrite_overflow;
 /// `CONFIG SET appendfsync` at runtime (R1 review, finding 8).
 pub mod runtime_fsync;
 pub mod torn_tail;
+mod write_fault;
 pub mod writer_stop;
 mod writer_task;
 
@@ -858,6 +860,7 @@ pub use rewrite::generate_rewrite_commands;
 // `rewrite_aof` is defined only under the tokio runtime; gate its re-export to match.
 #[cfg(feature = "runtime-tokio")]
 pub use rewrite::rewrite_aof;
+pub use write_fault::aof_write_fault_active;
 pub use writer_task::{aof_writer_task, per_shard_aof_writer_task};
 // Test-only torn-write injection hook, consumed by pool_tests; gated to match its
 // definition in writer_task.rs.

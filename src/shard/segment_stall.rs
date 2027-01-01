@@ -53,11 +53,13 @@ pub fn is_segment_stall_active() -> bool {
 /// and Wave 3:
 ///
 /// - `disk_monitor::is_write_paused()` — MA12 disk-free monitor (AtomicBool, set every 5s).
+/// - `aof_write_fault_active()` — an AOF append failed (moon#1314; set when it happens).
 /// - `is_segment_stall_active()` — MA1 segment backlog (AtomicU64, set every 1s).
 /// - `mem_monitor::is_write_paused()` — Wave 3 RSS watchdog (AtomicBool, set every 5s).
 #[inline]
 pub fn is_any_write_stall_active() -> bool {
     crate::shard::disk_monitor::is_write_paused()
+        || crate::persistence::aof::aof_write_fault_active()
         || is_segment_stall_active()
         || crate::shard::mem_monitor::is_write_paused()
 }
@@ -73,6 +75,8 @@ pub struct StallSources {
     pub dir_lost: bool,
     /// MA12 disk-free monitor.
     pub disk: bool,
+    /// An AOF writer's last append failed (moon#1314).
+    pub aof: bool,
     /// Wave 3 RSS watchdog.
     pub mem: bool,
     /// MA1 immutable-segment backlog.
@@ -87,6 +91,7 @@ impl StallSources {
         Self {
             dir_lost: crate::shard::disk_monitor::is_dir_lost(),
             disk: crate::shard::disk_monitor::is_write_paused(),
+            aof: crate::persistence::aof::aof_write_fault_active(),
             mem: crate::shard::mem_monitor::is_write_paused(),
             segment: is_segment_stall_active(),
         }
@@ -142,6 +147,9 @@ pub fn stall_refusal(cmd: &[u8], sources: StallSources) -> Option<&'static [u8]>
     if sources.disk {
         return Some(b"MOONERR diskfull: writes paused until free space recovers");
     }
+    if sources.aof {
+        return Some(AOF_WRITE_FAULT_ERR);
+    }
     if sources.mem {
         return Some(b"MOONERR memfull: writes paused until memory pressure recovers");
     }
@@ -154,6 +162,12 @@ pub fn stall_refusal(cmd: &[u8], sources: StallSources) -> Option<&'static [u8]>
     }
     None
 }
+
+/// A write refused because the AOF cannot be appended to (moon#1314). The
+/// code and the leading text are redis's, so clients and alerts that match
+/// redis's `-MISCONF` work unchanged.
+pub const AOF_WRITE_FAULT_ERR: &[u8] = b"MISCONF Errors writing to the AOF file: writes are \
+refused until an AOF rewrite succeeds; check the disk and the server log";
 
 thread_local! {
     /// Whether THIS shard thread currently counts itself in
