@@ -166,7 +166,7 @@ pub(crate) fn run_tick() {
             let floor = keys.len() / 4;
             let started = std::time::Instant::now();
             let mut keys = keys.into_iter().enumerate();
-            while let Some((i, key)) = keys.next() {
+            for (i, key) in keys.by_ref() {
                 settle(s, key.as_bytes(), db_index, now_ms);
                 if i >= floor && i % TICK_CHUNK == 0 && started.elapsed() >= TICK_BUDGET {
                     break;
