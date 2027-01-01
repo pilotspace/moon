@@ -13,6 +13,8 @@ pub mod core;
 pub(crate) mod fanout;
 pub(crate) mod flush_save;
 mod ft_reply;
+#[cfg(feature = "text-index")]
+mod ft_rows;
 #[cfg(feature = "runtime-monoio")]
 pub mod handler_monoio;
 #[cfg(feature = "runtime-tokio")]

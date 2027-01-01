@@ -65,6 +65,9 @@ impl TextRecoveryState {
     /// frame list the rescan builds (the key at `[0]`, exactly what
     /// `auto_index_hset` receives). Returns the loaded indexes for which the
     /// doc is verified unchanged — the caller skips text indexing for those.
+    ///
+    /// `only`: the one `ON JSON` index `args` are for; `None`: the indexes of
+    /// hashes.
     #[must_use]
     pub fn reconcile(
         &mut self,
@@ -72,12 +75,17 @@ impl TextRecoveryState {
         key: &[u8],
         args: &[Frame],
         db_index: u8,
+        only: Option<&Bytes>,
     ) -> SmallVec<[Bytes; 4]> {
         let mut unchanged: SmallVec<[Bytes; 4]> = SmallVec::new();
         if self.loaded.is_empty() {
             return unchanged;
         }
-        let matching = text_store.find_matching_index_names_for_db(key, db_index);
+        let mut matching = text_store.find_matching_index_names_for_db(key, db_index);
+        matching.retain(|n| match only {
+            Some(only) => n == only,
+            None => text_store.json_schema(n).is_none(),
+        });
         if matching.is_empty() {
             return unchanged;
         }
@@ -203,7 +211,7 @@ mod tests {
     fn unchanged_doc_is_verified_and_skipped() {
         let (store, mut rec) = store_with_loaded_index();
         let args = frames("t:0", &[("body", "alpha beta"), ("extra", "ignored")]);
-        let unchanged = rec.reconcile(&store, b"t:0", &args, 0);
+        let unchanged = rec.reconcile(&store, b"t:0", &args, 0, None);
         assert_eq!(unchanged.as_slice(), &[Bytes::from_static(b"ix")]);
         assert_eq!(rec.loaded[b"ix".as_slice()].verified_unchanged, 1);
     }
@@ -213,17 +221,17 @@ mod tests {
         let (mut store, mut rec) = store_with_loaded_index();
         // changed value
         let args = frames("t:0", &[("body", "alpha CHANGED")]);
-        assert!(rec.reconcile(&store, b"t:0", &args, 0).is_empty());
+        assert!(rec.reconcile(&store, b"t:0", &args, 0, None).is_empty());
         // unknown key
         let args = frames("t:9", &[("body", "whatever")]);
-        assert!(rec.reconcile(&store, b"t:9", &args, 0).is_empty());
+        assert!(rec.reconcile(&store, b"t:9", &args, 0, None).is_empty());
         // known key, stamp missing (indexed by a path that never stamped it)
         let idx = store.get_index_mut(b"ix").unwrap();
         let kh = xxhash_rust::xxh64::xxh64(b"t:1", 0);
         let doc = idx.key_hash_to_doc_id[&kh];
         idx.doc_id_to_content_checksum.remove(&doc);
         let args = frames("t:1", &[("body", "gamma delta")]);
-        assert!(rec.reconcile(&store, b"t:1", &args, 0).is_empty());
+        assert!(rec.reconcile(&store, b"t:1", &args, 0, None).is_empty());
         assert_eq!(rec.loaded[b"ix".as_slice()].re_indexed, 3);
     }
 
@@ -233,14 +241,14 @@ mod tests {
         rec.loaded.clear();
         rec.observed.clear();
         let args = frames("t:0", &[("body", "alpha beta")]);
-        assert!(rec.reconcile(&store, b"t:0", &args, 0).is_empty());
+        assert!(rec.reconcile(&store, b"t:0", &args, 0, None).is_empty());
     }
 
     #[test]
     fn finish_removes_docs_whose_key_was_never_observed_and_recomputes_stats() {
         let (mut store, mut rec) = store_with_loaded_index();
         let args = frames("t:0", &[("body", "alpha beta")]);
-        let _ = rec.reconcile(&store, b"t:0", &args, 0);
+        let _ = rec.reconcile(&store, b"t:0", &args, 0, None);
         // t:1 is never observed by the walk (deleted key) -> probe removes it
         rec.finish(&mut store, None);
         let idx = store.get_index(b"ix").unwrap();
@@ -273,7 +281,7 @@ mod tests {
         vs.begin_recovery_live_writes();
 
         let args = frames("t:0", &[("body", "alpha beta")]);
-        let _ = rec.reconcile(&store, b"t:0", &args, 0);
+        let _ = rec.reconcile(&store, b"t:0", &args, 0, None);
         for (k, body) in [
             ("t:1", "recreated epsilon"),
             ("t:2", "fresh zeta"),

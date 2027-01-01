@@ -3376,13 +3376,14 @@ async fn recover_indexes_task(
                                 // through to the same full-rescan behavior
                                 // this replaced. See `recover_v2` docs.
                                 match read {
-                                    Rescan::Hash(args) => recovery_state.reconcile_key(
-                                        &mut s.vector_store,
-                                        &mut s.text_store,
-                                        key,
-                                        &args,
-                                        db_idx as u8,
-                                    ),
+                                    Rescan::Document(document) => recovery_state
+                                        .reconcile_document(
+                                            &mut s.vector_store,
+                                            &mut s.text_store,
+                                            key,
+                                            &document,
+                                            db_idx as u8,
+                                        ),
                                     Rescan::Unreadable => recovery_state.observe_unreadable(
                                         &s.vector_store,
                                         &s.text_store,

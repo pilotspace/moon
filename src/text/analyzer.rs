@@ -126,6 +126,12 @@ impl AnalyzerPipeline {
         }
     }
 
+    /// Keep stop words (`STOPWORDS 0`).
+    #[cfg(feature = "text-index")]
+    pub fn keep_stop_words(&mut self) {
+        self.stop_words.clear();
+    }
+
     /// Whether this pipeline has a stemmer configured.
     fn has_stemmer(&self) -> bool {
         #[cfg(feature = "text-index")]

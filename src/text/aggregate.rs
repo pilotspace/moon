@@ -19,7 +19,7 @@ use ordered_float::OrderedFloat;
 use smallvec::SmallVec;
 
 use crate::storage::hll::Hll;
-use crate::vector::filter::expression::FilterExpr;
+use crate::text::row_filter::RowFilter;
 
 // ---------------------------------------------------------------------------
 // Pipeline operator AST
@@ -32,20 +32,15 @@ use crate::vector::filter::expression::FilterExpr;
 /// `Vec<AggregateStep>` the caller constructs — Plan 02's parser preserves the
 /// client-supplied order.
 ///
-/// `FilterExpr` is wrapped in `Arc` because `FilterExpr` intentionally does not
-/// derive `Clone` (the AST can contain `Bytes` and boxed sub-expressions that
-/// would otherwise invite deep clones on every step traversal). Sharing the
-/// parsed filter by refcount is O(1) and matches how the scatter-gather layer
-/// wants to ship the pipeline to every shard.
+/// The filter is shared by refcount so the pipeline can be shipped to every
+/// shard.
 #[derive(Debug, Clone)]
 pub enum AggregateStep {
-    /// FILTER clause. In v1 the FILTER is evaluated **before** rows reach this
-    /// pipeline (Plan 02's handler uses `PayloadIndex::evaluate_bitmap` at the
-    /// TextIndex boundary). If a FILTER step reaches `execute_pipeline` it is
-    /// a pass-through — the variant is kept so the pipeline remains a faithful
-    /// record of the client's request for introspection and future inline
-    /// filter evaluation.
-    Filter(Arc<FilterExpr>),
+    /// LOAD. Names what each row reads from its document; the rows are built
+    /// with it, so the executor passes it by.
+    Load(Load),
+    /// FILTER, on the rows as they are at this stage.
+    Filter(Arc<RowFilter>),
     /// GROUPBY / REDUCE. `fields` are the grouping columns in declared order;
     /// `reducers` are the REDUCE clauses in declared order — indices are
     /// implicit and must match between per-shard partials and the coordinator
@@ -66,6 +61,22 @@ pub enum AggregateStep {
     /// LIMIT offset count. Parser is responsible for enforcing the global
     /// `AGGREGATE_LIMIT_CAP` clamp (Plan 02).
     Limit { offset: usize, count: usize },
+}
+
+/// What `LOAD` asks for.
+#[derive(Debug, Clone)]
+pub enum Load {
+    /// `LOAD *`
+    All,
+    Fields(Vec<LoadField>),
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadField {
+    /// A field, an alias, a JSON path, or `__key`; without the `@`.
+    pub source: Bytes,
+    /// The name of the column.
+    pub name: Bytes,
 }
 
 /// Sort direction for `AggregateStep::SortBy`.
@@ -303,7 +314,11 @@ pub fn execute_pipeline(
     let mut current = rows;
     for step in pipeline {
         current = match step {
-            AggregateStep::Filter(expr) => apply_filter(current, expr),
+            AggregateStep::Load(_) => current,
+            AggregateStep::Filter(filter) => {
+                current.retain(|row| filter.accepts(row));
+                current
+            }
             AggregateStep::GroupBy { fields, reducers } => {
                 apply_groupby(current, fields, reducers)?
             }
@@ -315,16 +330,6 @@ pub fn execute_pipeline(
         };
     }
     Ok(current)
-}
-
-/// FILTER stage. v1 evaluates filters **before** the pipeline runs (the
-/// handler in Plan 02 calls `PayloadIndex::evaluate_bitmap` at the TextIndex
-/// boundary and materialises rows only for the resulting doc set). If a
-/// FILTER step is encountered here it is a pass-through — kept as an
-/// explicit no-op rather than rejected so the pipeline stays a faithful
-/// record of the parsed request for later introspection.
-fn apply_filter(rows: Vec<AggregateRow>, _expr: &Arc<FilterExpr>) -> Vec<AggregateRow> {
-    rows
 }
 
 /// LIMIT stage with saturating arithmetic — offset past end yields an empty
@@ -497,7 +502,7 @@ fn update_reducers(
 // Row helpers (private)
 // ---------------------------------------------------------------------------
 
-fn row_get<'a>(row: &'a AggregateRow, field: &Bytes) -> Option<&'a AggregateValue> {
+pub(crate) fn row_get<'a>(row: &'a AggregateRow, field: &Bytes) -> Option<&'a AggregateValue> {
     // RediSearch-compatible name lookup: SORTBY / pipeline references use
     // `@foo` for field names while GROUPBY field names and REDUCE aliases are
     // stored verbatim (may or may not carry the `@`). Normalise both sides
@@ -514,7 +519,7 @@ fn row_get<'a>(row: &'a AggregateRow, field: &Bytes) -> Option<&'a AggregateValu
 }
 
 #[inline]
-fn strip_at(b: &[u8]) -> &[u8] {
+pub(crate) fn strip_at(b: &[u8]) -> &[u8] {
     if let Some(rest) = b.strip_prefix(b"@") {
         rest
     } else {
@@ -1231,19 +1236,14 @@ mod tests {
 
     #[test]
     fn test_execute_pipeline_multi_stage() {
-        // Compose Filter (no-op) -> GroupBy -> SortBy DESC by count -> Limit 0,2.
-        use crate::vector::filter::expression::FilterExpr;
-
-        let statuses = ["a", "b", "a", "c", "a", "b", "d"];
+        // Compose Filter -> GroupBy -> SortBy DESC by count -> Limit 0,2.
+        let statuses = ["a", "x", "b", "a", "x", "x", "x", "c", "a", "b", "d"];
         let rows: Vec<AggregateRow> = statuses
             .iter()
             .map(|s| row_str(&[(b"@g", s.as_bytes())]))
             .collect();
 
-        let filter_expr = Arc::new(FilterExpr::TagEq {
-            field: Bytes::from_static(b"@g"),
-            value: Bytes::from_static(b"any"),
-        });
+        let filter_expr = Arc::new(RowFilter::parse(b"@g != 'x'").expect("a filter"));
 
         let mut group_fields: SmallVec<[Bytes; 4]> = SmallVec::new();
         group_fields.push(Bytes::from_static(b"@g"));

@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use bytes::Bytes;
 
 use crate::protocol::Frame;
+use crate::shard::index_document::Document;
 use crate::storage::Database;
 use crate::storage::compact_value::{CompactValue, RedisValueRef};
 use crate::storage::tiered::cold_index::ColdLocation;
@@ -160,7 +161,7 @@ impl RescanKeys {
     /// read). Holds no guard.
     pub(crate) fn read(&self, key: &[u8], resolved: Resolved, now_ms: u64) -> Rescan {
         match resolved {
-            Resolved::Hash(args) => Rescan::Hash(args),
+            Resolved::Document(d) => Rescan::Document(d),
             Resolved::Absent => Rescan::Absent,
             Resolved::Cold(loc) => match self.shard_dir.as_deref() {
                 Some(dir) => read_cold_rescan(dir, key, loc, now_ms),
@@ -172,22 +173,22 @@ impl RescanKeys {
 
 /// A key's state at the moment it is resolved.
 pub(crate) enum Resolved {
-    /// Hot, or mid-spill (its payload is still in RAM): the arguments.
-    Hash(Vec<Frame>),
+    /// Hot, or mid-spill (its payload is still in RAM).
+    Document(Document),
     /// Only in the cold tier, at this location: read it.
     Cold(ColdLocation),
-    /// Gone, expired, or not a hash.
+    /// Gone, expired, or of a type no index covers.
     Absent,
 }
 
 fn resolve_key(db: &Database, key: &[u8], now_ms: u64) -> Resolved {
-    let hash = |args: Option<Vec<Frame>>| args.map_or(Resolved::Absent, Resolved::Hash);
+    let found = |d: Option<Document>| d.map_or(Resolved::Absent, Resolved::Document);
     if let Some(entry) = db.data().get(key) {
-        return hash(hash_rescan_args(key, entry.as_redis_value(), now_ms));
+        return found(Document::of(key, entry.as_redis_value(), now_ms));
     }
     // Mid-spill: left hot RAM, not yet in the cold index.
     if let Some(entry) = db.spill_inflight_entry(key, now_ms) {
-        return hash(hash_rescan_args(key, entry.as_redis_value(), now_ms));
+        return found(Document::of(key, entry.as_redis_value(), now_ms));
     }
     match db.cold_index.as_ref().and_then(|index| index.lookup(key)) {
         Some(loc) => Resolved::Cold(loc),
@@ -197,9 +198,9 @@ fn resolve_key(db: &Database, key: &[u8], now_ms: u64) -> Resolved {
 
 /// What a key's current payload says about its indexed documents.
 pub(crate) enum Rescan {
-    /// A live hash: reconcile it.
-    Hash(Vec<Frame>),
-    /// Expired, gone, or not a hash: leave it unobserved.
+    /// A live hash or JSON document: reconcile it.
+    Document(Document),
+    /// Expired, gone, or of another type: leave it unobserved.
     Absent,
     /// Indexed in the cold tier, but its bytes could not be read (moon#875).
     /// The key still exists (`EXISTS` answers 1, a read answers `-IOERR`), and
@@ -211,8 +212,8 @@ fn read_cold_rescan(shard_dir: &Path, key: &[u8], loc: ColdLocation, now_ms: u64
     match read_cold_entry(shard_dir, loc, now_ms, None) {
         ColdReadOutcome::Hit(value, _ttl) => {
             let value = CompactValue::from_redis_value(value);
-            match hash_rescan_args(key, value.as_redis_value(), now_ms) {
-                Some(args) => Rescan::Hash(args),
+            match Document::of(key, value.as_redis_value(), now_ms) {
+                Some(document) => Rescan::Document(document),
                 None => Rescan::Absent,
             }
         }
@@ -318,7 +319,8 @@ mod tests {
             .enumerate()
             .map(|(i, r)| {
                 let args = match r {
-                    Resolved::Hash(args) => Some(frames(&args)),
+                    Resolved::Document(Document::Hash(args)) => Some(frames(&args)),
+                    Resolved::Document(Document::Json(_)) => panic!("not JSON"),
                     Resolved::Cold(_) => panic!("{:?} is no longer cold", keys.key(i)),
                     Resolved::Absent => None,
                 };

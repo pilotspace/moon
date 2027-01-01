@@ -587,6 +587,7 @@ pub static COMMAND_META: phf::Map<&'static str, CommandMeta> = phf_map! {
     // about routing; it makes the command discoverable. Arity -3: the handler
     // rejects `args.len() < 2` (index + query), and arity counts the name.
     "FT.AGGREGATE" => CommandMeta { name: "FT.AGGREGATE", arity: -3, flags: R, first_key: 0, last_key: 0, step: 0, acl_categories: SRCH },
+    "FT.CURSOR" => CommandMeta { name: "FT.CURSOR", arity: -4, flags: R, first_key: 0, last_key: 0, step: 0, acl_categories: SRCH },
 
     // ---- Workspace / message-queue commands (Wave B readonly-enforcement fix) ----
     // WS and MQ are single-token commands dispatched as `WS <SUB> ...` / `MQ
@@ -795,7 +796,7 @@ pub static MOVABLE_KEYS: phf::Set<&'static str> = phf::phf_set! {
 pub static KEY_PATTERN_UNSCOPABLE: phf::Set<&'static str> = phf::phf_set! {
     "FT.CREATE", "FT.SEARCH", "FT.DROPINDEX", "FT.INFO", "FT._LIST",
     "FT.COMPACT", "FT.CONFIG", "FT.CACHESEARCH", "FT.EXPAND", "FT.NAVIGATE",
-    "FT.RECOMMEND", "FT.AGGREGATE",
+    "FT.RECOMMEND", "FT.AGGREGATE", "FT.CURSOR",
     "CDC.READ",
 };
 

@@ -35,17 +35,17 @@ const TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// How a removed key stands in the keyspace now.
 enum Standing {
-    /// Absent, expired, or no longer a hash.
+    /// Absent, expired, or of a type no index covers.
     Gone,
     /// In the cold tier or on its way there; the document is still right.
     Tiered,
-    /// A hash again, written since the removal.
+    /// There again: written since the removal, or a JSON write.
     Recreated,
 }
 
 fn standing(db: &crate::storage::Database, key: &[u8], now_ms: u64) -> Standing {
     match db.peek_if_alive(key, now_ms) {
-        Some(e) if e.value.is_hash() => Standing::Recreated,
+        Some(e) if e.value.is_indexable() => Standing::Recreated,
         Some(_) => Standing::Gone,
         None if db.cold_contains_alive(key, now_ms) => Standing::Tiered,
         None => Standing::Gone,

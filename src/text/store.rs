@@ -213,6 +213,10 @@ pub struct TextIndex {
     /// Every schema field in declared order, vector fields included; empty for
     /// an index restored from an older sidecar. FT.INFO lists fields by it.
     pub field_order: Vec<Bytes>,
+    /// How an `ON JSON` index reads a document; `None` for an index of hashes.
+    pub json: Option<std::sync::Arc<crate::json::schema::JsonSchema>>,
+    /// Created with `STOPWORDS 0`: every word is indexed.
+    pub no_stop_words: bool,
 
     /// K4 (P0 fix): O(1) cached total for every `resident_bytes()`
     /// contributor EXCEPT `field_postings`/`field_term_dicts` (those already
@@ -315,6 +319,8 @@ impl TextIndex {
             doc_numeric_entries: DocSlices::new(),
             db_index: 0,
             field_order: Vec::new(),
+            json: None,
+            no_stop_words: false,
             resident_bytes_extra: 0,
             recovered_from_sidecar: false,
             doc_id_to_content_checksum: DocU64s::new(),
@@ -322,6 +328,17 @@ impl TextIndex {
             persisted_seq: 0,
             last_encode_at: None,
             last_encode_cost: std::time::Duration::ZERO,
+        }
+    }
+
+    /// Apply `STOPWORDS 0`. Call before the first document.
+    #[cfg(feature = "text-index")]
+    pub fn set_no_stop_words(&mut self, yes: bool) {
+        self.no_stop_words = yes;
+        if yes {
+            for analyzer in &mut self.field_analyzers {
+                analyzer.keep_stop_words();
+            }
         }
     }
 
@@ -342,6 +359,8 @@ impl TextIndex {
         // silently re-home a restored text index to db 0.
         idx.db_index = meta.db_index;
         idx.field_order = meta.field_order.clone();
+        idx.json = meta.json.clone();
+        idx.set_no_stop_words(meta.no_stop_words);
         idx
     }
 
@@ -2410,6 +2429,8 @@ impl TextStore {
                 #[cfg(not(feature = "text-index"))]
                 numeric_fields: Vec::new(),
                 field_order: idx.field_order.clone(),
+                json: idx.json.clone(),
+                no_stop_words: idx.no_stop_words,
             })
             .collect()
     }
@@ -2516,6 +2537,8 @@ impl TextStore {
                 // every FLUSH.
                 let db_index = idx.db_index;
                 let field_order = std::mem::take(&mut idx.field_order);
+                let json = idx.json.take();
+                let no_stop_words = idx.no_stop_words;
                 *idx = TextIndex::new_with_schema(
                     idx.name.clone(),
                     idx.key_prefixes.clone(),
@@ -2526,6 +2549,8 @@ impl TextStore {
                 );
                 idx.db_index = db_index;
                 idx.field_order = field_order;
+                idx.json = json;
+                idx.set_no_stop_words(no_stop_words);
                 // The on-disk `.tpost` still holds the flushed docs: dirty
                 // the empty index so the next flush overwrites it, rather
                 // than leaving the next boot to load and then probe-delete
@@ -2591,6 +2616,19 @@ impl TextStore {
                 .is_some_and(|index| index.db_index == db_index)
         });
         matches
+    }
+
+    /// The schema of an `ON JSON` index; `None` for an index of hashes.
+    pub fn json_schema(
+        &self,
+        name: &[u8],
+    ) -> Option<&std::sync::Arc<crate::json::schema::JsonSchema>> {
+        self.indexes.get(name)?.json.as_ref()
+    }
+
+    /// Whether any index is `ON JSON`.
+    pub fn has_json_index(&self) -> bool {
+        self.indexes.values().any(|idx| idx.json.is_some())
     }
 
     /// Remove the document of `key` from every index database `db_index` owns

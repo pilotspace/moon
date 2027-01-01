@@ -932,6 +932,8 @@ mod tests {
             #[cfg(feature = "text-index")]
             numeric_fields: idx.numeric_fields.clone(),
             field_order: Vec::new(),
+            json: None,
+            no_stop_words: false,
         };
         TextIndex::from_meta(&meta)
     }

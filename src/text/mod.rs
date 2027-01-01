@@ -29,6 +29,7 @@ pub mod postings_persist;
 pub mod query;
 #[cfg(feature = "text-index")]
 pub mod recovery;
+pub mod row_filter;
 pub mod score;
 #[cfg(all(test, feature = "text-index"))]
 mod shared_analysis_tests;

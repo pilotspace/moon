@@ -225,6 +225,7 @@ fn store(db: &mut Database, key: &[u8], document: &Value, event: &'static str) {
         entry.set_expires_at_ms(expiry);
     }
     db.set_looked_up(key, entry);
+    db.journal_json_written(key);
     crate::notify::notify_keyspace_event(
         crate::notify::NotifyFlags::MODULE,
         event,

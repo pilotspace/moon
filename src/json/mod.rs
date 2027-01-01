@@ -10,6 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 pub mod path;
+pub mod schema;
 
 /// What `TYPE` answers for a JSON key.
 pub const TYPE_NAME: &str = "ReJSON-RL";

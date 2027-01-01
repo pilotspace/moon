@@ -1,6 +1,6 @@
 //! Index the documents that were there before their index.
 //!
-//! `FT.CREATE` covers every hash its prefixes match, not only the ones written
+//! `FT.CREATE` covers every hash (or JSON document) its prefixes match, not only the ones written
 //! afterwards. Agent libraries rely on it: Mem0 drops and re-creates its index
 //! each time it opens, and would otherwise lose every stored memory from
 //! search.
@@ -241,7 +241,12 @@ fn index_key(s: &mut ShardSlice, job: &Job) {
         return;
     };
     match job.keys.read(key, resolved, now_ms) {
-        Rescan::Hash(mut args) => {
+        Rescan::Document(document) => {
+            let schema = s.text_store.json_schema(&job.index).cloned();
+            let Some(fields) = document.fields(key, schema.as_deref()) else {
+                return;
+            };
+            let mut args = fields.into_owned();
             if let Some(field) = current_vector(s, &job.index, key) {
                 drop_field(&mut args, &field);
             }

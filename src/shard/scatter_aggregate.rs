@@ -169,16 +169,19 @@ pub async fn scatter_text_aggregate(
 
     let merged_rows = merge_partial_states(shard_partials, &groupby_fields, &reducers);
 
-    // Apply only the global (post-GROUPBY) stages: SORTBY, LIMIT. FILTER is
-    // a NO-OP in v1 (Plan 01) but preserved for future inline evaluation.
-    // APPLY is rejected at parse time so it never reaches here.
+    // The shards ran everything up to GROUPBY; SORTBY and LIMIT are global
+    // wherever they stand.
+    let mut grouped = false;
     let post_pipeline: Vec<AggregateStep> = pipeline
         .iter()
-        .filter(|s| {
-            matches!(
-                s,
-                AggregateStep::SortBy { .. } | AggregateStep::Limit { .. }
-            )
+        .filter(|s| match s {
+            AggregateStep::GroupBy { .. } => {
+                grouped = true;
+                false
+            }
+            AggregateStep::Filter(_) => grouped,
+            AggregateStep::SortBy { .. } | AggregateStep::Limit { .. } => true,
+            _ => false,
         })
         .cloned()
         .collect();

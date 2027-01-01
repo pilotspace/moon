@@ -106,7 +106,10 @@ pub fn ft_info(
         Frame::BulkString(Bytes::from_static(b"index_name")),
         Frame::BulkString(idx.meta.name.clone()),
         Frame::BulkString(Bytes::from_static(b"index_definition")),
-        index_definition(&idx.meta.key_prefixes),
+        index_definition(
+            &idx.meta.key_prefixes,
+            text_store.json_schema(&idx.meta.name).is_some(),
+        ),
         Frame::BulkString(Bytes::from_static(b"num_docs")),
         Frame::Integer(num_docs as i64),
         Frame::BulkString(Bytes::from_static(b"dimension")),
@@ -301,7 +304,7 @@ fn push_indexing(items: &mut Vec<Frame>, name: &[u8], db_index: u8) {
 
 /// `index_definition` as RediSearch words it. An index created without a
 /// `PREFIX` covers every hash, which RediSearch spells as one empty prefix.
-fn index_definition(prefixes: &[Bytes]) -> Frame {
+fn index_definition(prefixes: &[Bytes], json: bool) -> Frame {
     let prefixes: Vec<Frame> = if prefixes.is_empty() {
         vec![bulk(b"")]
     } else {
@@ -310,7 +313,7 @@ fn index_definition(prefixes: &[Bytes]) -> Frame {
     Frame::Array(
         vec![
             bulk(b"key_type"),
-            bulk(b"HASH"),
+            bulk(if json { b"JSON" } else { b"HASH" }),
             bulk(b"prefixes"),
             Frame::Array(prefixes.into()),
             bulk(b"default_score"),
@@ -360,7 +363,10 @@ fn attributes(
         for f in &text.tag_fields {
             let mut e = entry(&f.field_name, b"TAG");
             e.push(bulk(b"SEPARATOR"));
-            e.push(Frame::BulkString(Bytes::copy_from_slice(&[f.separator])));
+            e.push(match f.separator {
+                crate::json::schema::NO_SEPARATOR => bulk(b""),
+                separator => Frame::BulkString(Bytes::copy_from_slice(&[separator])),
+            });
             flag(&mut e, f.case_sensitive, b"CASESENSITIVE");
             flag(&mut e, f.sortable, b"SORTABLE");
             flag(&mut e, f.noindex, b"NOINDEX");
@@ -396,6 +402,16 @@ fn attributes(
                 ]);
             }
             out.push((&f.field_name, Frame::Array(e.into())));
+        }
+    }
+    // Of an `ON JSON` field the identifier is its path.
+    if let Some(schema) = text.and_then(|t| t.json.as_ref()) {
+        for (name, entry) in &mut out {
+            if let (Some(source), Frame::Array(words)) = (schema.source_of(name), entry)
+                && let Some(identifier) = words.get_mut(1)
+            {
+                *identifier = Frame::BulkString(source.clone());
+            }
         }
     }
     // Declared order: clients compare it with the order they asked for.
@@ -670,7 +686,7 @@ fn ft_info_text_only(
         Frame::BulkString(Bytes::from_static(b"index_name")),
         Frame::BulkString(idx.name.clone()),
         Frame::BulkString(Bytes::from_static(b"index_definition")),
-        index_definition(&idx.key_prefixes),
+        index_definition(&idx.key_prefixes, idx.json.is_some()),
         Frame::BulkString(Bytes::from_static(b"num_docs")),
         Frame::Integer(idx.num_docs() as i64),
         Frame::BulkString(Bytes::from_static(b"num_terms")),

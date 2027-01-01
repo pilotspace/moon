@@ -252,7 +252,7 @@ impl Database {
                     }
                     _ => None,
                 };
-                replaced_hash = watch_hashes && existing.value.is_hash();
+                replaced_hash = watch_hashes && existing.value.is_indexable();
                 *existing = new_entry;
                 existing.set_version(new_version);
                 if let Some(counter) = carried_lfu {

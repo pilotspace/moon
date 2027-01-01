@@ -287,6 +287,8 @@ fn empty_like(idx: &TextIndex) -> TextIndex {
         tag_fields: idx.tag_fields.clone(),
         numeric_fields: idx.numeric_fields.clone(),
         field_order: Vec::new(),
+        json: None,
+        no_stop_words: false,
     })
 }
 
