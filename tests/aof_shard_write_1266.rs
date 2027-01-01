@@ -11,9 +11,7 @@
 //!   for each fold and hands it over again on the new generation), then once
 //!   the last fold has ended a final batch is acked, a kill -9 1 ms after
 //!   that ack recovers EXACTLY the acked counts — no acked write lost, none
-//!   applied twice. (A kill INSIDE a fold can still lose the records the fold
-//!   overlaps: they wait for the post-fold drain, as in Option 3 — see the
-//!   production guide.)
+//!   applied twice. (Kills INSIDE a fold: `tests/aof_kill_during_rewrite_1266.rs`.)
 //! - `MOON.TXN` / `MOON.TS` / `SELECT` framing moved with the position: a
 //!   multi-db stream with a TXN that commits and one left open across the
 //!   kill recovers the committed one and rolls the open one back.

@@ -581,6 +581,8 @@ pub async fn aof_writer_task(
                         break;
                     }
                     Some(AofMessage::Rewrite(db, overflow)) => {
+                        // This fold never hands the append position back (`lane::fold_tee`).
+                        lane.unhold();
                         // #452.1: spill window opens for the whole fold
                         // (guard disarms with accounting on panic-unwind).
                         let _arm_guard = overflow.arm_scoped();
@@ -607,6 +609,7 @@ pub async fn aof_writer_task(
                         };
                         // #455: from here on, records folded into the
                         // committed base are dropped wherever they surface.
+                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                         fold_floor = outcome.adopt(fold_floor, &overflow);
                         // #452.1: channel backlog + spilled overflow → current
                         // (committed) incr, in order, before resuming the loop.
@@ -653,6 +656,7 @@ pub async fn aof_writer_task(
                             fold_channels.as_ref(),
                             &mut last_db,
                             fold_floor,
+                            Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                         ) {
                             Ok(outcome) => outcome,
                             Err(e) => {
@@ -661,6 +665,7 @@ pub async fn aof_writer_task(
                             }
                         };
                         // #455: see the Rewrite arm above.
+                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                         fold_floor = outcome.adopt(fold_floor, &overflow);
                         // #452.1: channel backlog + spilled overflow → current
                         // (committed) incr, in order, before resuming the loop.
@@ -911,6 +916,8 @@ pub async fn aof_writer_task(
                     match batch.deferred_control {
                         None => {}
                         Some(AofMessage::Rewrite(db, overflow)) => {
+                            // This fold never hands the append position back (`lane::fold_tee`).
+                            lane.unhold();
                             // #452.1: spill window opens for the whole rewrite
                             // (guard disarms with accounting on panic-unwind).
                             let _arm_guard = overflow.arm_scoped();
@@ -1022,6 +1029,7 @@ pub async fn aof_writer_task(
                                 fold_channels.as_ref(),
                                 &mut last_db,
                                 fold_floor,
+                                Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                             );
                             let (outcome, mut active) = match fold {
                                 Ok(committed) => committed,
@@ -1040,6 +1048,7 @@ pub async fn aof_writer_task(
                             );
                             // #455: from here on, records folded into the
                             // committed base are dropped wherever they surface.
+                            lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                             fold_floor = outcome.adopt(fold_floor, &overflow);
                             // #452.1: channel backlog + spilled overflow → the
                             // committed file, in order, before resuming the loop.
@@ -1355,311 +1364,312 @@ pub async fn per_shard_aof_writer_task(
                 &writer,
             );
             tokio::select! {
-                            biased;
-                            // Bounded recv (EverySec durability): wake at least every
-                            // `idle_wait.current()` (50ms floor, 1s while idle, see
-                            // `IdleWait`) so the flush deadline after this select! holds
-                            // its 1s bound. flume's recv future is drop-safe on Elapsed;
-                            // Ok(Ok(msg)) below captures the message with no loss.
-                            // `biased`: a cancel exits once the queue is written (#1274).
-                            r = tokio::time::timeout(
-                                idle_wait.current(),
-                                rx.recv_async(),
-                            ) => {
-                                // On Elapsed (timeout) `r` is Err: skip and fall through to
-                                // the EverySec deadline check after this select!.
-                                match r {
-                                    Err(_) => idle_wait.on_timeout(),
-                                    // Channel disconnected — final sync + shut down.
-                                    Ok(Err(_)) => {
-                                        lane_hooks::reclaim(&lane, &mut last_db, &mut write_error);
-                                        if !write_error {
-                                            close::append_async(&mut writer, &mut last_db, true).await;
-                                        }
-                                        let _ = writer.flush().await;
-                                        let _ = writer.get_ref().sync_data().await;
-                                        info!("AOF writer shard {} shutting down", shard_id);
-                                        break;
-                                    }
-                                    Ok(Ok(first)) => {
-                                        lane_hooks::reclaim(&lane, &mut last_db, &mut write_error); // 1A
-                                        // A message just arrived: reset to the fast floor
-                                        // (see TopLevel writer above for the full rationale).
-                                        idle_wait.on_message();
-                                        // Group commit: drain a bounded batch so ONE fsync
-                                        // makes all framed records (`[u64 lsn][u32 len][RESP]`)
-                                        // durable.
-                                        let mut batch = collect_group_commit_batch(
-                                            first,
-                                            || rx.try_recv().ok(),
-                                            AOF_GROUP_COMMIT_MAX_BATCH,
-                                            AOF_GROUP_COMMIT_MAX_BYTES,
-                                        );
-                                        // task #35: inject SELECT <db> records on db-context
-                                        // changes before this batch's framed writes go out.
-                                        batch.data = inject_record_prefixes(
-                                            std::mem::take(&mut batch.data),
-                                            fold_floor,
-                                            &mut last_db,
-                                        );
-
-                                        if !batch.data.is_empty() {
-                                            if write_error {
-                                                // Stream already torn — drop appends, fail every
-                                                // AppendSync waiter (no ack into a corrupt stream).
-                                                let _ = group_commit::ack_batch(
-                                                    &mut batch,
-                                                    BatchAck::WriteFailed,
-                                                );
-                                            } else {
-                                                // Write each record framed, header + body, in
-                                                // order; the single fsync below covers them all.
-                                                let mut write_failed = false;
-                                                for msg in &batch.data {
-                                                    let (lsn, data) = match msg {
-                                                        AofMessage::Append { lsn, bytes, .. }
-                                                        | AofMessage::AppendSync { lsn, bytes, .. } => {
-                                                            (*lsn, bytes)
-                                                        }
-                                                        _ => continue,
-                                                    };
-                                                    // H1-BARRIER: a zero-length AppendSync writes
-                                                    // NO record (a len=0 framed header would make
-                                                    // replay reject the file) — fsync+ack only.
-                                                    if data.is_empty() {
-                                                        continue;
+                                        biased;
+                                        // Bounded recv (EverySec durability): wake at least every
+                                        // `idle_wait.current()` (50ms floor, 1s while idle, see
+                                        // `IdleWait`) so the flush deadline after this select! holds
+                                        // its 1s bound. flume's recv future is drop-safe on Elapsed;
+                                        // Ok(Ok(msg)) below captures the message with no loss.
+                                        // `biased`: a cancel exits once the queue is written (#1274).
+                                        r = tokio::time::timeout(
+                                            idle_wait.current(),
+                                            rx.recv_async(),
+                                        ) => {
+                                            // On Elapsed (timeout) `r` is Err: skip and fall through to
+                                            // the EverySec deadline check after this select!.
+                                            match r {
+                                                Err(_) => idle_wait.on_timeout(),
+                                                // Channel disconnected — final sync + shut down.
+                                                Ok(Err(_)) => {
+                                                    lane_hooks::reclaim(&lane, &mut last_db, &mut write_error);
+                                                    if !write_error {
+                                                        close::append_async(&mut writer, &mut last_db, true).await;
                                                     }
-                                                    #[cfg(test)]
-                                                    {
-                                                        if matches!(msg, AofMessage::Append { .. }) {
-                                                            test_append_ordinal += 1;
-                                                            let fail_at = TEST_FAIL_WRITE_AT
-                                                                .load(std::sync::atomic::Ordering::Relaxed);
-                                                            if fail_at != 0 && fail_at == test_append_ordinal {
-                                                                // Reproduce a torn write: header
-                                                                // lands, payload "fails", latch.
+                                                    let _ = writer.flush().await;
+                                                    let _ = writer.get_ref().sync_data().await;
+                                                    info!("AOF writer shard {} shutting down", shard_id);
+                                                    break;
+                                                }
+                                                Ok(Ok(first)) => {
+                                                    lane_hooks::reclaim(&lane, &mut last_db, &mut write_error); // 1A
+                                                    // A message just arrived: reset to the fast floor
+                                                    // (see TopLevel writer above for the full rationale).
+                                                    idle_wait.on_message();
+                                                    // Group commit: drain a bounded batch so ONE fsync
+                                                    // makes all framed records (`[u64 lsn][u32 len][RESP]`)
+                                                    // durable.
+                                                    let mut batch = collect_group_commit_batch(
+                                                        first,
+                                                        || rx.try_recv().ok(),
+                                                        AOF_GROUP_COMMIT_MAX_BATCH,
+                                                        AOF_GROUP_COMMIT_MAX_BYTES,
+                                                    );
+                                                    // task #35: inject SELECT <db> records on db-context
+                                                    // changes before this batch's framed writes go out.
+                                                    batch.data = inject_record_prefixes(
+                                                        std::mem::take(&mut batch.data),
+                                                        fold_floor,
+                                                        &mut last_db,
+                                                    );
+
+                                                    if !batch.data.is_empty() {
+                                                        if write_error {
+                                                            // Stream already torn — drop appends, fail every
+                                                            // AppendSync waiter (no ack into a corrupt stream).
+                                                            let _ = group_commit::ack_batch(
+                                                                &mut batch,
+                                                                BatchAck::WriteFailed,
+                                                            );
+                                                        } else {
+                                                            // Write each record framed, header + body, in
+                                                            // order; the single fsync below covers them all.
+                                                            let mut write_failed = false;
+                                                            for msg in &batch.data {
+                                                                let (lsn, data) = match msg {
+                                                                    AofMessage::Append { lsn, bytes, .. }
+                                                                    | AofMessage::AppendSync { lsn, bytes, .. } => {
+                                                                        (*lsn, bytes)
+                                                                    }
+                                                                    _ => continue,
+                                                                };
+                                                                // H1-BARRIER: a zero-length AppendSync writes
+                                                                // NO record (a len=0 framed header would make
+                                                                // replay reject the file) — fsync+ack only.
+                                                                if data.is_empty() {
+                                                                    continue;
+                                                                }
+                                                                #[cfg(test)]
+                                                                {
+                                                                    if matches!(msg, AofMessage::Append { .. }) {
+                                                                        test_append_ordinal += 1;
+                                                                        let fail_at = TEST_FAIL_WRITE_AT
+                                                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                                                        if fail_at != 0 && fail_at == test_append_ordinal {
+                                                                            // Reproduce a torn write: header
+                                                                            // lands, payload "fails", latch.
+                                                                            let mut header = [0u8; 12];
+                                                                            header[..8]
+                                                                                .copy_from_slice(&lsn.to_le_bytes());
+                                                                            header[8..].copy_from_slice(
+                                                                                &(data.len() as u32).to_le_bytes(),
+                                                                            );
+                                                                            let _ = writer.write_all(&header).await;
+                                                                            let _ = writer.flush().await;
+                                                                            error!(
+                                                                                "AOF shard {}: injected torn write after header (test)",
+                                                                                shard_id
+                                                                            );
+                                                                            write_failed = true;
+                                                                            break;
+                                                                        }
+                                                                    }
+                                                                }
                                                                 let mut header = [0u8; 12];
-                                                                header[..8]
-                                                                    .copy_from_slice(&lsn.to_le_bytes());
-                                                                header[8..].copy_from_slice(
-                                                                    &(data.len() as u32).to_le_bytes(),
-                                                                );
-                                                                let _ = writer.write_all(&header).await;
-                                                                let _ = writer.flush().await;
+                                                                header[..8].copy_from_slice(&lsn.to_le_bytes());
+                                                                header[8..]
+                                                                    .copy_from_slice(&(data.len() as u32).to_le_bytes());
+                                                                if let Err(e) = writer.write_all(&header).await {
+                                                                    error!(
+                                                                        "AOF header write error shard {}: {}",
+                                                                        shard_id, e
+                                                                    );
+                                                                    write_failed = true;
+                                                                    break;
+                                                                }
+                                                                if let Err(e) = writer.write_all(data).await {
+                                                                    error!("AOF write error shard {}: {}", shard_id, e);
+                                                                    write_failed = true;
+                                                                    break;
+                                                                }
+                                                            }
+
+                                                            let do_fsync = group_commit::batch_needs_fsync(fsync);
+                                                            // moon#1266: see the TopLevel tokio loop.
+                                                            if !write_failed
+                                                                && !do_fsync
+                                                                && let Err(e) =
+                                                                    flush_batch_to_kernel(&mut writer).await
+                                                            {
                                                                 error!(
-                                                                    "AOF shard {}: injected torn write after header (test)",
-                                                                    shard_id
+                                                                    "AOF batch flush error shard {}: {}",
+                                                                    shard_id, e
                                                                 );
                                                                 write_failed = true;
-                                                                break;
+                                                            }
+                                                            let verdict = if write_failed {
+                                                                // A torn write may leave a partial record —
+                                                                // latch so no further bytes are appended.
+                                                                write_error = true;
+                                                                BatchAck::WriteFailed
+                                                            } else if fail_fsync_for_test && do_fsync {
+                                                                // Injected: bytes written, the batch fsync
+                                                                // "fails" → every waiter FsyncFailed.
+                                                                BatchAck::FsyncFailed
+                                                            } else if do_fsync {
+                                                                let mut ff = false;
+                                                                sync_gate_for_test();
+                                                                if let Err(e) = writer.flush().await {
+                                                                    error!(
+                                                                        "AOF batch flush error shard {}: {}",
+                                                                        shard_id, e
+                                                                    );
+                                                                    ff = true;
+                                                                } else if let Err(e) = writer.get_ref().sync_data().await {
+                                                                    error!(
+                                                                        "AOF batch sync_data error shard {}: {}",
+                                                                        shard_id, e
+                                                                    );
+                                                                    ff = true;
+                                                                }
+                                                                if ff {
+                                                                    BatchAck::FsyncFailed
+                                                                } else {
+                                                                    BatchAck::Synced
+                                                                }
+                                                            } else {
+                                                                // EverySec/No: the deadline check fsyncs; no
+                                                                // AppendSync waiters under everysec/no.
+                                                                if fsync == FsyncPolicy::EverySec {
+                                                                    everysec.note_written();
+                                                                    idle_wait.mark_pending();
+                                                                }
+                                                                BatchAck::Synced
+                                                            };
+                                                            let _ = group_commit::ack_batch(&mut batch, verdict);
+                                                        }
+                                                    }
+
+                                                    // -- handle the control message that ended the drain --
+                                                    match batch.deferred_control {
+                                                        None => {}
+                                                        Some(AofMessage::Rewrite(..))
+                                                        | Some(AofMessage::RewriteSharded(..)) => {
+                                                            warn!(
+                                                                "AOF writer shard {}: received Rewrite/RewriteSharded — \
+                                                                 not applicable in PerShard layout, dropped.",
+                                                                shard_id
+                                                            );
+                                                        }
+                                                        // [F6] Per-shard rewrite (tokio): reuse the proven
+                                                        // synchronous fold (`do_rewrite_per_shard`) verbatim.
+                                                        // This writer runs on a DEDICATED std::thread
+                                                        // (block_on_local, main.rs) — not a shared tokio
+                                                        // worker — so the blocking fold cannot starve the
+                                                        // runtime. Flush the BufWriter (its `into_inner` does
+                                                        // NOT flush) so buffered appends are durable in the
+                                                        // OLD incr, convert to `std::fs::File` for the sync
+                                                        // fold, then wrap the (reopened) file back.
+                                                        Some(AofMessage::RewritePerShard {
+                                                            shard_dbs,
+                                                            coord,
+                                                            fold_producer,
+                                                            fold_notifier,
+                                                            overflow,
+                                                        }) => {
+                                                            // #452.1: spill window opens for the fold
+                                                            // (guard disarms w/ accounting on unwind).
+                                                            let _arm_guard = overflow.arm_scoped();
+                                                            last_db.set_torn(write_error); // moon#1314
+                                                            // A torn stream's leftovers are not written.
+                                                            let flushed = if write_error {
+                                                                Ok(())
+                                                            } else {
+                                                                writer.flush().await
+                                                            };
+                                                            if let Err(e) = flushed {
+                                                                error!(
+                                                                    "F6 tokio per-shard rewrite: shard {} pre-fold flush \
+                                                                     failed: {}. Aborting; old generation stays authoritative.",
+                                                                    shard_id, e
+                                                                );
+                                                                coord.mark_failed();
+                                                                coord.shard_done();
+                                                                overflow.disarm_dropping();
+                                                            } else {
+                                                                // `into_std().await` waits for in-flight ops
+                                                                // and is infallible; buffer flushed above.
+                                                                let mut sf = writer.into_inner().into_std().await;
+                                                                let res = do_rewrite_per_shard(
+                                                                    shard_id, &shard_dbs, &mut sf, &rx, &coord,
+                                                                    &fold_producer, &fold_notifier, &mut last_db,
+                                                                    fold_floor,Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
+            );
+                                                                // `sf` is on the committed generation: the
+                                                                // NEW incr only when the fold reports
+                                                                // Committed, the untouched OLD incr on every
+                                                                // other exit. The fold's ShardDoneGuard
+                                                                // already did `shard_done` for every exit,
+                                                                // so do NOT decrement again.
+                                                                let outcome = match res {
+                                                                    Ok(outcome) => outcome,
+                                                                    Err(e) => {
+                                                                        error!(
+                                                                            "F6 tokio per-shard rewrite: shard {} fold failed: {}. \
+                                                                             Rewrite aborted by the fold guard; old generation \
+                                                                             stays authoritative.",
+                                                                            shard_id, e
+                                                                        );
+                                                                        FoldOutcome::Aborted
+                                                                    }
+                                                                };
+                                                                // #455: records folded into a committed
+                                                                // base are dropped wherever they surface
+                                                                // from here on; an aborted fold keeps the
+                                                                // floor, so every record is written.
+                                                                lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
+                                                                fold_floor = outcome.adopt(fold_floor, &overflow);
+                                                                // #452.1: drain channel backlog + spilled
+                                                                // overflow into the committed incr first.
+                                                                if let Err(e) = overflow.finish_framed(
+                                                                    &rx,
+                                                                    &mut sf,
+                                                                    &mut last_db,
+                                                                    fold_floor,
+                                                                ) {
+                                                                    error!(
+                                                                        "F6 tokio per-shard rewrite: shard {} overflow \
+                                                                         drain failed: {}",
+                                                                        shard_id, e
+                                                                    );
+                                                                    // R1 review, finding 6: the boundary fsync failed —
+                                                                    // record it and retry within ~100 ms.
+                                                                    if fsync == FsyncPolicy::EverySec {
+                                                                        everysec.boundary_fsync_failed();
+                                                                        idle_wait.mark_pending();
+                                                                    }
+                                                                }
+                                                                // moon#1314: a committed generation starts clean; an aborted
+                        // fold leaves the old one as it was, or torn by its drains.
+                        write_error = last_db.is_torn();
+                                                                writer = aof_buf_writer(tokio::fs::File::from_std(sf));
                                                             }
                                                         }
-                                                    }
-                                                    let mut header = [0u8; 12];
-                                                    header[..8].copy_from_slice(&lsn.to_le_bytes());
-                                                    header[8..]
-                                                        .copy_from_slice(&(data.len() as u32).to_le_bytes());
-                                                    if let Err(e) = writer.write_all(&header).await {
-                                                        error!(
-                                                            "AOF header write error shard {}: {}",
-                                                            shard_id, e
-                                                        );
-                                                        write_failed = true;
-                                                        break;
-                                                    }
-                                                    if let Err(e) = writer.write_all(data).await {
-                                                        error!("AOF write error shard {}: {}", shard_id, e);
-                                                        write_failed = true;
-                                                        break;
+                                                        Some(AofMessage::Shutdown) => {
+                                                            if !write_error {
+                                                                close::append_async(&mut writer, &mut last_db, true).await;
+                                                            }
+                                                            let _ = writer.flush().await;
+                                                            let _ = writer.get_ref().sync_data().await;
+                                                            info!("AOF writer shard {} shutting down", shard_id);
+                                                            break;
+                                                        }
+                                                        // collect only ever defers a control message.
+                                                        Some(_) => {}
                                                     }
                                                 }
-
-                                                let do_fsync = group_commit::batch_needs_fsync(fsync);
-                                                // moon#1266: see the TopLevel tokio loop.
-                                                if !write_failed
-                                                    && !do_fsync
-                                                    && let Err(e) =
-                                                        flush_batch_to_kernel(&mut writer).await
-                                                {
-                                                    error!(
-                                                        "AOF batch flush error shard {}: {}",
-                                                        shard_id, e
-                                                    );
-                                                    write_failed = true;
-                                                }
-                                                let verdict = if write_failed {
-                                                    // A torn write may leave a partial record —
-                                                    // latch so no further bytes are appended.
-                                                    write_error = true;
-                                                    BatchAck::WriteFailed
-                                                } else if fail_fsync_for_test && do_fsync {
-                                                    // Injected: bytes written, the batch fsync
-                                                    // "fails" → every waiter FsyncFailed.
-                                                    BatchAck::FsyncFailed
-                                                } else if do_fsync {
-                                                    let mut ff = false;
-                                                    sync_gate_for_test();
-                                                    if let Err(e) = writer.flush().await {
-                                                        error!(
-                                                            "AOF batch flush error shard {}: {}",
-                                                            shard_id, e
-                                                        );
-                                                        ff = true;
-                                                    } else if let Err(e) = writer.get_ref().sync_data().await {
-                                                        error!(
-                                                            "AOF batch sync_data error shard {}: {}",
-                                                            shard_id, e
-                                                        );
-                                                        ff = true;
-                                                    }
-                                                    if ff {
-                                                        BatchAck::FsyncFailed
-                                                    } else {
-                                                        BatchAck::Synced
-                                                    }
-                                                } else {
-                                                    // EverySec/No: the deadline check fsyncs; no
-                                                    // AppendSync waiters under everysec/no.
-                                                    if fsync == FsyncPolicy::EverySec {
-                                                        everysec.note_written();
-                                                        idle_wait.mark_pending();
-                                                    }
-                                                    BatchAck::Synced
-                                                };
-                                                let _ = group_commit::ack_batch(&mut batch, verdict);
                                             }
                                         }
-
-                                        // -- handle the control message that ended the drain --
-                                        match batch.deferred_control {
-                                            None => {}
-                                            Some(AofMessage::Rewrite(..))
-                                            | Some(AofMessage::RewriteSharded(..)) => {
-                                                warn!(
-                                                    "AOF writer shard {}: received Rewrite/RewriteSharded — \
-                                                     not applicable in PerShard layout, dropped.",
-                                                    shard_id
-                                                );
+                                        _ = cancel.cancelled() => {
+                                            lane_hooks::reclaim(&lane, &mut last_db, &mut write_error);
+                                            if !write_error {
+                                                close::append_async(&mut writer, &mut last_db, true).await;
                                             }
-                                            // [F6] Per-shard rewrite (tokio): reuse the proven
-                                            // synchronous fold (`do_rewrite_per_shard`) verbatim.
-                                            // This writer runs on a DEDICATED std::thread
-                                            // (block_on_local, main.rs) — not a shared tokio
-                                            // worker — so the blocking fold cannot starve the
-                                            // runtime. Flush the BufWriter (its `into_inner` does
-                                            // NOT flush) so buffered appends are durable in the
-                                            // OLD incr, convert to `std::fs::File` for the sync
-                                            // fold, then wrap the (reopened) file back.
-                                            Some(AofMessage::RewritePerShard {
-                                                shard_dbs,
-                                                coord,
-                                                fold_producer,
-                                                fold_notifier,
-                                                overflow,
-                                            }) => {
-                                                // #452.1: spill window opens for the fold
-                                                // (guard disarms w/ accounting on unwind).
-                                                let _arm_guard = overflow.arm_scoped();
-                                                last_db.set_torn(write_error); // moon#1314
-                                                // A torn stream's leftovers are not written.
-                                                let flushed = if write_error {
-                                                    Ok(())
-                                                } else {
-                                                    writer.flush().await
-                                                };
-                                                if let Err(e) = flushed {
-                                                    error!(
-                                                        "F6 tokio per-shard rewrite: shard {} pre-fold flush \
-                                                         failed: {}. Aborting; old generation stays authoritative.",
-                                                        shard_id, e
-                                                    );
-                                                    coord.mark_failed();
-                                                    coord.shard_done();
-                                                    overflow.disarm_dropping();
-                                                } else {
-                                                    // `into_std().await` waits for in-flight ops
-                                                    // and is infallible; buffer flushed above.
-                                                    let mut sf = writer.into_inner().into_std().await;
-                                                    let res = do_rewrite_per_shard(
-                                                        shard_id, &shard_dbs, &mut sf, &rx, &coord,
-                                                        &fold_producer, &fold_notifier, &mut last_db,
-                                                        fold_floor,
-                                                    );
-                                                    // `sf` is on the committed generation: the
-                                                    // NEW incr only when the fold reports
-                                                    // Committed, the untouched OLD incr on every
-                                                    // other exit. The fold's ShardDoneGuard
-                                                    // already did `shard_done` for every exit,
-                                                    // so do NOT decrement again.
-                                                    let outcome = match res {
-                                                        Ok(outcome) => outcome,
-                                                        Err(e) => {
-                                                            error!(
-                                                                "F6 tokio per-shard rewrite: shard {} fold failed: {}. \
-                                                                 Rewrite aborted by the fold guard; old generation \
-                                                                 stays authoritative.",
-                                                                shard_id, e
-                                                            );
-                                                            FoldOutcome::Aborted
-                                                        }
-                                                    };
-                                                    // #455: records folded into a committed
-                                                    // base are dropped wherever they surface
-                                                    // from here on; an aborted fold keeps the
-                                                    // floor, so every record is written.
-                                                    fold_floor = outcome.adopt(fold_floor, &overflow);
-                                                    // #452.1: drain channel backlog + spilled
-                                                    // overflow into the committed incr first.
-                                                    if let Err(e) = overflow.finish_framed(
-                                                        &rx,
-                                                        &mut sf,
-                                                        &mut last_db,
-                                                        fold_floor,
-                                                    ) {
-                                                        error!(
-                                                            "F6 tokio per-shard rewrite: shard {} overflow \
-                                                             drain failed: {}",
-                                                            shard_id, e
-                                                        );
-                                                        // R1 review, finding 6: the boundary fsync failed —
-                                                        // record it and retry within ~100 ms.
-                                                        if fsync == FsyncPolicy::EverySec {
-                                                            everysec.boundary_fsync_failed();
-                                                            idle_wait.mark_pending();
-                                                        }
-                                                    }
-                                                    // moon#1314: a committed generation starts clean; an aborted
-            // fold leaves the old one as it was, or torn by its drains.
-            write_error = last_db.is_torn();
-                                                    writer = aof_buf_writer(tokio::fs::File::from_std(sf));
-                                                }
-                                            }
-                                            Some(AofMessage::Shutdown) => {
-                                                if !write_error {
-                                                    close::append_async(&mut writer, &mut last_db, true).await;
-                                                }
-                                                let _ = writer.flush().await;
-                                                let _ = writer.get_ref().sync_data().await;
-                                                info!("AOF writer shard {} shutting down", shard_id);
-                                                break;
-                                            }
-                                            // collect only ever defers a control message.
-                                            Some(_) => {}
+                                            let _ = writer.flush().await;
+                                            let _ = writer.get_ref().sync_data().await;
+                                            info!("AOF writer shard {} cancelled", shard_id);
+                                            break;
                                         }
                                     }
-                                }
-                            }
-                            _ = cancel.cancelled() => {
-                                lane_hooks::reclaim(&lane, &mut last_db, &mut write_error);
-                                if !write_error {
-                                    close::append_async(&mut writer, &mut last_db, true).await;
-                                }
-                                let _ = writer.flush().await;
-                                let _ = writer.get_ref().sync_data().await;
-                                info!("AOF writer shard {} cancelled", shard_id);
-                                break;
-                            }
-                        }
             lane_hooks::on_wake(&lane, fsync, &mut everysec, &mut idle_wait); // moon#1266 1A
             // EverySec deadline — checked after EVERY wake (message OR timeout),
             // so it is NOT subject to select! fairness and holds the 1s bound
@@ -2050,6 +2060,7 @@ pub async fn per_shard_aof_writer_task(
                             &fold_notifier,
                             &mut last_db,
                             fold_floor,
+                            Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                         );
                         let outcome = match fold_res {
                             Ok(outcome) => outcome,
@@ -2071,6 +2082,7 @@ pub async fn per_shard_aof_writer_task(
                         // #455: records folded into a committed base are dropped
                         // wherever they surface from here on; an aborted fold
                         // keeps the floor, so every record is written.
+                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                         fold_floor = outcome.adopt(fold_floor, &overflow);
                         // #452.1: drain channel backlog + spilled overflow into
                         // the committed incr, in order, before the EverySec

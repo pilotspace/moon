@@ -1570,7 +1570,7 @@ impl AofWriterPool {
             return Err(AofPoolSendError::RewriteUnsupportedInPerShard);
         }
         // moon#1266 1A: the writer gets the append position back first.
-        self.lanes[0].flip();
+        self.lanes[0].flip_held();
         self.senders[0]
             .try_send(msg)
             .map_err(|_| AofPoolSendError::SendFailed)
@@ -1708,7 +1708,7 @@ impl AofWriterPool {
                 .cloned()
                 .expect("fold_notifiers len == senders len (debug_asserted at set_fold_channels)");
             // moon#1266 1A: the writer gets the append position back first.
-            self.lanes[idx].flip();
+            self.lanes[idx].flip_held();
             // Blocking send for guaranteed delivery — see the doc comment.
             if s.send(AofMessage::RewritePerShard {
                 shard_dbs: shard_dbs.clone(),
@@ -1908,6 +1908,7 @@ mod pool_tests {
             &fold_notifier,
             &mut last_db,
             FoldEpoch::INITIAL,
+            None,
         );
         assert!(
             !matches!(

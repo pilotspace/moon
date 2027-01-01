@@ -50,11 +50,6 @@ impl WriteFault {
             FAULTED_WRITERS.fetch_sub(1, Ordering::AcqRel);
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn is_set(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
 }
 
 impl Drop for WriteFault {

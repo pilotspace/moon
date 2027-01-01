@@ -311,6 +311,18 @@ impl RewriteOverflow {
         Ok(())
     }
 
+    /// Take what is spilled so far without disarming (a fold that hands the
+    /// append position back mid-way, `lane::fold_tee`). While the result is
+    /// non-empty producers keep spilling; an empty one lets them send again.
+    #[cfg(any(feature = "runtime-monoio", feature = "runtime-tokio"))]
+    pub(crate) fn take_spilled(&self) -> Vec<AofMessage> {
+        let mut buf = self.buf.lock();
+        if buf.is_empty() {
+            self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        std::mem::take(&mut *buf)
+    }
+
     /// Post-fold drain + disarm, PerShard framed format
     /// (`[u64 lsn][u32 len][RESP]`). Writes (a) the channel's current
     /// contents, then (b) the buffered overflow, fsyncs the boundary,

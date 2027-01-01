@@ -291,9 +291,9 @@ classic gaps too:
   (`tests/aof_everysec_kill9_1266.rs`, 2026-10-01, 4-vCPU Linux container):
   losses in 0 of 360 reps, down from 9 of 240 (writer-thread path) and 226 of
   240 before it; and with SIGKILL on the ack right after the first `PING` or
-  right after leaving `always` (`tests/aof_shard_write_1266.rs`): 0 lost. The
-  exception is a write acknowledged during a BGREWRITEAOF fold — exposed for the
-  whole fold; see "What a process crash can lose under `everysec`" in
+  right after leaving `always` (`tests/aof_shard_write_1266.rs`): 0 lost; and
+  with SIGKILL during a rewrite (`tests/aof_kill_during_rewrite_1266.rs`): 0
+  lost. See "What a process crash can lose under `everysec`" in
   [docs/production-guide.md](docs/production-guide.md). An OS crash or power
   loss can still lose up to ~1 s; use `appendfsync always` for zero
   acknowledged-write loss against those.

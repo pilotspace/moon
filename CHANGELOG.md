@@ -533,6 +533,24 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **A `kill -9` during an AOF rewrite loses no acknowledged write**
+  (moon#1266). Under `everysec` and `no`, records acknowledged while a rewrite
+  ran were queued in memory until it ended, so a kill inside it lost all of
+  them (809 of 809 in one run). The shard threads now keep writing each record
+  before its reply during the rewrite: to the old generation, and to the new one
+  as soon as its file is open, so a crash before or after the manifest flip
+  replays a complete log. A rewrite that sees more than 256 MB of writes before
+  its base is ready is abandoned and retried; it used to drop the excess.
+
+- **BEHAVIOUR CHANGE: after a failed AOF write, writes are refused until the log
+  is whole again** (moon#1314). When `write(2)` on the AOF failed (disk full, a
+  file-size limit, an I/O error), `everysec` and `no` went on acknowledging
+  writes that were never logged, while `INFO` said `aof_last_write_status:ok`.
+  Write commands now answer `-MISCONF Errors writing to the AOF file...`, as
+  redis does, and `INFO` says `err`. Reads still answer. Moon requests a rewrite
+  by itself, retries it every 5 s while it fails, and accepts writes again as
+  soon as one has written a clean generation.
+
 - **A cross-store `TXN` is now crash-atomic with an AOF** (moon#1300, which also
   closes the moon#1285 review findings). A `kill -9`, a torn log or a stop with
   a `TXN` open used to keep the transaction's uncommitted writes after the

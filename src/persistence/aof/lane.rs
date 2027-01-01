@@ -50,6 +50,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tracing::error;
 
+pub(crate) mod fold_tee;
+
 use super::lane_protocol::{Flushed, LaneCore, Mode, TakenBack};
 use super::{AofMessage, FoldEpoch, RecordCtx};
 use crate::runtime::channel;
@@ -126,6 +128,8 @@ pub fn enabled() -> bool {
 pub(crate) struct DirectCtx {
     pub(crate) rec: RecordCtx,
     pub(crate) floor: FoldEpoch,
+    /// A running rewrite fold's second stream ([`fold_tee`]).
+    pub(crate) tee: Option<Box<fold_tee::FoldTee>>,
 }
 
 /// Outcome of [`AofLane::enqueue`].
@@ -427,6 +431,19 @@ impl AofLane {
         }
     }
 
+    /// [`Self::flip`] and [`Self::hold`] under ONE lock, before a rewrite is
+    /// requested: the fold hands the position back right after its snapshot
+    /// ([`fold_tee`]), and until then replies wait for the writer.
+    pub(crate) fn flip_held(&self) {
+        if self.on {
+            let mut core = self.core.lock();
+            self.flip_locked(&mut core);
+            if core.hold() {
+                self.count_hold(false, true);
+            }
+        }
+    }
+
     /// Write what is buffered (one `write(2)`). Cheap when nothing is.
     #[inline]
     pub fn flush(&self) {
@@ -438,12 +455,22 @@ impl AofLane {
 
     fn flush_locked(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
         let flushed = core.flush(write_all);
+        Self::flush_tee(core);
         self.after_write(flushed);
     }
 
     fn flip_locked(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
         let flushed = core.flip(write_all);
+        Self::flush_tee(core);
         self.after_write(flushed);
+    }
+
+    /// The same records, to a running fold's new incr.
+    #[inline]
+    fn flush_tee(core: &mut LaneCore<DirectCtx, std::fs::File>) {
+        if let Some(tee) = core.ctx_mut().and_then(|c| c.tee.as_mut()) {
+            tee.flush();
+        }
     }
 
     /// Bookkeeping after a write under the lock: the buffer is empty now.
@@ -551,6 +578,7 @@ impl AofLane {
         let direct = DirectCtx {
             rec: std::mem::take(ctx),
             floor,
+            tee: None,
         };
         let was = core.is_held();
         match core.release(direct, file, empty) {
@@ -580,7 +608,7 @@ fn frame_append(
     framed: bool,
     lsn: u64,
     db: usize,
-    bytes: &[u8],
+    bytes: &bytes::Bytes,
     epoch: FoldEpoch,
     clock_ms: u64,
     txn: u64,
@@ -596,6 +624,9 @@ fn frame_append(
         push_record(buf, framed, 0, &prefix);
     }
     push_record(buf, framed, lsn, bytes);
+    if let Some(tee) = ctx.tee.as_mut() {
+        tee.record(lsn, db, bytes, epoch, clock_ms, txn);
+    }
 }
 
 /// Closes the writer's lane when the writer task ends, however it ends.

@@ -400,20 +400,21 @@ shared with other builds (2026-10-01): **0 of 360 reps lost anything**. Before
 1A (monoio io_uring + tokio): Option 3 (writer thread, 500 µs pickup) lost in 9
 of 240 reps, and before Option 3, 226 of 240 (median rep 1–1,100 keys).
 
-Two exceptions remain:
-- **Inside a BGREWRITEAOF fold.** The AOF writer takes the append position back
-  for the whole fold; records acknowledged while it runs are queued (or
-  spilled) and reach the file only after the fold, at its post-fold drain, as
-  before 1A. The exposure is therefore the whole fold, not just the drain: it
-  grows with the dataset (the R2b review measured over 0.9 s at ~150 MB of
-  AOF), and automatic rewrites (`auto-aof-rewrite-percentage` 100 /
-  `auto-aof-rewrite-min-size` 64mb, the defaults) open it without any
-  operator action whenever the AOF doubles. A kill -9 inside a fold can lose
-  every write acknowledged during it. redis has no such window — its
-  multi-part manifest lists the new incr from the rewrite's start. Closing it
-  needs the same manifest change (follow-up).
-- **`MOON_AOF_SHARD_WRITE=0`** (the escape hatch) restores the writer-thread
-  path, whose window is the writer's pickup latency plus any writer stall.
+That holds while a rewrite runs too. Right after the fold's snapshot the shard
+threads get the append position back: each record is written to the old
+generation before its reply, and, from the moment the new generation's incr is
+open, to both, so a crash on either side of the manifest flip replays a complete
+log. Between the rewrite request and the snapshot, replies wait for the writer.
+`tests/aof_kill_during_rewrite_1266.rs` kills the server at points spread over a
+rewrite (`--shards` 1 and 4) and checks every counter. A fold that sees more
+than 256 MB of new writes before its base is written is abandoned (the old log
+is complete) and retried. The old generation is not fsynced while the writer is
+busy with the fold, so a **power loss** inside a rewrite can lose the writes
+since it began.
+
+One exception remains: **`MOON_AOF_SHARD_WRITE=0`** (the escape hatch) restores
+the writer-thread path, whose window is the writer's pickup latency plus any
+writer stall, and the whole fold during a rewrite.
 
 There is no boot or policy-switch window: from the server's start until each
 writer first hands its append position to the shard threads, and from a
@@ -421,9 +422,9 @@ writer first hands its append position to the shard threads, and from a
 replies wait for the writer to have written their records (a barrier acked
 after the write; no fsync)
 (`tests/aof_shard_write_1266.rs`: a pipeline sent right after the first `PING`,
-and right after leaving `always`, survives a kill -9 on its last ack). (A
-latched AOF write error is not an exception of 1A: the writer then appends
-nothing at all until a rewrite — moon#1314.)
+and right after leaving `always`, survives a kill -9 on its last ack). (After
+a failed AOF write, write commands are refused with `-MISCONF` until a rewrite,
+which moon requests itself, has written a clean generation — moon#1314.)
 
 **redis's own `everysec` is not absolutely kill-9-safe either.** When the
 previous background fsync is still running, redis *postpones the write* of its

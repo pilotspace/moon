@@ -79,6 +79,14 @@ fn restart(
     (server, ready(port))
 }
 
+/// An error that tells the client its write is not in the log: refused up
+/// front, or (while a rewrite starts, when replies wait for their record) the
+/// write whose own record failed.
+fn not_logged(reply: &str) -> bool {
+    reply.starts_with("-MISCONF Errors writing to the AOF file")
+        || reply.starts_with("-ERR AOF fsync failed; write not durable")
+}
+
 fn refuses_writes(shards: usize) {
     let dir = tempfile::tempdir().expect("tempdir");
     let (server, port) =
@@ -120,10 +128,7 @@ fn refuses_writes(shards: usize) {
             refused_since = None;
             continue;
         }
-        assert!(
-            reply.starts_with("-MISCONF Errors writing to the AOF file"),
-            "{reply}"
-        );
+        assert!(not_logged(&reply), "{reply}");
         if refused_since.is_none() {
             refused_since = Some(Instant::now());
             faults += 1;
@@ -184,7 +189,7 @@ fn heals(shards: usize) {
             refused = 0;
             i += 1;
         } else {
-            assert!(reply.starts_with("-MISCONF"), "{reply}");
+            assert!(not_logged(&reply), "{reply}");
             refused += 1;
             std::thread::sleep(Duration::from_millis(20));
         }

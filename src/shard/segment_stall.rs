@@ -380,6 +380,7 @@ mod tests {
             disk: true,
             mem: true,
             segment: true,
+            aof: false,
         };
         assert!(
             stall_refusal(b"SET", dir)

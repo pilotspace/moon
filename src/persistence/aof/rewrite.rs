@@ -2,6 +2,7 @@
 //! single / sharded rewrite paths.
 #![allow(unused_imports, unused_variables, unreachable_code, clippy::empty_loop)]
 
+use super::lane::fold_tee::FoldStream;
 use super::*;
 
 /// Generate synthetic RESP commands from the current database state for AOF rewriting.
@@ -868,6 +869,7 @@ pub(crate) fn do_rewrite_per_shard(
     fold_notifier: &std::sync::Arc<crate::runtime::channel::Notify>,
     last_db: &mut RecordCtx,
     floor: FoldEpoch,
+    stream: Option<FoldStream<'_>>,
 ) -> Result<FoldOutcome, MoonError> {
     use ringbuf::traits::Producer;
     // #455: `file` and `last_db` are only ever switched to the new generation
@@ -972,6 +974,12 @@ pub(crate) fn do_rewrite_per_shard(
         _fold_t0.elapsed().as_secs_f64() * 1000.0
     );
 
+    // moon#1266: from here to the end of the fold the shard threads write their
+    // own records again (`lane::fold_tee`).
+    if let Some(stream) = stream {
+        stream.begin(rx, file, last_db, floor, fold_snapshot.fold_epoch)?;
+    }
+
     // Phase 6: write new base, advance THIS shard's manifest entry (no seq
     // commit), reopen to the new incr. moon#1185: the base image streams in
     // from the shard (serialized there straight from the keyspace, 1 MiB
@@ -1010,6 +1018,10 @@ pub(crate) fn do_rewrite_per_shard(
         fold_snapshot.cold_file_watermark,
         cold_deletes,
     )?;
+    // Before this shard can be part of a committed generation.
+    if let Some(stream) = stream {
+        stream.replicate(&new_file)?;
+    }
 
     info!(
         "F6 per-shard rewrite: shard {} folded (drained {}+{} appends), new seq {}",
@@ -1217,6 +1229,7 @@ pub(crate) fn do_rewrite_sharded(
     )>,
     last_db: &mut RecordCtx,
     floor: FoldEpoch,
+    stream: Option<FoldStream<'_>>,
 ) -> Result<FoldOutcome, MoonError> {
     use ringbuf::traits::Producer;
 
@@ -1282,6 +1295,12 @@ pub(crate) fn do_rewrite_sharded(
         _fold_t0.elapsed().as_secs_f64() * 1000.0
     );
 
+    // moon#1266: from here to the end of the fold the shard threads write their
+    // own records again (`lane::fold_tee`).
+    if let Some(stream) = stream {
+        stream.begin(rx, file, last_db, floor, fold_snapshot.fold_epoch)?;
+    }
+
     // Phase 4 (= Phase 6 in do_rewrite_per_shard numbering):
     // Write new base RDB, advance the manifest (bumps seq, writes manifest,
     // deletes old files), reopen `file` to the new incr.
@@ -1303,12 +1322,16 @@ pub(crate) fn do_rewrite_sharded(
         |new_incr| {
             // #455: opened (with its head) BEFORE the manifest flips, so
             // switching `file` below cannot fail — see `FoldOutcome`.
-            open_new_incr(
+            let new_file = open_new_incr(
                 new_incr,
                 false,
                 cold_watermark,
                 cold_deletes.take().unwrap_or_default(),
-            )
+            )?;
+            if let Some(stream) = stream {
+                stream.replicate(&new_file)?;
+            }
+            Ok(new_file)
         },
     )?;
     *file = new_file;
@@ -1410,6 +1433,7 @@ pub(crate) fn rewrite_aof_sharded_sync(
     )>,
     last_db: &mut RecordCtx,
     floor: FoldEpoch,
+    stream: Option<FoldStream<'_>>,
 ) -> Result<(FoldOutcome, std::fs::File), MoonError> {
     use ringbuf::traits::Producer;
     use std::io::Write as _;
@@ -1473,6 +1497,12 @@ pub(crate) fn rewrite_aof_sharded_sync(
         _fold_t0.elapsed().as_secs_f64() * 1000.0
     );
 
+    // moon#1266: from here to the end of the fold the shard threads write their
+    // own records again (`lane::fold_tee`).
+    if let Some(stream) = stream {
+        stream.begin(rx, old_file, last_db, floor, snapshot_epoch)?;
+    }
+
     // Phase 4: write RDB snapshot to aof_path (atomic tmp → rename).
     //
     // #455: the tmp file's handle IS the writer's new append handle. It stays
@@ -1514,6 +1544,9 @@ pub(crate) fn rewrite_aof_sharded_sync(
         write_generation_head(&mut f, false, cold_watermark, cold_deletes, &tmp_path)?;
         base_len
     };
+    if let Some(stream) = stream {
+        stream.replicate(&f)?;
+    }
     std::fs::rename(&tmp_path, aof_path).map_err(|e| AofError::RewriteFailed {
         detail: format!(
             "rename {} -> {}: {}",
