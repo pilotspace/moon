@@ -357,6 +357,9 @@ impl ShardMessage {
 /// hot slotted variants pay no cache-line tax from its presence.
 pub struct VectorSearchPayload {
     pub index_name: Bytes,
+    /// The query's `@field`, `None` = the index's default (moon#1239: it
+    /// stopped at the coordinator, so remote legs searched the default field).
+    pub field_name: Option<Bytes>,
     pub query_blob: Bytes,
     pub k: usize,
     /// moon#1238: the query's KNN prefilter, shared by every leg (`None` =
@@ -368,6 +371,19 @@ pub struct VectorSearchPayload {
     /// WS5a: the originating connection's currently-SELECTed logical db —
     /// forwarded so the remote shard resolves the index scoped to the RIGHT db.
     pub db_index: u8,
+}
+
+/// Payload for [`ShardMessage::SessionClaim`]: the `SESSION` step of a
+/// multi-shard KNN search, on the shard that owns the session key (moon#1239).
+pub struct SessionClaimPayload {
+    pub db_index: usize,
+    pub session_key: Bytes,
+    /// Document keys in result order.
+    pub keys: Vec<Bytes>,
+    /// The most keys to keep.
+    pub limit: usize,
+    /// Per key, whether the session had not seen it.
+    pub reply_tx: channel::OneshotSender<Vec<bool>>,
 }
 
 /// Boxed payload for `ShardMessage::BlockRegister` (Phase 177, hot-path split).
@@ -881,6 +897,9 @@ pub enum ShardMessage {
     ///
     /// Boxed (Phase 177) — inline variant was ~88 B.
     VectorSearch(Box<VectorSearchPayload>),
+    /// Drop the documents an `FT.SEARCH … SESSION` has already seen and
+    /// record the rest, in one step on the session key's shard.
+    SessionClaim(Box<SessionClaimPayload>),
     /// DFS Phase 1: collect per-term document frequency from this shard.
     ///
     /// Returns `Frame::Array` with interleaved `[term1, df1, term2, df2, ..., "N", total_docs]`

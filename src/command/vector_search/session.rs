@@ -142,8 +142,50 @@ pub fn record_session_results(
         .iter()
         .filter_map(|r| key_hash_to_key.get(&r.key_hash).cloned())
         .collect();
+    record_keys(keys_to_record, db, session_key, timestamp);
+}
 
-    if keys_to_record.is_empty() {
+/// Keep the keys `session_key` has not seen, at most `limit`, and record them
+/// in it: the multi-shard form of [`retain_unseen_in_db`] followed by
+/// [`record_session_results`] (moon#1239). Runs on the shard that owns the
+/// session key, in one step, so two searches of one session cannot both be
+/// given the same document. Returns, per key, whether it was kept.
+pub fn claim_unseen_keys(
+    db: &mut Database,
+    db_index: usize,
+    session_key: &[u8],
+    keys: &[Bytes],
+    limit: usize,
+    timestamp: f64,
+) -> Vec<bool> {
+    let mut left = limit;
+    let kept: Vec<bool> = {
+        let seen = db
+            .get_sorted_set_ref_if_alive(session_key, db.now_ms())
+            .ok()
+            .flatten();
+        keys.iter()
+            .map(|k| {
+                let keep = left > 0 && seen.as_ref().is_none_or(|s| s.score(k).is_none());
+                left -= usize::from(keep);
+                keep
+            })
+            .collect()
+    };
+    let fresh: SmallVec<[Bytes; 32]> = keys
+        .iter()
+        .zip(&kept)
+        .filter(|(_, keep)| **keep)
+        .map(|(k, _)| k.clone())
+        .collect();
+    crate::persistence::snapshot_cow::capture_write_pre_image(db, db_index, session_key);
+    record_keys(fresh, db, session_key, timestamp);
+    kept
+}
+
+/// Insert `keys` into the session sorted set; a wrong-typed key records none.
+fn record_keys(keys: SmallVec<[Bytes; 32]>, db: &mut Database, session_key: &[u8], timestamp: f64) {
+    if keys.is_empty() {
         return;
     }
 
@@ -159,7 +201,7 @@ pub fn record_session_results(
     // `used_memory` and to the `--maxmemory` gate.
     let mut mem_charge: usize = 0;
     let table_before = crate::storage::db::zset_table_bytes(members, tree);
-    for key in keys_to_record {
+    for key in keys {
         // Only insert if not already present (idempotent)
         if !members.contains_key(&key) {
             mem_charge += crate::storage::db::zset_member_cost(&key);

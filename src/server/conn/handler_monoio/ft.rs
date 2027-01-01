@@ -404,14 +404,6 @@ async fn ft_command_inner(
             // the coordinator and forward through the scatter helper so
             // every responder honors the same temporal snapshot.
             let response = match crate::command::vector_search::parse_ft_search_args(cmd_args) {
-                // An explicit FILTER clause is still refused at multi-shard.
-                // The inline `<prefilter>=>[KNN …]` prefix is not: it rides to
-                // every leg (moon#1238 — it used to be dropped, and the query
-                // answered unfiltered). An unreadable prefilter of either kind
-                // is already the parser's ERR, as at `--shards 1` (moon#648).
-                Ok(parsed) if parsed.filter_is_clause => Frame::Error(Bytes::from_static(
-                    b"ERR FILTER not supported in multi-shard mode yet",
-                )),
                 Ok(parsed) => match resolve_ft_search_as_of_lsn(
                     cmd_args,
                     Some(&ctx.shard_databases),
@@ -420,16 +412,14 @@ async fn ft_command_inner(
                     Err(err_frame) => err_frame,
                     Ok(as_of_lsn) => {
                         crate::shard::coordinator::scatter_vector_search_remote(
-                            parsed.index_name,
-                            parsed.query_blob,
-                            parsed.k,
-                            parsed.filter.map(std::sync::Arc::new),
+                            parsed,
                             as_of_lsn,
                             ctx.shard_id,
                             ctx.num_shards,
                             &ctx.shard_databases,
                             &ctx.dispatch_tx,
                             &ctx.spsc_notifiers,
+                            &ctx.cached_clock,
                             conn.selected_db as u8,
                         )
                         .await

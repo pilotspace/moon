@@ -477,6 +477,10 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   - A key that is deleted and re-created keeps nothing of its old document. A hash spilled to the cold tier stays searchable.
   - The first `FT.*` command after a mass expiry pays for that cleanup.
   - Not covered: removing ONE field of a hash (`HDEL` of some fields, a field TTL) still leaves that field's old text searchable until the hash is next written.
+- **KNN `FT.SEARCH` answers the same at every shard count** (moon#1239). At `--shards > 1` the scatter ignored `LIMIT`, searched the default vector field whatever `@field` named, ignored `RANGE` and `SESSION`, and folded a shard's error (unknown index, unknown field, wrong dimension) into an empty or partial page. All of them now answer the bytes `--shards 1` answers.
+  - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
+  - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
+  - Documents at exactly equal distance are ordered by key at `--shards > 1`, so `LIMIT` pages neither repeat nor skip one. `--shards 1` keeps insertion order for such ties.
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`

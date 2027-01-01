@@ -298,12 +298,10 @@ fn an_unparseable_inline_prefilter_is_an_error_at_every_shard_count() {
     }
 }
 
-/// An explicit `FILTER` clause is still refused at `--shards > 1` (kept
-/// behaviour), alone or next to an inline prefilter: an error, never an
-/// unfiltered answer. An unreadable `FILTER` answers the same ERR at every
-/// shard count.
+/// An explicit `FILTER` clause, alone or next to an inline prefilter (both
+/// then apply, moon#1239), and an unreadable one.
 #[test]
-fn an_explicit_filter_clause_is_refused_at_multi_shard_never_dropped() {
+fn an_explicit_filter_clause_answers_the_single_shard_result_at_every_shard_count() {
     let clause = |filter: &'static str, query: &'static str| -> [&'static str; 11] {
         [
             "FT.SEARCH",
@@ -319,34 +317,23 @@ fn an_explicit_filter_clause_is_refused_at_multi_shard_never_dropped() {
             "2",
         ]
     };
-    let honoured = [
+    let args = [
         clause("@lang:{fr}", "*=>[KNN 5 @vec $q]"),
-        // Both present: `--shards 1` resolves to the FILTER clause.
+        clause("@lang:{fr}", "@year:[2004 +inf]=>[KNN 5 @vec $q]"),
         clause("@lang:{fr}", "@lang:{en}=>[KNN 5 @vec $q]"),
+        clause("@year:[abc def]", "*=>[KNN 5 @vec $q]"),
     ];
-    let invalid = clause("@year:[abc def]", "*=>[KNN 5 @vec $q]");
-    let mut queries: Vec<&[&str]> = honoured.iter().map(|a| &a[..]).collect();
-    queries.push(&invalid[..]);
-
-    let one = answers("clause", 1, &[], &[], false, &queries);
-    for (reply, q) in one[..2].iter().zip(&honoured) {
+    let queries: Vec<&[&str]> = args.iter().map(|a| &a[..]).collect();
+    let one = same_answer_at_every_shard_count("clause", &[], &[], false, &queries);
+    let want: [&[usize]; 3] = [&[1, 4, 7, 10], &[4, 7, 10], &[]];
+    for ((reply, want), q) in one.iter().zip(want).zip(&args) {
         assert_eq!(
             keys(reply),
-            Some(expect_keys(&[1, 4, 7, 10])),
+            Some(expect_keys(want)),
             "--shards 1 {q:?}: {reply:?}"
         );
     }
-    assert_eq!(one[2], "-ERR invalid FILTER expression\r\n");
-    for &shards in &SHARD_COUNTS[1..] {
-        let many = answers("clause", shards, &[], &[], false, &queries);
-        for (reply, q) in many[..2].iter().zip(&honoured) {
-            assert_eq!(
-                reply, "-ERR FILTER not supported in multi-shard mode yet\r\n",
-                "shards={shards}: {q:?}"
-            );
-        }
-        assert_eq!(many[2], one[2], "shards={shards}: unreadable FILTER");
-    }
+    assert_eq!(one[3], "-ERR invalid FILTER expression\r\n");
 }
 
 /// The KNN prefilter's input limit (`MAX_KNN_FILTER_CONDITIONS`, 128
@@ -385,17 +372,16 @@ fn a_prefilter_over_the_condition_limit_is_an_error_at_every_shard_count() {
     let clause_at: Vec<&str> = clause_at.iter().map(String::as_str).collect();
     let inline_at = knn_args(&inline_at);
     let inline_over = knn_args(&inline_over);
-    // Answered alike at every shard count; the at-limit FILTER clause is
-    // checked apart, since a FILTER clause is refused at `--shards > 1`.
-    let queries: [&[&str]; 3] = [&inline_at, &inline_over, &clause_over];
+    let queries: [&[&str]; 4] = [&inline_at, &clause_at, &inline_over, &clause_over];
     let one = same_answer_at_every_shard_count("limit", &[], &[], false, &queries);
-    assert_eq!(
-        keys(&one[0]),
-        Some(expect_keys(&[1, 4, 7, 10])),
-        "{LIMIT} conditions: {:?}",
-        one[0]
-    );
-    for reply in &one[1..] {
+    for reply in &one[..2] {
+        assert_eq!(
+            keys(reply),
+            Some(expect_keys(&[1, 4, 7, 10])),
+            "{LIMIT} conditions: {reply:?}"
+        );
+    }
+    for reply in &one[2..] {
         assert_eq!(
             reply,
             "-ERR invalid FILTER expression\r\n",
@@ -403,13 +389,6 @@ fn a_prefilter_over_the_condition_limit_is_an_error_at_every_shard_count() {
             LIMIT + 1
         );
     }
-    let clause_one = answers("limit-clause", 1, &[], &[], false, &[&clause_at]);
-    assert_eq!(
-        keys(&clause_one[0]),
-        Some(expect_keys(&[1, 4, 7, 10])),
-        "FILTER, {LIMIT} conditions: {:?}",
-        clause_one[0]
-    );
 }
 
 /// Schema-aware payload mode (`MOON_VECTOR_PAYLOAD_SCHEMA=declared`) with the

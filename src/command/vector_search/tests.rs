@@ -505,8 +505,9 @@ fn test_merge_search_results_combines_shards() {
 }
 
 #[test]
-fn test_merge_search_results_handles_errors() {
-    // One shard returns error, one returns valid results
+fn test_merge_search_results_propagates_a_shard_error() {
+    // moon#1239: one errored shard is the reply, wherever it sits; skipping it
+    // would answer a page silently missing that shard.
     let shard0 = Frame::Error(Bytes::from_static(b"ERR shard unavailable"));
     let shard1 = Frame::Array(
         vec![
@@ -517,14 +518,32 @@ fn test_merge_search_results_handles_errors() {
         .into(),
     );
 
-    let result = merge_search_results(&[shard0, shard1], 5, 0, usize::MAX);
-    match result {
-        Frame::Array(items) => {
-            assert_eq!(items[0], Frame::Integer(1));
-            assert_eq!(items[1], Frame::BulkString(Bytes::from("vec:5")));
-        }
-        other => panic!("expected Array, got {other:?}"),
-    }
+    let result = merge_search_results(&[shard0.clone(), shard1.clone()], 5, 0, usize::MAX);
+    assert_eq!(result, shard0);
+    let result = merge_search_results(&[shard1, shard0.clone()], 5, 0, usize::MAX);
+    assert_eq!(result, shard0);
+}
+
+/// moon#1239: equal scores order by key whatever shard coordinated the query,
+/// so `LIMIT` pages neither repeat nor skip a document.
+#[test]
+fn test_merge_search_results_breaks_ties_by_key() {
+    let leg = |key: &[u8]| {
+        Frame::Array(
+            vec![
+                Frame::Integer(1),
+                bulk(key),
+                Frame::Array(vec![bulk(b"__vec_score"), bulk(b"0.2")].into()),
+            ]
+            .into(),
+        )
+    };
+    let ab = merge_search_results(&[leg(b"a"), leg(b"b")], 2, 1, 1);
+    assert_eq!(ab, merge_search_results(&[leg(b"b"), leg(b"a")], 2, 1, 1));
+    assert!(
+        matches!(&ab, Frame::Array(i) if i[1] == bulk(b"b")),
+        "{ab:?}"
+    );
 }
 
 #[test]
@@ -1013,26 +1032,23 @@ fn into_option_turns_an_invalid_filter_into_an_error_not_none() {
 /// different filter -- or into none at all.
 #[test]
 fn an_invalid_filter_clause_does_not_fall_through_to_the_inline_prefix() {
-    use crate::command::vector_search::ft_search::parse::{FilterParse, parse_inline_filter};
+    use crate::command::vector_search::ft_search::parse::parse_knn_filter;
 
+    let query = b"@price:[1 10]=>[KNN 5 @vec $q]";
     let args = vec![
         bulk(b"idx"),
-        bulk(b"@price:[1 10]=>[KNN 5 @vec $q]"),
+        bulk(query),
         bulk(b"FILTER"),
         bulk(b"@price:[300 100]"),
     ];
-    let combined = parse_filter_clause(&args)
-        .or_else(|| parse_inline_filter(b"@price:[1 10]=>[KNN 5 @vec $q]"));
     assert!(
-        matches!(combined, FilterParse::Invalid(_)),
-        "an Invalid explicit FILTER must short-circuit, not defer to the inline prefix"
+        parse_knn_filter(&args, query).is_err(),
+        "an Invalid explicit FILTER is an error, not the inline prefix alone"
     );
 
-    // Absent still defers, which is the behaviour worth preserving.
-    let no_filter_kw = vec![bulk(b"idx"), bulk(b"@price:[1 10]=>[KNN 5 @vec $q]")];
-    let deferred = parse_filter_clause(&no_filter_kw)
-        .or_else(|| parse_inline_filter(b"@price:[1 10]=>[KNN 5 @vec $q]"));
-    assert!(matches!(deferred, FilterParse::Parsed(_)));
+    // No clause: the prefix alone, which is the behaviour worth preserving.
+    let prefix_only = parse_knn_filter(&args[..2], query);
+    assert!(matches!(prefix_only, Ok(Some(_))), "{prefix_only:?}");
 }
 
 /// moon#648 part one: the KNN prefilter must read `(`-prefixed exclusive

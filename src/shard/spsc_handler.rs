@@ -321,6 +321,7 @@ pub(crate) fn drain_spsc_shared(
                         | ShardMessage::TxnExecute(_)
                         | ShardMessage::PipelineBatchSlotted { .. }
                         | ShardMessage::VectorSearch(_)
+                        | ShardMessage::SessionClaim(_)
                         | ShardMessage::VectorCommand { .. }
                         | ShardMessage::DocFreq(_)
                         | ShardMessage::TextSearch(_) => {
@@ -1924,6 +1925,7 @@ pub(crate) fn handle_shard_message_shared(
         ShardMessage::VectorSearch(payload) => {
             let crate::shard::dispatch::VectorSearchPayload {
                 index_name,
+                field_name,
                 query_blob,
                 k,
                 filter,
@@ -1950,6 +1952,7 @@ pub(crate) fn handle_shard_message_shared(
                     &index_name,
                     &query_blob,
                     k,
+                    field_name.as_ref(),
                     filter.as_deref(),
                     as_of_lsn,
                     db_index,
@@ -1963,6 +1966,17 @@ pub(crate) fn handle_shard_message_shared(
                     let _ = reply_tx.send(response);
                 }
             }
+        }
+        ShardMessage::SessionClaim(payload) => {
+            let _ = payload
+                .reply_tx
+                .send(crate::shard::vector_scatter::claim_session(
+                    payload.db_index,
+                    &payload.session_key,
+                    &payload.keys,
+                    payload.limit,
+                    cached_clock,
+                ));
         }
         ShardMessage::ReadVersions(payload) => {
             // WATCH snapshot on the owning shard (task `watch-cas-transactions`).

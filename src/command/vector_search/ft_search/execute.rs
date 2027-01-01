@@ -407,7 +407,7 @@ pub fn search_local_filtered_with_text(
 }
 
 /// Maximum results from a RANGE query to prevent memory explosion.
-const RANGE_HARD_CAP: usize = 10_000;
+pub(crate) const RANGE_HARD_CAP: usize = 10_000;
 
 /// Which direction of a [`SearchResult::distance`] means "better".
 ///

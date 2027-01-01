@@ -685,8 +685,8 @@ fn multishard_text_search_cross_db_invisible() {
     thread::sleep(Duration::from_millis(200));
 
     // A db-3 connection must NEVER see real hits from db-0's index. Under
-    // multi-shard fan-out, `merge_search_results`/text-merge deliberately
-    // "skip errored shards" (each shard independently returns "Unknown Index
+    // multi-shard fan-out the text merge deliberately
+    // "skips errored shards" (each shard independently returns "Unknown Index
     // name" / "no such index" for a foreign db_index, then the coordinator
     // merges the survivors) — so the wire-visible outcome here is a
     // zero-result OK array, not a propagated error (that differs from the
@@ -738,12 +738,9 @@ fn multishard_knn_search_cross_db_invisible() {
     hset_vec(&mut c0, "msknn:1", [1.0, 0.0, 0.0, 0.0]).unwrap();
     thread::sleep(Duration::from_millis(200));
 
-    // Same merge-skips-errored-shards nuance as the text case above: a
-    // foreign db_index yields an empty OK array (all 4 shards independently
-    // returned "Unknown Index name" for db 3, and the coordinator's
-    // `merge_search_results` drops errored-shard responses rather than
-    // propagating them) rather than a hard error. Either shape is safe; the
-    // regression to guard against is `msknn:1` actually appearing.
+    // No shard knows the index from db 3, and a shard's error is the reply
+    // (moon#1239). An empty array would be safe too; the regression to guard
+    // against is `msknn:1` actually appearing.
     let resp = ft_search_knn(&mut c3, "ms_knn_idx", [1.0, 0.0, 0.0, 0.0]);
     match resp {
         Err(_) => {}
