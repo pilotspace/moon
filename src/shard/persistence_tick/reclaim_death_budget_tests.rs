@@ -127,7 +127,20 @@ fn count(f: impl Fn(&crate::storage::tiered::cold_index::ColdIndex) -> usize) ->
 
 #[test]
 fn a_systematic_reclaim_bug_disables_the_reclaim_and_keeps_spilling() {
-    std::thread::spawn(|| {
+    a_systematic_reclaim_bug(false);
+}
+
+/// The same when each death lands between the tick's completion drain, which
+/// charges deaths, and its reclaim: the reclaim saw the dead thread first and
+/// took the culprit mark, so the next drain charged the death to spilling's
+/// restart budget.
+#[test]
+fn a_reclaim_death_after_the_drain_is_still_charged_to_the_reclaim() {
+    a_systematic_reclaim_bug(true);
+}
+
+fn a_systematic_reclaim_bug(dies_after_the_drain: bool) {
+    std::thread::spawn(move || {
         let tmp = tempfile::tempdir().expect("tempdir");
         let shard_dir = tmp.path().join("shard-0");
         let live = fixture(tmp.path(), &shard_dir);
@@ -150,6 +163,13 @@ fn a_systematic_reclaim_bug_disables_the_reclaim_and_keeps_spilling() {
         let mut tick = |manifest: &mut Option<ShardManifest>| {
             let was_dead = st.is_dead();
             drain_and_apply(&st, manifest, &mut sink(), 1, 0);
+            if dies_after_the_drain {
+                // Let the job the previous tick sent kill the thread here.
+                let wait = Instant::now() + Duration::from_millis(50);
+                while !st.is_dead() && Instant::now() < wait {
+                    std::thread::yield_now();
+                }
+            }
             cold_reclaim_tick::run(
                 &shared,
                 0,
@@ -175,7 +195,9 @@ fn a_systematic_reclaim_bug_disables_the_reclaim_and_keeps_spilling() {
             assert!(!st.is_degraded(), "degraded after {respawns} respawns");
             assert!(Instant::now() < deadline, "the reclaim was never disabled");
             respawns += usize::from(tick(&mut manifest).1);
-            std::thread::sleep(Duration::from_millis(5));
+            if !dies_after_the_drain {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         assert!(
             crate::storage::tiered::spill_thread::cold_reclaim_disabled_shards() > disabled_before

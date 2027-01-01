@@ -546,6 +546,12 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   redis does (`evicted_keys` counts them). Reads never cost a key. `noeviction`
   is unchanged.
 
+- **A cold-reclaim crash is never charged to the spill thread's restart budget**
+  (moon#1265). When the spill thread died in a reclaim job between a shard
+  tick's completion drain and its reclaim, the death counted as a spill
+  failure. Five of those within ten minutes stopped the shard's spilling until
+  a restart.
+
 - **A `kill -9` during an AOF rewrite loses no acknowledged write**
   (moon#1266). Under `everysec` and `no`, records acknowledged while a rewrite
   ran were queued in memory until it ended, so a kill inside it lost all of
