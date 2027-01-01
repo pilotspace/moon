@@ -240,9 +240,14 @@ zero-copy = []
 version = "0.6"
 optional = true
 
+# moon patch: upstream takes nix's default features, whose `aio` pulls in the
+# archived `pin-utils` (RUSTSEC-2026-0441). monoio only calls `nix::sched`
+# and `nix::unistd::Pid` (src/utils/bind_to_cpu_set.rs); `sched` enables both.
 [target."cfg(unix)".dependencies.nix]
 version = "0.26"
 optional = true
+default-features = false
+features = ["sched"]
 
 [target."cfg(windows)".dependencies.windows-sys]
 version = "0.48.0"
