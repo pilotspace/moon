@@ -2141,6 +2141,9 @@ pub async fn per_shard_aof_writer_task(
                                     std::path::PathBuf::from("<aof per-shard new-incr post-fold>"),
                                 )
                             });
+                            // This drain can tear the new incr too (moon#1314).
+                            write_error = last_db.is_torn();
+                            lane.rewrite_ended(write_error);
                             if let Err(e) = drained {
                                 // R1 review, finding 6: record it and retry
                                 // within ~100 ms — `due()` is gated on dirty,
