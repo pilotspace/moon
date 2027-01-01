@@ -259,7 +259,7 @@ BATCH=500
 random.seed(42)
 vectors = [[random.gauss(0,1) for _ in range(DIM)] for _ in range(NUM)]
 
-r = redis.Redis(host='127.0.0.1', port=6399, decode_responses=False)
+r = redis.Redis(host='127.0.0.1', port=6399, decode_responses=False, protocol=2)
 
 t0 = time.time()
 pipe = r.pipeline(transaction=False)
@@ -286,7 +286,7 @@ random.seed(42)
 vectors = [[random.gauss(0,1) for _ in range(DIM)] for _ in range(NUM)]
 QUERIES = 200
 
-r = redis.Redis(host='127.0.0.1', port=6399, decode_responses=False)
+r = redis.Redis(host='127.0.0.1', port=6399, decode_responses=False, protocol=2)
 
 t0 = time.time()
 hits = 0
@@ -336,7 +336,7 @@ BATCH=500
 random.seed(42)
 vectors = [[random.gauss(0,1) for _ in range(DIM)] for _ in range(NUM)]
 
-r = redis.Redis(host='127.0.0.1', port=6379, decode_responses=False)
+r = redis.Redis(host='127.0.0.1', port=6379, decode_responses=False, protocol=2)
 
 t0 = time.time()
 pipe = r.pipeline(transaction=False)

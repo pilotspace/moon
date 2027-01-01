@@ -12,10 +12,10 @@
 //!
 //! Both legs now go through the same capture + yielding search. The capture is
 //! `capture_dense_knn_snapshot`, the one `ft_search_capture` makes at
-//! `--shards 1`, with the scatter's own parameters (default field, the query's
+//! `--shards 1`, with the scatter's own parameters (the query's field and
 //! prefilter, unpaginated: each shard answers its top `k` and the coordinator
 //! merges). `None` means a shape the snapshot does not cover — unknown index,
-//! a dimension mismatch, a filter this index refuses — and the leg runs the
+//! a non-default field, a dimension mismatch, a filter this index refuses — and the leg runs the
 //! synchronous `search_local_filtered_with_text`, whose error frames those
 //! cases need ([`KnnLeg::Done`]).
 //!
@@ -23,7 +23,11 @@
 //! coordinator — every leg captured with no filter, so the scatter answered an
 //! unfiltered KNN. It now rides to every leg and is evaluated by the same
 //! capture `--shards 1` uses, and a leg that cannot evaluate it answers an
-//! error the merge returns instead of skipping ([`merge_knn_legs`]).
+//! error the merge returns instead of skipping (`merge_knn_hits`).
+//!
+//! moon#1239: the same held for `@field`, `LIMIT`, `RANGE`, `SESSION` and an
+//! unfiltered leg's error. The field rides to every leg; the others apply to
+//! the merged top `k`, where `--shards 1` applies them (`coordinator`).
 
 use crate::protocol::Frame;
 use crate::runtime::channel;
@@ -58,6 +62,7 @@ pub(crate) fn plan_knn_leg(
     index_name: &[u8],
     query_blob: &[u8],
     k: usize,
+    field_name: Option<&bytes::Bytes>,
     filter: Option<&FilterExpr>,
     as_of_lsn: u64,
     db_index: u8,
@@ -67,7 +72,7 @@ pub(crate) fn plan_knn_leg(
         index_name,
         query_blob,
         k,
-        None,
+        field_name,
         filter,
         as_of_lsn,
         db_index,
@@ -84,30 +89,13 @@ pub(crate) fn plan_knn_leg(
                 filter,
                 0,
                 usize::MAX,
-                None,
+                field_name,
                 as_of_lsn,
                 db_index,
                 Some(text_store),
             ),
         ),
     }
-}
-
-/// Merge the legs' replies (local first, then remote in ascending shard
-/// order) into the global top `k`.
-///
-/// With a prefilter, the first leg that answered an error is the reply
-/// (moon#1238). `merge_search_results` skips errored legs, which would fold a
-/// filter every leg refuses into a successful empty page, and one leg's
-/// refusal into an answer silently missing that shard. Without a filter the
-/// legacy fold is unchanged.
-pub(crate) fn merge_knn_legs(legs: &[Frame], k: usize, filtered: bool) -> Frame {
-    if filtered {
-        if let Some(err) = legs.iter().find(|f| matches!(f, Frame::Error(_))) {
-            return err.clone();
-        }
-    }
-    crate::command::vector_search::merge_search_results(legs, k, 0, usize::MAX)
 }
 
 /// Run a captured KNN leg cooperatively and build its unpaginated reply —
@@ -144,58 +132,28 @@ pub(crate) fn spawn_knn_reply(
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use bytes::Bytes;
-
-    use super::merge_knn_legs;
-    use crate::command::vector_search::merge_search_results;
-    use crate::protocol::Frame;
-
-    fn leg(docs: &[(&'static str, &'static str)]) -> Frame {
-        let mut items = vec![Frame::Integer(docs.len() as i64)];
-        for (key, score) in docs {
-            items.push(Frame::BulkString(Bytes::from_static(key.as_bytes())));
-            items.push(Frame::Array(
-                vec![
-                    Frame::BulkString(Bytes::from_static(b"__vec_score")),
-                    Frame::BulkString(Bytes::from_static(score.as_bytes())),
-                ]
-                .into(),
-            ));
-        }
-        Frame::Array(items.into())
-    }
-
-    /// moon#1238: with a prefilter, a leg that could not evaluate it is the
-    /// reply — wherever it sits in merge order — instead of being skipped into
-    /// an empty or partial page. Without one, the legacy fold is unchanged.
-    #[test]
-    fn a_refusing_leg_is_the_reply_of_a_filtered_query() {
-        let ok = leg(&[("d:1", "0.5")]);
-        let other = leg(&[("d:2", "0.25")]);
-        let refused = Frame::Error(Bytes::from_static(b"ERR full-text KNN filter"));
-
-        assert_eq!(
-            merge_knn_legs(&[ok.clone(), refused.clone()], 5, true),
-            refused
-        );
-        assert_eq!(
-            merge_knn_legs(&[refused.clone(), ok.clone()], 5, true),
-            refused
-        );
-        assert_eq!(
-            merge_knn_legs(&[refused.clone(), refused.clone()], 5, true),
-            refused
-        );
-
-        let plain = merge_search_results(&[ok.clone(), other.clone()], 5, 0, usize::MAX);
-        assert_eq!(merge_knn_legs(&[ok.clone(), other.clone()], 5, true), plain);
-        assert_eq!(merge_knn_legs(&[ok.clone(), other], 5, false), plain);
-        assert_eq!(
-            merge_knn_legs(&[ok.clone(), refused], 5, false),
-            merge_search_results(&[ok], 5, 0, usize::MAX),
-            "unfiltered: an errored leg is still skipped (unchanged)"
-        );
-    }
+/// The `SESSION` step on the shard that owns `session_key`: which of `keys`
+/// the session had not seen, now recorded in it.
+pub(crate) fn claim_session(
+    db_index: usize,
+    session_key: &[u8],
+    keys: &[bytes::Bytes],
+    limit: usize,
+    clock: &crate::storage::entry::CachedClock,
+) -> Vec<bool> {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    crate::shard::slice::with_shard_db(db_index, |db| {
+        db.refresh_now_from_cache(clock);
+        crate::command::vector_search::session::claim_unseen_keys(
+            db,
+            db_index,
+            session_key,
+            keys,
+            limit,
+            timestamp,
+        )
+    })
 }

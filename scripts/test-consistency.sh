@@ -3782,13 +3782,11 @@ assert_tracking "tracking: RENAME invalidates its source [control]" \
 assert_both "COMMAND COUNT arity" COMMAND COUNT extra
 assert_both "COMMAND INFO unknown name" COMMAND INFO definitely-not-a-command
 
-# MODULE (moon#636). Clients feature-detect on connect; `-ERR unknown command`
-# reads as a broken server, `*0` reads as "no modules", which is the truth.
-# NOT `assert_both`: redis 8.x ships the `vectorset` module built in, so its
-# LIST is non-empty. moon loads none — the empty array IS the parity-correct
-# answer, and comparing the two bodies would fail for the right reason.
-assert_eq "MODULE LIST is empty on moon" "" \
-    "$(redis-cli -p "$PORT_RUST" MODULE LIST 2>&1)"
+# MODULE (moon#636). Clients feature-detect on connect: RedisVL refuses a server
+# that names no search module. NOT `assert_both`: the redis this runs against
+# has no search module, or a different version of it.
+assert_eq "MODULE LIST names the search module" "1" \
+    "$(redis-cli -p "$PORT_RUST" MODULE LIST 2>&1 | grep -c '^search$')"
 # The three refusals ARE byte-comparable, and they are the control that stops
 # the container from answering LIST to everything: container arity, SUBCOMMAND
 # arity (redis names it `module|list`), and unknown subcommand.
@@ -3942,6 +3940,17 @@ if echo "$FT_STAR_KEYS" | qgrep -q "vec:1" && echo "$FT_STAR_KEYS" | qgrep -q "v
 else
     FAIL=$((FAIL + 1)); echo "  FAIL: FT.SEARCH \"*\" must return the real keys, not synthetic vec:<id>: $FT_STAR_KEYS"
 fi
+
+# An index created after its documents covers them, and a search answers the
+# fields, order and page asked for, at every shard count.
+for i in 1 2 3 4 5 6; do
+    redis-cli -p "$PORT_RUST" HSET "lib:$i" u "$((i % 2))" n "$i" v 000A000A000A000A >/dev/null 2>&1
+done
+FT_LIB=$(redis-cli -p "$PORT_RUST" FT.CREATE libidx ON HASH PREFIX 1 lib: SCORE 1.0 SCHEMA u TAG n NUMERIC SORTABLE v VECTOR FLAT 6 DIM 4 DISTANCE_METRIC COSINE TYPE FLOAT32 2>&1)
+assert_eq "FT.CREATE FLAT with SCORE" "OK" "$FT_LIB"
+FT_LIB=$(redis-cli -p "$PORT_RUST" FT.SEARCH libidx '@u:{1}=>[KNN 3 @v $q AS d]' PARAMS 2 q 000A000A000A000A RETURN 1 n SORTBY n DESC LIMIT 0 2 2>&1 | tr '\n' ' ')
+assert_eq "FT.SEARCH KNN: fields, order, page" "3 lib:5 n 5 lib:3 n 3 " "$FT_LIB"
+redis-cli -p "$PORT_RUST" FT.DROPINDEX libidx >/dev/null 2>&1
 
 # FT.DROPINDEX
 FT_DROP=$(redis-cli -p "$PORT_RUST" FT.DROPINDEX vecidx 2>&1)
@@ -4292,7 +4301,7 @@ for NSHARDS in 1 4 12; do
     redis-cli -p "$PORT_RUST" FLUSHALL >/dev/null 2>&1
     FT_SIG=$(PORT_RUST="$PORT_RUST" python3 - <<'PYEOF'
 import os, sys, time, struct, redis
-r = redis.Redis(host="127.0.0.1", port=int(os.environ["PORT_RUST"]))
+r = redis.Redis(host="127.0.0.1", port=int(os.environ["PORT_RUST"]), protocol=2)
 r.execute_command("FT.CREATE", "asidx", "ON", "HASH", "PREFIX", "1", "{as}:",
                   "SCHEMA", "vec", "VECTOR", "HNSW", "6",
                   "DIM", "4", "TYPE", "FLOAT32", "DISTANCE_METRIC", "L2")
@@ -4558,7 +4567,7 @@ for NSHARDS in 1 4 12; do
     # block above uses Python).
     FT_COUNT=$(PORT_RUST="$PORT_RUST" python3 - <<'PYEOF'
 import os, struct, time, redis
-r = redis.Redis(host="127.0.0.1", port=int(os.environ["PORT_RUST"]))
+r = redis.Redis(host="127.0.0.1", port=int(os.environ["PORT_RUST"]), protocol=2)
 try:
     r.execute_command("FT.CREATE", "vidx_{t}", "ON", "HASH",
                       "PREFIX", "1", "v:{t}:",

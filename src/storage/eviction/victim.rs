@@ -42,3 +42,12 @@ pub(super) fn remove(db: &mut Database, key: &[u8]) -> Option<Removed> {
     let entry = db.remove(key)?;
     Some(capture_removed(db.db_index, key, entry))
 }
+
+/// [`remove`] for a victim that moves to the cold tier instead of leaving the
+/// keyspace: its search documents stay (moon#1243). `ttl_ms` is the deadline
+/// the cold copy carries.
+#[inline]
+pub(super) fn remove_tiered(db: &mut Database, key: &[u8], ttl_ms: Option<u64>) {
+    remove(db, key);
+    db.journal_tiered(key, ttl_ms);
+}

@@ -414,7 +414,9 @@ pub(crate) fn apply_local(
         // generic `dispatch()` does not know them. Route through the same
         // handlers the master's connection layer uses.
         if cmd.len() > 3 && cmd[..3].eq_ignore_ascii_case(b"FT.") {
+            crate::shard::index_sync::before_ft_command(s, db_idx);
             let resp = apply_ft(s, cmd, args, db_idx);
+            crate::shard::index_backfill::first_slice(s);
             warn_on_error(cmd, &resp);
             return true;
         }
@@ -501,7 +503,8 @@ pub(crate) fn apply_local(
         // connection-layer hook block — every dispatch path that applies KV
         // writes MUST run these, or the replica's FT indexes silently diverge
         // from its own keyspace (wire-parity requirement, see
-        // `auto_delete_vectors` docs).
+        // `auto_delete_documents` docs).
+        crate::shard::index_sync::after_local_write(s, cmd, args, db_idx, &resp);
         if !matches!(resp, Frame::Error(_)) {
             apply_index_parity_hooks(s, cmd, args, db_idx as u8);
             wake = ReplicaWake::Written(db_idx);
@@ -630,9 +633,8 @@ fn apply_ws_drop(
 
 /// Apply a replicated FT.* index-definition command (FT.CREATE / FT.DROPINDEX
 /// / FT.CONFIG SET) through the same handlers the master's connection layer
-/// uses. Deliberately NO keyspace backfill on live FT.CREATE — master parity:
-/// FT.CREATE never indexes pre-existing keys outside restart recovery (and,
-/// on a replica, the snapshot-load path below).
+/// uses. A live FT.CREATE indexes the documents already here in the background,
+/// as on the master (`shard::index_backfill`).
 fn apply_ft(
     s: &mut crate::shard::slice::ShardSlice,
     cmd: &[u8],
@@ -896,7 +898,7 @@ fn apply_index_parity_hooks(
             );
         }
     } else if cmd.eq_ignore_ascii_case(b"DEL") || cmd.eq_ignore_ascii_case(b"UNLINK") {
-        hooks::auto_delete_vectors(&mut s.vector_store, args, db_index);
+        hooks::auto_delete_documents(&mut s.vector_store, &mut s.text_store, args, db_index);
         // task #46: a replica must also tombstone its OWN WAL for any
         // durable MQ stream a replicated generic DEL/UNLINK removed —
         // otherwise the replica resurrects it on its own restart even
@@ -909,17 +911,10 @@ fn apply_index_parity_hooks(
             .first()
             .and_then(crate::server::connection::extract_bytes)
         {
-            let guard = s.databases.read(db_index as usize);
-            crate::shard::write_hooks::reindex_key_from_keyspace(
-                &mut s.vector_store,
-                &mut s.text_store,
-                &guard,
-                key.as_ref(),
-                db_index as usize,
-            );
+            crate::shard::index_sync::reindex_replaced_key(s, key.as_ref(), db_index as usize);
         }
     } else if cmd.eq_ignore_ascii_case(b"HDEL") {
-        hooks::auto_hdel_vectors(&mut s.vector_store, args, db_index);
+        hooks::auto_hdel_fields(&mut s.vector_store, &mut s.text_store, args, db_index);
     } else if cmd.eq_ignore_ascii_case(b"FLUSHDB") || cmd.eq_ignore_ascii_case(b"FLUSHALL") {
         // moon#677: a streamed FLUSHALL clears every database on the replica,
         // the same as on the master. Without this the master empties db0..15
@@ -1251,7 +1246,7 @@ pub(crate) fn load_snapshot(
 /// install the master's definitions, then backfill them from the just-loaded
 /// keyspace. Backfill here is "restart semantics" — the same matching-hash
 /// rescan restart recovery performs (`event_loop.rs`, "Auto-reindex existing
-/// HASH keys"); live FT.CREATE apply deliberately does NOT backfill.
+/// HASH keys"), done at once rather than in the background.
 fn install_snapshot_index_defs(
     s: &mut crate::shard::slice::ShardSlice,
     vec_defs: Option<&[u8]>,

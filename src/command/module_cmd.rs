@@ -1,10 +1,10 @@
 //! `MODULE` — the container Redis clients call on connect to feature-detect.
 //!
 //! moon has no module system, and is unlikely to grow one: the whole point of
-//! the design is a single process with no dynamically loaded C. That makes
-//! `MODULE LIST` trivially answerable and *worth answering* — a client that
-//! probes it on connect reads `-ERR unknown command` as a broken server, while
-//! `*0` is simply the truth (moon#636).
+//! the design is a single process with no dynamically loaded C. `MODULE LIST`
+//! is still *worth answering* — a client that probes it on connect reads
+//! `-ERR unknown command` as a broken server (moon#636), and search clients
+//! look there for the version of the engine behind `FT.*`.
 //!
 //! Every reply below was captured from redis-server 8.6.1 on 2026-08-23. The
 //! loader subcommands reuse redis's own refusal text verbatim rather than
@@ -21,6 +21,40 @@ use crate::command::helpers::extract_bytes;
 /// redis's refusal when `enable-module-command` is not set. moon has no such
 /// option because it has no loader, so this is the permanent answer.
 const NOT_ALLOWED: &[u8] = b"ERR MODULE command not allowed. If the enable-module-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server.";
+
+/// The search module version moon's built-in `FT.*` engine reports itself as.
+///
+/// Clients gate on this number before they send a first `FT.*` command: RedisVL
+/// up to 0.5 (which Mem0 pins) refuses a server whose `search` is absent or
+/// below 2.6.0. 2.6.0 is also the newest claim moon can make: later versions
+/// advertise index types and commands it does not have, and clients switch on
+/// those (RedisVL tries SVS-VAMANA from 2.8.10).
+#[cfg(feature = "text-index")]
+const SEARCH_COMPAT_VERSION: i64 = 20_600;
+
+/// `MODULE LIST`: nothing is ever loaded, but the built-in search engine
+/// answers under the name clients look for. Empty in a build without it.
+fn builtin_modules() -> Vec<Frame> {
+    #[cfg(feature = "text-index")]
+    {
+        let bulk = |s: &'static [u8]| Frame::BulkString(Bytes::from_static(s));
+        vec![Frame::Array(
+            vec![
+                bulk(b"name"),
+                bulk(b"search"),
+                bulk(b"ver"),
+                Frame::Integer(SEARCH_COMPAT_VERSION),
+                bulk(b"path"),
+                bulk(b""),
+                bulk(b"args"),
+                Frame::Array(Vec::new().into()),
+            ]
+            .into(),
+        )]
+    }
+    #[cfg(not(feature = "text-index"))]
+    Vec::new()
+}
 
 /// `MODULE <subcommand> [<arg> ...]`
 pub fn module(args: &[Frame]) -> Frame {
@@ -40,8 +74,7 @@ pub fn module(args: &[Frame]) -> Frame {
                 b"ERR wrong number of arguments for 'module|list' command",
             ));
         }
-        // No modules, ever. An empty array, not an error and not a null.
-        return Frame::Array(Vec::new().into());
+        return Frame::Array(builtin_modules().into());
     }
 
     if sub.eq_ignore_ascii_case(b"LOAD")
@@ -67,16 +100,23 @@ mod tests {
     }
 
     #[test]
-    fn module_list_is_an_empty_array_not_an_error() {
-        // The whole point: a client feature-detecting on connect must get a
-        // valid, empty answer rather than something it reads as a broken
-        // server.
-        match module(&[b(b"LIST")]) {
-            Frame::Array(a) => assert!(a.is_empty(), "moon loads no modules"),
-            other => panic!("MODULE LIST must be an empty array, got {other:?}"),
-        }
+    fn module_list_names_the_built_in_search_engine_and_nothing_else() {
+        let expected = usize::from(cfg!(feature = "text-index"));
         // Case-insensitive, like every other subcommand.
-        assert!(matches!(module(&[b(b"list")]), Frame::Array(ref a) if a.is_empty()));
+        for sub in [&b"LIST"[..], b"list"] {
+            match module(&[b(sub)]) {
+                Frame::Array(a) => assert_eq!(a.len(), expected),
+                other => panic!("MODULE LIST must be an array, got {other:?}"),
+            }
+        }
+        #[cfg(feature = "text-index")]
+        if let Frame::Array(a) = module(&[b(b"LIST")]) {
+            let Frame::Array(ref m) = a[0] else {
+                panic!("one flat entry per module")
+            };
+            assert_eq!(m[1], b(b"search"));
+            assert_eq!(m[3], Frame::Integer(20_600));
+        }
     }
 
     /// The control that stops this container from answering `MODULE LIST` to

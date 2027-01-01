@@ -97,7 +97,7 @@ def generate_minilm_data():
 class MoonAdapter:
     def __init__(self, port):
         import redis as redis_lib
-        self.r = redis_lib.Redis(port=port, decode_responses=False, socket_timeout=600)
+        self.r = redis_lib.Redis(port=port, decode_responses=False, protocol=2, socket_timeout=600)
         self.port = port
         self.dim = None
         self.created = False
@@ -151,7 +151,7 @@ class MoonAdapter:
 class RedisAdapter:
     def __init__(self, port):
         import redis as redis_lib
-        self.r = redis_lib.Redis(port=port, decode_responses=False, socket_timeout=600)
+        self.r = redis_lib.Redis(port=port, decode_responses=False, protocol=2, socket_timeout=600)
         self.port = port
 
     def name(self):

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
+from ._resp import flat_info, flat_search
 from .types import (
     CacheSearchResult,
     IndexInfo,
@@ -648,6 +649,7 @@ def _parse_search_results(raw: Any) -> List[SearchResult]:
 
     Moon returns: [total_count, key1, [field1, val1, ...], key2, [...], ...]
     """
+    raw = flat_search(raw)
     if not isinstance(raw, list) or len(raw) < 1:
         return []
 
@@ -711,6 +713,7 @@ def _parse_index_info(name: str, raw: Any) -> IndexInfo:
 
     FT.INFO returns a flat list of alternating keys and values.
     """
+    raw = flat_info(raw)
     if not isinstance(raw, list):
         return IndexInfo(name=name)
 

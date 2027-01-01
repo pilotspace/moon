@@ -210,6 +210,9 @@ pub struct TextIndex {
     /// report), so every text index is currently tagged db 0 —
     /// behavior-preserving with pre-WS5a global semantics.
     pub db_index: u8,
+    /// Every schema field in declared order, vector fields included; empty for
+    /// an index restored from an older sidecar. FT.INFO lists fields by it.
+    pub field_order: Vec<Bytes>,
 
     /// K4 (P0 fix): O(1) cached total for every `resident_bytes()`
     /// contributor EXCEPT `field_postings`/`field_term_dicts` (those already
@@ -311,6 +314,7 @@ impl TextIndex {
             #[cfg(feature = "text-index")]
             doc_numeric_entries: DocSlices::new(),
             db_index: 0,
+            field_order: Vec::new(),
             resident_bytes_extra: 0,
             recovered_from_sidecar: false,
             doc_id_to_content_checksum: DocU64s::new(),
@@ -337,6 +341,7 @@ impl TextIndex {
         // WS5a: carry the persisted db_index forward so a restart doesn't
         // silently re-home a restored text index to db 0.
         idx.db_index = meta.db_index;
+        idx.field_order = meta.field_order.clone();
         idx
     }
 
@@ -604,6 +609,17 @@ impl TextIndex {
         h.digest()
     }
 
+    /// Whether the schema declares any of `fields`.
+    fn declares_any(&self, fields: &[Bytes]) -> bool {
+        let named = |name: &Bytes| fields.iter().any(|f| f.eq_ignore_ascii_case(name));
+        let text = self.text_fields.iter().any(|f| named(&f.field_name));
+        #[cfg(feature = "text-index")]
+        let text = text
+            || self.tag_fields.iter().any(|f| named(&f.field_name))
+            || self.numeric_fields.iter().any(|f| named(&f.field_name));
+        text
+    }
+
     /// The per-document validity stamp: xxh64 over the values of every
     /// schema field (TEXT, then TAG, then NUMERIC, in schema order) present
     /// in `args`, with an explicit absent marker per missing field.
@@ -650,13 +666,46 @@ impl TextIndex {
     /// Stamp the doc for `key_hash` with `content_checksum(args)`. Call after
     /// the text/tag/numeric indexing of the same `args`; a no-op for a key the
     /// index does not track.
+    ///
+    /// A partial write keeps what the fields it does not name had indexed. The
+    /// stamp would then vouch for `args` alone, and a boot that finds a hash of
+    /// just those fields would keep the rest, deleted or not. Such a document
+    /// gets no stamp: the boot derives it again.
     pub fn record_content_checksum(&mut self, key_hash: u64, args: &[crate::protocol::Frame]) {
         let Some(&doc_id) = self.key_hash_to_doc_id.get(&key_hash) else {
             return;
         };
-        let sum = self.content_checksum(args);
+        let sum = if self.holds_unnamed_field(doc_id, args) {
+            0 // "unknown": clears the stamp
+        } else {
+            self.content_checksum(args)
+        };
         self.doc_id_to_content_checksum.insert(doc_id, sum);
         self.mark_dirty();
+    }
+
+    /// Whether `doc_id` has anything indexed under a field `args` do not name.
+    fn holds_unnamed_field(&self, doc_id: u32, args: &[crate::protocol::Frame]) -> bool {
+        let unnamed = |name: &[u8]| find_field_value(args, name).is_none();
+        let text = self
+            .text_fields
+            .iter()
+            .enumerate()
+            .any(|(i, f)| self.doc_field_lengths.get(doc_id, i) > 0 && unnamed(&f.field_name));
+        #[cfg(feature = "text-index")]
+        let text =
+            text || self.doc_tag_entries.get(doc_id).is_some_and(|entries| {
+                entries.iter().any(|(fi, _)| {
+                    let field = self.tag_fields.get(*fi as usize);
+                    field.is_none_or(|f| unnamed(&f.field_name))
+                })
+            }) || self.doc_numeric_entries.get(doc_id).is_some_and(|entries| {
+                entries.iter().any(|(fi, _)| {
+                    let field = self.numeric_fields.get(*fi as usize);
+                    field.is_none_or(|f| unnamed(&f.field_name))
+                })
+            });
+        text
     }
 
     /// Stored stamp for a tracked key, if any.
@@ -666,16 +715,12 @@ impl TextIndex {
         self.doc_id_to_content_checksum.get(doc_id).copied()
     }
 
-    /// `field_stats` from first principles: `num_docs` = every tracked doc
-    /// (what `index_document` counts for a new doc, for every field) and
-    /// `total_field_length` = Σ per-doc lengths. This is what a rebuild
-    /// produces; the live incremental accounting can drift from it
-    /// (`remove_doc_by_doc_id` only decrements `num_docs` for non-empty
-    /// fields), so a loaded index recomputes instead of trusting the file.
+    /// `field_stats` from first principles: `num_docs` = docs with terms in
+    /// the field and `total_field_length` = Σ per-doc lengths, which is what
+    /// `index_document` and `remove_doc_by_doc_id` keep incrementally.
     pub fn recompute_field_stats(&mut self) {
-        let docs = self.doc_id_to_key.len() as u32;
         for (f, stats) in self.field_stats.iter_mut().enumerate() {
-            stats.num_docs = docs;
+            stats.num_docs = self.doc_field_lengths.count_nonzero(f);
             stats.total_field_length = self.doc_field_lengths.sum_field(f);
         }
     }
@@ -921,9 +966,12 @@ impl TextIndex {
 
     /// Index a document from HSET args.
     ///
-    /// Handles upsert correctly: if the key_hash already exists, the old
-    /// document's field lengths are subtracted from field_stats before
-    /// re-indexing (prevents avgdl drift per Pitfall 2).
+    /// On an already indexed key this replaces the fields `args` names and
+    /// keeps every other, as `HSET` does to the hash (and as
+    /// `tag_index_document` / `numeric_index_document` do). Replaced fields'
+    /// lengths are subtracted from field_stats first (prevents avgdl drift per
+    /// Pitfall 2). A caller holding the WHOLE new value removes the document
+    /// first.
     ///
     /// # Arguments
     /// * `key_hash` - xxh64 hash of the Redis key
@@ -953,7 +1001,9 @@ impl TextIndex {
             // Upsert: reuse existing doc_id
             // Remove old postings and adjust stats
             for field_idx in 0..self.text_fields.len() {
-                if self.text_fields[field_idx].noindex {
+                if self.text_fields[field_idx].noindex
+                    || find_field_bytes(args, &self.text_fields[field_idx].field_name).is_none()
+                {
                     continue;
                 }
                 // Remove old postings for this doc
@@ -984,6 +1034,11 @@ impl TextIndex {
         let field_count = self.text_fields.len();
         let mut field_lengths: smallvec::SmallVec<[u32; 8]> =
             smallvec::smallvec![0u32; field_count];
+        if is_upsert {
+            for (field_idx, len) in field_lengths.iter_mut().enumerate() {
+                *len = self.doc_field_lengths.get(doc_id, field_idx);
+            }
+        }
 
         // Index each TEXT field
         for field_idx in 0..field_count {
@@ -996,6 +1051,12 @@ impl TextIndex {
             let Some(value_bytes) = find_field_bytes(args, field_name) else {
                 continue;
             };
+            // What the field counted for before; a value skipped below is empty.
+            let old_len = std::mem::take(&mut field_lengths[field_idx]);
+            if old_len > 0 {
+                let stats = &mut self.field_stats[field_idx];
+                stats.num_docs = stats.num_docs.saturating_sub(1);
+            }
 
             // Tokenize through the shared analysis (non-UTF8 values skip, as before).
             #[cfg(feature = "text-index")]
@@ -1038,7 +1099,7 @@ impl TextIndex {
             }
 
             // Update field stats
-            if !is_upsert {
+            if token_count > 0 {
                 self.field_stats[field_idx].num_docs += 1;
             }
             self.field_stats[field_idx].total_field_length += token_count as u64;
@@ -2053,6 +2114,15 @@ impl TextIndex {
             + numeric
     }
 
+    /// [`Self::remove_doc_by_doc_id`] by key hash; `false` if not indexed.
+    pub fn remove_document(&mut self, key_hash: u64) -> bool {
+        let Some(&doc_id) = self.key_hash_to_doc_id.get(&key_hash) else {
+            return false;
+        };
+        self.remove_doc_by_doc_id(doc_id);
+        true
+    }
+
     /// Hard-delete a document identified by `doc_id` from all inverted indexes.
     ///
     /// Removes:
@@ -2339,6 +2409,7 @@ impl TextStore {
                 numeric_fields: idx.numeric_fields.clone(),
                 #[cfg(not(feature = "text-index"))]
                 numeric_fields: Vec::new(),
+                field_order: idx.field_order.clone(),
             })
             .collect()
     }
@@ -2444,6 +2515,7 @@ impl TextStore {
                 // would otherwise silently re-home the index to db 0 on
                 // every FLUSH.
                 let db_index = idx.db_index;
+                let field_order = std::mem::take(&mut idx.field_order);
                 *idx = TextIndex::new_with_schema(
                     idx.name.clone(),
                     idx.key_prefixes.clone(),
@@ -2453,6 +2525,7 @@ impl TextStore {
                     idx.bm25_config,
                 );
                 idx.db_index = db_index;
+                idx.field_order = field_order;
                 // The on-disk `.tpost` still holds the flushed docs: dirty
                 // the empty index so the next flush overwrites it, rather
                 // than leaving the next boot to load and then probe-delete
@@ -2518,6 +2591,72 @@ impl TextStore {
                 .is_some_and(|index| index.db_index == db_index)
         });
         matches
+    }
+
+    /// Remove the document of `key` from every index database `db_index` owns
+    /// (moon#1243). The key is gone from the keyspace, or its value is about to
+    /// be indexed afresh.
+    ///
+    /// Free when the shard has no text index; otherwise one prefix lookup, and
+    /// O(terms of the document) per index that holds it.
+    pub fn remove_key_for_db(&mut self, key: &[u8], db_index: u8) {
+        if self.indexes.is_empty() {
+            return;
+        }
+        let names = self.find_matching_index_names_for_db(key, db_index);
+        if names.is_empty() {
+            return;
+        }
+        let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+        let mut removed = false;
+        for name in names {
+            let Some(index) = self.indexes.get_mut(&name) else {
+                continue;
+            };
+            removed |= index.remove_document(key_hash);
+        }
+        if removed {
+            self.bump_version();
+        }
+    }
+
+    /// Take `fields` of `key` out of every index of database `db_index`, and
+    /// keep the rest of its document (`HDEL`). Same cost as writing them.
+    pub fn remove_fields_for_db(&mut self, key: &[u8], fields: &[Bytes], db_index: u8) {
+        use crate::protocol::Frame;
+        if self.indexes.is_empty() || fields.is_empty() {
+            return;
+        }
+        // An empty value is no terms, no tags and no number: writing it is
+        // the removal, through the accounting the write path already has.
+        let mut args: Vec<Frame> = Vec::with_capacity(fields.len() * 2);
+        for field in fields {
+            args.push(Frame::BulkString(field.clone()));
+            args.push(Frame::BulkString(Bytes::new()));
+        }
+        let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+        let mut changed = false;
+        for name in self.find_matching_index_names_for_db(key, db_index) {
+            let Some(index) = self.indexes.get_mut(&name) else {
+                continue;
+            };
+            if !index.key_hash_to_doc_id.contains_key(&key_hash) || !index.declares_any(fields) {
+                continue;
+            }
+            index.index_document(key_hash, key, &args);
+            #[cfg(feature = "text-index")]
+            {
+                index.tag_index_document(key_hash, key, &args);
+                index.numeric_index_document(key_hash, key, &args);
+            }
+            // No stamp while another field is still indexed: a boot derives
+            // the document again.
+            index.record_content_checksum(key_hash, &args);
+            changed = true;
+        }
+        if changed {
+            self.bump_version();
+        }
     }
 
     /// List all index names (for FT._LIST).

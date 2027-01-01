@@ -36,6 +36,7 @@ pub use ft_admin::{ft_compact, ft_dropindex, ft_list};
 pub use ft_aggregate::ft_aggregate;
 pub use ft_config::ft_config;
 pub use ft_create::ft_create;
+pub(crate) use ft_info::ft_info_resp3;
 pub use ft_info::{ft_info, merge_ft_info_responses};
 #[cfg(feature = "text-index")]
 pub use ft_invalidate_range::ft_invalidate_range;
@@ -43,8 +44,8 @@ pub use ft_match_all::{match_all_local, try_match_all_vector_only, vector_only_m
 #[cfg(feature = "graph")]
 pub use ft_search::ft_search_with_graph;
 pub use ft_search::{
-    FtSearchPlan, ft_search, ft_search_capture, merge_search_results, parse_ft_search_args,
-    parse_session_clause, search_local, search_local_filtered,
+    FtSearchArgs, FtSearchPlan, ft_search, ft_search_capture, merge_search_results,
+    parse_ft_search_args, parse_session_clause, search_local, search_local_filtered,
 };
 #[cfg(feature = "text-index")]
 pub use ft_text_search::{

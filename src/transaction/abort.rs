@@ -292,14 +292,7 @@ pub fn abort_cross_store_txn(txn: CrossStoreTxn) -> AbortLog {
     if !undone_keys.is_empty() {
         crate::shard::slice::with_shard(|s| {
             for (db, key) in &undone_keys {
-                let guard = s.databases.read(*db);
-                crate::shard::write_hooks::reindex_key_from_keyspace(
-                    &mut s.vector_store,
-                    &mut s.text_store,
-                    &guard,
-                    key,
-                    *db,
-                );
+                crate::shard::index_sync::reindex_replaced_key(s, key, *db);
             }
         });
     }

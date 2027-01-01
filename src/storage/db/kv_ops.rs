@@ -185,8 +185,10 @@ impl Database {
         // new hot value and become authoritative again after a restart
         // demoted the hot copy (#459). One `is_empty()` load on the write
         // hot path when nothing is spilling, which is the normal case.
+        self.forget_tiered_deadline(key);
+        let mut replaced_tiered = false;
         if !self.spill_inflight_is_empty() {
-            self.spill_inflight_forget(key);
+            replaced_tiered = self.spill_inflight_forget(key);
         }
         // moon#1163: a stream arriving whole is billed at its measured size.
         super::settle_stream_billing(&mut entry);
@@ -200,6 +202,9 @@ impl Database {
         self.hash_expiry_index_note_value(key, &entry);
         let mut old_cost: usize = 0;
         let mut old_ttl: u64 = 0;
+        // moon#1243: an overwritten hash leaves the search indexes.
+        let watch_hashes = super::index_journal_armed();
+        let mut replaced_hash = false;
 
         // Cell enables interior mutability through shared references, allowing
         // both closures to capture &entry_cell without conflicting &mut borrows.
@@ -224,14 +229,14 @@ impl Database {
         let now_secs = self.cached_now;
         let now_ms = self.cached_now_ms;
 
-        // `insert_or_update` invariant: exactly one of the two closures fires
-        // exactly once per call, so the `Cell::take()` below cannot observe
-        // a None value. Annotated for the hot-path unwrap ratchet.
-        #[allow(clippy::expect_used)]
         // moon#1159: keyed by the borrowed slice — the owned `CompactKey` is
         // built only on a miss. `insert_or_update(CompactKey::from(key), ..)`
         // allocated (and dropped) a heap key block on every overwrite of a
         // key longer than 23 bytes.
+        // `insert_or_update` invariant: exactly one of the two closures fires
+        // exactly once per call, so the `Cell::take()` below cannot observe
+        // a None value. Annotated for the hot-path unwrap ratchet.
+        #[allow(clippy::expect_used)]
         let result = self.data.insert_or_update_slice(
             key,
             |existing: &mut Entry| {
@@ -247,6 +252,7 @@ impl Database {
                     }
                     _ => None,
                 };
+                replaced_hash = watch_hashes && existing.value.is_hash();
                 *existing = new_entry;
                 existing.set_version(new_version);
                 if let Some(counter) = carried_lfu {
@@ -301,6 +307,13 @@ impl Database {
             }
             InsertOrUpdate::Inserted(_) => {
                 self.used_memory += new_cost;
+                // moon#1243: the value this write replaces may be a hash only
+                // the cold tier held. Its type is not known here.
+                replaced_tiered |= watch_hashes
+                    && self
+                        .cold_index
+                        .as_ref()
+                        .is_some_and(|ci| ci.len() > 0 && ci.lookup(key).is_some());
                 // moon#1286 review N4: the same reap for a key only the cold
                 // tier held. Its deadline is in the in-RAM index (no I/O),
                 // and the lookup runs only for a NEW hot key while anything
@@ -319,6 +332,9 @@ impl Database {
                     crate::admin::metrics_setup::record_expired_key();
                 }
             }
+        }
+        if replaced_hash || (watch_hashes && replaced_tiered) {
+            self.journal_key(key);
         }
         // moon#1286: overwriting an entry whose TTL had passed reaps it, as
         // redis's `lookupKeyWrite` -> `expireIfNeeded` does before the write
@@ -384,6 +400,7 @@ impl Database {
         self.expiry_index.clear();
         self.hash_expiry_index.clear();
         self.hot_keys.clear();
+        self.index_journal.clear();
         // D1: FLUSH must clear the cold tier too, or flushed keys stay
         // readable via cold read-through. Files are queued for unlink and
         // reclaimed by the orphan sweep (which holds the manifest handle).
@@ -546,6 +563,7 @@ impl Database {
     fn remove_hot_lazily_capturing(&mut self, key: &[u8], capture: Option<usize>) -> Option<bool> {
         self.guard_streamed_key(key);
         let entry = self.data.remove(key)?;
+        self.journal_removed(key, &entry);
         let expired = entry.is_expired_at(self.cached_now_ms);
         if entry.has_expiry() {
             self.expiry_index_remove(entry.expires_at_ms(), key);
@@ -622,6 +640,7 @@ impl Database {
                 // No keyspace change counted: expiry is not one in redis
                 // (moon#1232, see `remove_lazily`).
                 let _ = self.remove_cold_only(key);
+                self.journal_removed(key, &entry);
                 self.forget_removed_hash_ttl(key, &entry);
                 self.lazy_free_or_drop(key.len(), entry, true);
                 ExpiredRemoval::Removed
@@ -640,8 +659,13 @@ impl Database {
     /// spill landed — and committed to the manifest, so it survived restart.
     #[inline]
     fn remove_cold_only(&mut self, key: &[u8]) -> bool {
-        self.spill_inflight_forget(key);
-        self.cold_index.as_mut().is_some_and(|ci| ci.remove(key))
+        self.forget_tiered_deadline(key);
+        let in_flight = self.spill_inflight_forget(key);
+        let removed = self.cold_index.as_mut().is_some_and(|ci| ci.remove(key));
+        if removed || in_flight {
+            self.journal_removed_cold(key);
+        }
+        removed
     }
 
     /// moon#1295: a key whose epoch-start image is streaming into a save is
@@ -668,6 +692,7 @@ impl Database {
     fn remove_hot_costed(&mut self, key: &[u8]) -> Option<(Entry, usize)> {
         self.guard_streamed_key(key);
         if let Some(entry) = self.data.remove(key) {
+            self.journal_removed(key, &entry);
             let cost = entry_overhead(key, &entry);
             self.used_memory = self.used_memory.saturating_sub(cost);
             // moon#541: unindex — the removed entry knows its own pair.

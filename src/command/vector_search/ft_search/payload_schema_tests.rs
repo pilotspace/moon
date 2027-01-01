@@ -34,6 +34,7 @@ fn meta(name: &str, prefix: &str) -> IndexMeta {
         metric: DistanceMetric::L2,
         quantization: QuantizationConfig::TurboQuant4,
         build_mode: BuildMode::Light,
+        flat: false,
     };
     IndexMeta {
         name: Bytes::copy_from_slice(name.as_bytes()),

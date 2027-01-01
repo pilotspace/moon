@@ -8,6 +8,7 @@ use bytes::Bytes;
 
 use crate::protocol::Frame;
 use crate::server::conn::core::{ConnectionContext, ConnectionState};
+use crate::server::conn::ft_reply;
 use crate::server::conn::shared::resolve_ft_search_as_of_lsn;
 use crate::workspace::strip_workspace_prefix_from_response;
 
@@ -158,7 +159,23 @@ pub(super) async fn try_handle_ft_command(
     // that would otherwise live inline in every connection future. The alloc
     // happens only when an FT.* command actually executes — never on the
     // name-mismatch fast path above — and is noise next to the search itself.
-    Box::pin(ft_command_inner(cmd, cmd_args, frame, conn, ctx, responses)).await
+    Box::pin(async move {
+        let plan = match ft_reply::plan(cmd, cmd_args, conn.protocol_version) {
+            Ok(plan) => plan,
+            Err(err_frame) => {
+                responses.push(err_frame);
+                return true;
+            }
+        };
+        let args = plan.engine_args().unwrap_or(cmd_args);
+        let handled = ft_command_inner(cmd, args, frame, conn, ctx, responses).await;
+        crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
+        if handled && let Some(reply) = responses.pop() {
+            responses.push(ft_reply::finish(plan, reply, conn, ctx).await);
+        }
+        handled
+    })
+    .await
 }
 
 async fn ft_command_inner(
@@ -169,6 +186,11 @@ async fn ft_command_inner(
     ctx: &ConnectionContext,
     responses: &mut Vec<Frame>,
 ) -> bool {
+    // moon#1243: this shard's indexes forget what left its keyspace. The other
+    // shards do the same when the command reaches them (`spsc_handler`).
+    crate::shard::slice::with_shard(|s| {
+        crate::shard::index_sync::before_ft_command(s, conn.selected_db);
+    });
     if ctx.num_shards > 1 {
         // Multi-shard: dispatch via SPSC
         #[cfg(feature = "text-index")]
@@ -399,14 +421,6 @@ async fn ft_command_inner(
             // the coordinator and forward through the scatter helper so
             // every responder honors the same temporal snapshot.
             let response = match crate::command::vector_search::parse_ft_search_args(cmd_args) {
-                // An explicit FILTER clause is still refused at multi-shard.
-                // The inline `<prefilter>=>[KNN …]` prefix is not: it rides to
-                // every leg (moon#1238 — it used to be dropped, and the query
-                // answered unfiltered). An unreadable prefilter of either kind
-                // is already the parser's ERR, as at `--shards 1` (moon#648).
-                Ok(parsed) if parsed.filter_is_clause => Frame::Error(Bytes::from_static(
-                    b"ERR FILTER not supported in multi-shard mode yet",
-                )),
                 Ok(parsed) => match resolve_ft_search_as_of_lsn(
                     cmd_args,
                     Some(&ctx.shard_databases),
@@ -415,16 +429,14 @@ async fn ft_command_inner(
                     Err(err_frame) => err_frame,
                     Ok(as_of_lsn) => {
                         crate::shard::coordinator::scatter_vector_search_remote(
-                            parsed.index_name,
-                            parsed.query_blob,
-                            parsed.k,
-                            parsed.filter.map(std::sync::Arc::new),
+                            parsed,
                             as_of_lsn,
                             ctx.shard_id,
                             ctx.num_shards,
                             &ctx.shard_databases,
                             &ctx.dispatch_tx,
                             &ctx.spsc_notifiers,
+                            &ctx.cached_clock,
                             conn.selected_db as u8,
                         )
                         .await

@@ -30,13 +30,18 @@
 //!   `execute_transaction_sharded`);
 //! - replica apply (`replication/apply.rs`, `apply_index_parity_hooks`).
 //!
+//! Every path first calls [`index_sync::after_local_write`], which takes the
+//! documents of hashes the write removed out of the indexes whatever command
+//! it was (moon#1243).
+//!
 //! The hooks, and why each exists:
 //! - `HSET` → [`auto_index_hset_public`]: index the hash's vector/text fields.
-//! - `DEL`/`UNLINK` → [`auto_delete_vectors`] (tombstone the documents, and
+//! - `DEL`/`UNLINK` → [`auto_delete_documents`] (tombstone the documents, and
 //!   record the delete in the recovery ledger text-only indexes read) and
 //!   [`auto_drop_mq_streams`] (tombstone durable queues so WAL replay does not
 //!   resurrect them, task #46).
-//! - `HDEL` → [`auto_hdel_vectors`]: a removed vector field tombstones it.
+//! - `HDEL` → [`auto_hdel_fields`]: the removed fields leave the indexes; a
+//!   removed vector field tombstones the vector.
 //! - `FLUSHDB`/`FLUSHALL` → [`auto_flush_indexes`] (index contents; the
 //!   `FT.CREATE` definitions survive) and [`auto_drop_mq_streams_on_flush`].
 //! - `RESTORE` → [`reindex_key_from_keyspace`] (moon#1285): the command
@@ -48,9 +53,10 @@
 //! here: it needs the database guards, and each arm already runs it once its
 //! own guard is released.
 //!
+//! [`index_sync::after_local_write`]: crate::shard::index_sync::after_local_write
 //! [`auto_index_hset_public`]: crate::shard::spsc_handler::auto_index_hset_public
-//! [`auto_delete_vectors`]: crate::shard::spsc_handler::auto_delete_vectors
-//! [`auto_hdel_vectors`]: crate::shard::spsc_handler::auto_hdel_vectors
+//! [`auto_delete_documents`]: crate::shard::spsc_handler::auto_delete_documents
+//! [`auto_hdel_fields`]: crate::shard::spsc_handler::auto_hdel_fields
 //! [`auto_flush_indexes`]: crate::shard::spsc_handler::auto_flush_indexes
 //! [`auto_drop_mq_streams`]: crate::shard::mq_exec::auto_drop_mq_streams
 //! [`auto_drop_mq_streams_on_flush`]: crate::shard::mq_exec::auto_drop_mq_streams_on_flush
@@ -117,6 +123,7 @@ pub(crate) fn run_post_write_hooks(
     db_index: usize,
     reply: &Frame,
 ) {
+    crate::shard::index_sync::after_local_write(s, cmd, args, db_index, reply);
     let kind = hook_kind(cmd);
     if kind == HookKind::None || matches!(reply, Frame::Error(_)) {
         return;
@@ -138,11 +145,21 @@ pub(crate) fn run_post_write_hooks(
             }
         }
         HookKind::Delete => {
-            crate::shard::spsc_handler::auto_delete_vectors(&mut s.vector_store, args, db_tag);
+            crate::shard::spsc_handler::auto_delete_documents(
+                &mut s.vector_store,
+                &mut s.text_store,
+                args,
+                db_tag,
+            );
             crate::shard::mq_exec::auto_drop_mq_streams(s, args, db_index);
         }
         HookKind::Hdel => {
-            crate::shard::spsc_handler::auto_hdel_vectors(&mut s.vector_store, args, db_tag);
+            crate::shard::spsc_handler::auto_hdel_fields(
+                &mut s.vector_store,
+                &mut s.text_store,
+                args,
+                db_tag,
+            );
         }
         HookKind::FlushDb | HookKind::FlushAll => {
             crate::shard::spsc_handler::auto_flush_indexes(
@@ -155,14 +172,7 @@ pub(crate) fn run_post_write_hooks(
         }
         HookKind::Restore => {
             if let Some(Frame::BulkString(key)) = args.first() {
-                let guard = s.databases.read(db_index);
-                reindex_key_from_keyspace(
-                    &mut s.vector_store,
-                    &mut s.text_store,
-                    &guard,
-                    key,
-                    db_index,
-                );
+                crate::shard::index_sync::reindex_replaced_key(s, key, db_index);
             }
         }
     }
@@ -204,6 +214,9 @@ pub(crate) fn reindex_key_from_keyspace(
     {
         return;
     }
+    // moon#1243: the text planes hold one version per document, and indexing
+    // only touches the fields it is given — drop what the old value left.
+    text_store.remove_key_for_db(key, db_tag);
     let Some(args) = hash_as_hset_args(db, key) else {
         vector_store.mark_deleted_for_key_for_db(key, db_tag);
         return;
@@ -223,7 +236,7 @@ pub(crate) fn reindex_key_from_keyspace(
             vector_store.mark_deleted_for_key_in_index(name, key);
         }
     }
-    let _ = crate::shard::spsc_handler::auto_index_hset_public(
+    let _ = crate::shard::spsc_handler::auto_index_whole_hash(
         vector_store,
         text_store,
         key,
@@ -235,7 +248,7 @@ pub(crate) fn reindex_key_from_keyspace(
 /// `key f1 v1 f2 v2 …` for a live hash — the argument shape the `HSET`
 /// auto-indexer reads — or `None` when `key` holds no live hash. Fields whose
 /// own TTL has passed are left out.
-fn hash_as_hset_args(db: &crate::storage::Database, key: &[u8]) -> Option<Vec<Frame>> {
+pub(crate) fn hash_as_hset_args(db: &crate::storage::Database, key: &[u8]) -> Option<Vec<Frame>> {
     use crate::storage::compact_value::RedisValueRef;
     let now_ms = db.now_ms();
     let entry = db.peek_if_alive(key, now_ms)?;

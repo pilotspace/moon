@@ -18,8 +18,8 @@ use crate::vector::keymap::BucketedKeyMap;
 use crate::vector::types::SearchResult;
 
 use super::parse::{
-    FilterParse, extract_param_blob, parse_filter_clause, parse_inline_filter, parse_knn_query,
-    parse_limit_clause,
+    extract_param_blob, parse_knn_filter, parse_knn_query, parse_limit_clause, parse_range_clause,
+    parse_session_clause,
 };
 
 /// Build FT.SEARCH response array with pagination.
@@ -83,67 +83,70 @@ pub(crate) fn build_search_response(
     Frame::Array(items.into())
 }
 
-/// Merge multiple per-shard FT.SEARCH responses into a global result with pagination.
+/// One document of a per-shard KNN reply: score, key, reply fields.
+pub(crate) type KnnHit = (f32, Bytes, Frame);
+
+/// The global top `k` of the per-shard KNN replies, best first.
 ///
-/// Each shard response is: [num_results, doc_id, [score_fields], doc_id, [score_fields], ...]
-/// This function extracts all (doc_id, score) pairs, sorts by score ascending (lower
-/// distance = better), takes top-K, then applies LIMIT pagination (offset, count).
+/// Each reply is `[num_results, doc_id, [score_fields], …]`. A shard that
+/// answered anything else makes the whole query that error (moon#1239):
+/// skipping it would answer a page silently missing that shard's documents.
 ///
-/// Cross-shard strategy: each shard returns up to k results. The coordinator merges
-/// all shard results, sorts globally, truncates to k, then applies offset+count slice.
-/// `total` in the response = total merged results before pagination (capped at k).
+/// Equal scores are ordered by key, so the order does not depend on which
+/// shard coordinated the query and `LIMIT` pages neither repeat nor skip a
+/// document.
+pub(crate) fn merge_knn_hits(shard_responses: &[Frame], k: usize) -> Result<Vec<KnnHit>, Frame> {
+    let mut hits: Vec<KnnHit> = Vec::new();
+    for resp in shard_responses {
+        let items = match resp {
+            Frame::Array(items) => items,
+            Frame::Error(_) => return Err(resp.clone()),
+            _ => {
+                return Err(Frame::Error(Bytes::from_static(
+                    b"ERR unexpected shard reply to a vector search",
+                )));
+            }
+        };
+        // items[0] = count, then pairs of (doc_id, fields_array)
+        for pair in items.get(1..).unwrap_or_default().chunks_exact(2) {
+            if let Frame::BulkString(doc_id) = &pair[0] {
+                let score = extract_score_from_fields(&pair[1]);
+                hits.push((score, doc_id.clone(), pair[1].clone()));
+            }
+        }
+    }
+    hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    hits.truncate(k);
+    Ok(hits)
+}
+
+/// The reply for `hits`: their number, then the `LIMIT` page.
+pub(crate) fn build_hits_page(hits: Vec<KnnHit>, offset: usize, count: usize) -> Frame {
+    let total = hits.len();
+    let shown = total.saturating_sub(offset).min(count);
+    let mut items = Vec::with_capacity(1 + shown * 2);
+    items.push(Frame::Integer(total as i64));
+    for (_, doc_id, fields) in hits.into_iter().skip(offset).take(count) {
+        items.push(Frame::BulkString(doc_id));
+        items.push(fields);
+    }
+    Frame::Array(items.into())
+}
+
+/// Merge per-shard FT.SEARCH KNN replies into the global top `k`, paginated.
+///
+/// `total` is the number of merged results before pagination (at most `k`).
+/// The first shard error is the reply; see [`merge_knn_hits`].
 pub fn merge_search_results(
     shard_responses: &[Frame],
     k: usize,
     offset: usize,
     count: usize,
 ) -> Frame {
-    // Collect all (score, doc_id, fields_frame) triples
-    let mut all_results: Vec<(f32, Bytes, Frame)> = Vec::new();
-
-    for resp in shard_responses {
-        let items = match resp {
-            Frame::Array(items) => items,
-            Frame::Error(_) => continue, // skip errored shards
-            _ => continue,
-        };
-        if items.is_empty() {
-            continue;
-        }
-        // items[0] = count, then pairs of (doc_id, fields_array)
-        let mut i = 1;
-        while i + 1 < items.len() {
-            let doc_id = match &items[i] {
-                Frame::BulkString(b) => b.clone(),
-                _ => {
-                    i += 2;
-                    continue;
-                }
-            };
-            let fields = items[i + 1].clone();
-            let score = extract_score_from_fields(&fields);
-            all_results.push((score, doc_id, fields));
-            i += 2;
-        }
+    match merge_knn_hits(shard_responses, k) {
+        Ok(hits) => build_hits_page(hits, offset, count),
+        Err(e) => e,
     }
-
-    // Sort by score ascending (lower distance = better match)
-    all_results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    all_results.truncate(k);
-
-    // Total = all merged results (before pagination, after k-truncation)
-    let total = all_results.len() as i64;
-
-    // Apply LIMIT pagination: skip offset, take count
-    let page: Vec<&(f32, Bytes, Frame)> = all_results.iter().skip(offset).take(count).collect();
-
-    let mut items = Vec::with_capacity(1 + page.len() * 2);
-    items.push(Frame::Integer(total));
-    for (_, doc_id, fields) in page {
-        items.push(Frame::BulkString(doc_id.clone()));
-        items.push(fields.clone());
-    }
-    Frame::Array(items.into())
 }
 
 /// Extract the numeric score from a fields array like ["__vec_score", "0.5"].
@@ -171,15 +174,16 @@ pub(super) fn extract_score_from_fields(fields: &Frame) -> f32 {
 #[derive(Debug)]
 pub struct FtSearchArgs {
     pub index_name: Bytes,
+    /// The `@field` after `KNN <k>`; `None` searches the default vector field.
+    pub field_name: Option<Bytes>,
     pub query_blob: Bytes,
     pub k: usize,
-    /// The KNN prefilter, resolved exactly as `--shards 1` resolves it
-    /// (`ft_search/dispatch.rs`): an explicit `FILTER` clause, else the inline
-    /// `<prefilter>=>[KNN …]` prefix, through the same parser.
+    /// The KNN prefilter, resolved by `parse_knn_filter` as at `--shards 1`.
     pub filter: Option<FilterExpr>,
-    /// `filter` came from an explicit `FILTER` clause, not the inline prefix.
-    /// The multi-shard handlers refuse that clause; the prefix is honoured.
-    pub filter_is_clause: bool,
+    /// `RANGE <threshold>`: keep distances up to it.
+    pub range: Option<f32>,
+    /// `SESSION <key>`: leave out, then record, what the session has seen.
+    pub session: Option<Bytes>,
     /// LIMIT offset and count. Default (no LIMIT): `0` / `usize::MAX`;
     /// `LIMIT 0 0` is count-only mode.
     pub offset: usize,
@@ -193,10 +197,10 @@ pub struct FtSearchArgs {
 /// if args are malformed, or if a prefilter was supplied and cannot be
 /// honoured as written: the ERR `--shards 1` answers (moon#648).
 ///
-/// moon#1238: the filter used to come from an explicit `FILTER` clause only.
-/// The inline prefix was never looked at, so `@lang:{fr}=>[KNN …]` scattered
-/// as an UNFILTERED KNN at `--shards > 1`, and an unparseable prefix answered
-/// rows instead of an error.
+/// Every clause that decides which documents are answered is carried in
+/// [`FtSearchArgs`]; one left out here is silently ignored at `--shards > 1`
+/// (moon#1238: the inline prefilter; moon#1239: `@field`, `LIMIT`, `RANGE`,
+/// `SESSION`).
 pub fn parse_ft_search_args(args: &[Frame]) -> Result<FtSearchArgs, Frame> {
     if args.len() < 2 {
         return Err(Frame::Error(Bytes::from_static(
@@ -214,7 +218,7 @@ pub fn parse_ft_search_args(args: &[Frame]) -> Result<FtSearchArgs, Frame> {
         None => return Err(Frame::Error(Bytes::from_static(b"ERR invalid query"))),
     };
 
-    let (k, _field_name, param_name) = match parse_knn_query(&query_str) {
+    let (k, field_name, param_name) = match parse_knn_query(&query_str) {
         Some(parsed) => parsed,
         None => {
             // moon#728: this is the entry point a text-shaped query reaches at
@@ -231,15 +235,8 @@ pub fn parse_ft_search_args(args: &[Frame]) -> Result<FtSearchArgs, Frame> {
         }
     };
 
-    // The `--shards 1` resolution, verbatim and in the same order (before the
-    // PARAMS lookup): the clause wins, an `Invalid` clause short-circuits
-    // instead of falling through to the prefix, and `Invalid` either way is
-    // the ERR, never an unfiltered search.
-    let clause = parse_filter_clause(args);
-    let filter_is_clause = !matches!(clause, FilterParse::Absent);
-    let filter = clause
-        .or_else(|| parse_inline_filter(&query_str))
-        .into_option()?;
+    // Judged before the PARAMS lookup, as at `--shards 1`.
+    let filter = parse_knn_filter(args, &query_str)?;
 
     let query_blob = match extract_param_blob(args, &param_name) {
         Some(blob) => blob,
@@ -253,10 +250,12 @@ pub fn parse_ft_search_args(args: &[Frame]) -> Result<FtSearchArgs, Frame> {
     let (offset, count) = parse_limit_clause(args);
     Ok(FtSearchArgs {
         index_name,
+        field_name,
         query_blob,
         k,
         filter,
-        filter_is_clause,
+        range: parse_range_clause(args),
+        session: parse_session_clause(args),
         offset,
         count,
     })
@@ -417,9 +416,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::parse_ft_search_args;
-    use crate::command::vector_search::ft_search::parse::{
-        ERR_INVALID_FILTER, parse_filter_clause, parse_inline_filter,
-    };
+    use crate::command::vector_search::ft_search::parse::{ERR_INVALID_FILTER, parse_knn_filter};
     use crate::protocol::Frame;
     use crate::vector::filter::FilterExpr;
 
@@ -466,19 +463,12 @@ mod tests {
         ];
         for (query, extra) in cases {
             let a = args(query, extra);
-            let one_shard = parse_filter_clause(&a)
-                .or_else(|| parse_inline_filter(query.as_bytes()))
-                .into_option();
+            let one_shard = parse_knn_filter(&a, query.as_bytes());
             match (one_shard, parse_ft_search_args(&a)) {
                 (Ok(want), Ok(got)) => {
                     assert_eq!(
                         format!("{:?}", got.filter),
                         format!("{want:?}"),
-                        "{query:?} {extra:?}"
-                    );
-                    assert_eq!(
-                        got.filter_is_clause,
-                        !extra.is_empty(),
                         "{query:?} {extra:?}"
                     );
                 }
@@ -490,11 +480,39 @@ mod tests {
         }
     }
 
+    /// moon#1239: a clause and a prefix are both conditions; an unreadable one
+    /// is the error whatever the other says.
+    #[test]
+    fn a_filter_clause_and_an_inline_prefix_are_combined() {
+        let both = args("@lang:{en}=>[KNN 5 @vec $q]", &["FILTER", "@lang:{fr}"]);
+        let got = parse_ft_search_args(&both).unwrap().filter;
+        assert!(matches!(got, Some(FilterExpr::And(..))), "{got:?}");
+        for (query, clause) in [
+            ("@year:[abc def]=>[KNN 5 @vec $q]", "@lang:{fr}"),
+            ("@lang:{fr}=>[KNN 5 @vec $q]", "@year:[abc def]"),
+        ] {
+            assert_eq!(
+                parse_ft_search_args(&args(query, &["FILTER", clause])).unwrap_err(),
+                Frame::Error(Bytes::from_static(ERR_INVALID_FILTER)),
+            );
+        }
+    }
+
+    /// moon#1239: what decides the answer reaches the scatter.
+    #[test]
+    fn every_clause_that_shapes_the_answer_is_carried() {
+        let extra = ["LIMIT", "2", "3", "RANGE", "1.5", "SESSION", "s:1"];
+        let got = parse_ft_search_args(&args("*=>[KNN 5 @alt $q]", &extra)).unwrap();
+        assert_eq!(got.field_name.as_deref(), Some(&b"alt"[..]));
+        assert_eq!((got.offset, got.count), (2, 3));
+        assert_eq!(got.range, Some(1.5));
+        assert_eq!(got.session.as_deref(), Some(&b"s:1"[..]));
+    }
+
     /// The reproduction's shape: the prefix is a filter, not decoration.
     #[test]
     fn an_inline_prefilter_is_parsed_and_an_unreadable_one_is_an_error() {
         let got = parse_ft_search_args(&args("@lang:{fr}=>[KNN 5 @vec $q]", &[])).unwrap();
-        assert!(!got.filter_is_clause);
         assert!(
             matches!(
                 &got.filter,
@@ -506,7 +524,7 @@ mod tests {
         assert_eq!(got.k, 5);
 
         let unfiltered = parse_ft_search_args(&args("*=>[KNN 5 @vec $q]", &[])).unwrap();
-        assert!(unfiltered.filter.is_none() && !unfiltered.filter_is_clause);
+        assert!(unfiltered.filter.is_none());
 
         let bad = parse_ft_search_args(&args("@year:[abc def]=>[KNN 5 @vec $q]", &[]));
         assert_eq!(

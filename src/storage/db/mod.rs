@@ -12,6 +12,8 @@ mod compact_write_access_tests;
 mod expiry_index;
 mod hash_ttl;
 mod incr;
+/// moon#1243: removals the search indexes still have to follow.
+mod index_journal;
 /// moon#1255: an expired in-flight spill record is retired when its key is
 /// answered absent or re-created. Test-only.
 #[cfg(test)]
@@ -44,6 +46,7 @@ mod ws1_tests;
 
 pub use cold_replay_gate::*;
 pub(crate) use incr::IncrOutcome;
+pub(crate) use index_journal::{arm_index_journal, index_journal_armed, take_recorded_here};
 pub(crate) use kv_ops::{ExpiredRemoval, KeyDeletion};
 pub use lazy_free::{
     LAZY_FREE_THRESHOLD, LAZY_FREE_TICK_BUDGET, lazy_free_pending_anywhere,
@@ -638,6 +641,9 @@ pub struct Database {
     /// of elements per shard tick (see `db/lazy_free.rs`). Their bytes stay
     /// in `used_memory` until the drain releases them.
     lazy_free: lazy_free::LazyFreeQueue,
+    /// moon#1243: hashes that left this table and deadlines that passed,
+    /// until the shard has taken them out of its search indexes.
+    index_journal: index_journal::IndexJournal,
 }
 
 /// Maximum `HashWithTtl` keys the hash-field sweep reaps in one tick
@@ -709,6 +715,7 @@ impl Database {
             expiry_index: std::collections::BTreeSet::new(),
             hash_expiry_index: std::collections::BTreeSet::new(),
             lazy_free: lazy_free::LazyFreeQueue::default(),
+            index_journal: Default::default(),
         }
     }
 
@@ -747,6 +754,7 @@ impl Database {
             expiry_index: std::collections::BTreeSet::new(),
             hash_expiry_index: std::collections::BTreeSet::new(),
             lazy_free: lazy_free::LazyFreeQueue::default(),
+            index_journal: Default::default(),
         }
     }
 
@@ -1178,6 +1186,7 @@ impl Database {
     /// Insert an index pair. Callers pass `ttl_ms != 0` only.
     #[inline]
     pub(crate) fn expiry_index_insert(&mut self, ttl_ms: u64, key: &[u8]) {
+        self.index_journal.note_deadline(ttl_ms);
         self.expiry_index.insert(expiry_index::ExpiryPair {
             ts: ttl_ms,
             key: CompactKey::from(key),

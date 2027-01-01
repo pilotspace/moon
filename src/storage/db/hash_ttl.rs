@@ -113,6 +113,7 @@ impl Database {
             // so the `!field_exists` and NX/XX/GT/LT-rejected paths, which
             // redis 8.6.1 leaves clean, stay clean.
             self.stamp_hash_field_mutation(key);
+            self.journal_removed_fields(key);
             return Ok(2);
         }
 
@@ -581,6 +582,7 @@ impl Database {
         // an absent field is a read.
         if matches!(result, Ok(Some(_))) {
             self.stamp_hash_field_mutation(key);
+            self.journal_removed_fields(key);
         }
         result
     }

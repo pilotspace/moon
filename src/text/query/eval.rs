@@ -149,6 +149,14 @@ fn eval_set_cow<'a>(
             max_excl,
         } => Cow::Owned(idx.numeric_range_bitmap(field, *min, *max, *min_excl, *max_excl)),
 
+        // Evaluated against live documents only, so a deleted one cannot resurface.
+        QueryNode::Not(child) => {
+            // Its text leaves only decide membership, so they are kept out of the scoring table.
+            let own = LeafTable::build(child, idx, None, None);
+            let excluded = eval_set_cow(child, idx, &own).into_owned();
+            Cow::Owned(idx.live_docs() - &excluded)
+        }
+
         QueryNode::And(children) => {
             // moon#690: a stop-word leaf is REMOVED from the conjunction, not intersected as
             // ∅ — `alpha the` means `alpha`, which is what RediSearch does. Intersecting it
@@ -272,6 +280,7 @@ fn collect_leaf_scorers<'a>(
         // MatchAll scores 0.0 by absence, like the other non-TEXT leaves (moon#693).
         QueryNode::Empty
         | QueryNode::MatchAll
+        | QueryNode::Not(_)
         | QueryNode::Tag { .. }
         | QueryNode::Numeric { .. } => {}
 
@@ -446,6 +455,7 @@ fn collect_highlight_terms_inner(node: &QueryNode, idx: &TextIndex, out: &mut Ve
         // MatchAll contributes no text term to highlight or to weight (moon#693).
         QueryNode::Empty
         | QueryNode::MatchAll
+        | QueryNode::Not(_)
         | QueryNode::Tag { .. }
         | QueryNode::Numeric { .. } => {}
         QueryNode::Term {
@@ -518,6 +528,7 @@ fn collect_df_terms_inner(node: &QueryNode, idx: &TextIndex, acc: &mut DfAcc) {
         // MatchAll contributes no text term to highlight or to weight (moon#693).
         QueryNode::Empty
         | QueryNode::MatchAll
+        | QueryNode::Not(_)
         | QueryNode::Tag { .. }
         | QueryNode::Numeric { .. } => {}
         QueryNode::Term {

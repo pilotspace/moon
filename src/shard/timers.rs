@@ -216,6 +216,9 @@ pub(crate) fn run_active_expiry(
     } else {
         crate::server::expire_adaptive::note_expire_backlog(false);
     }
+    // moon#1243: both roles. A replica does not reap, but its indexes follow
+    // the deadlines and the master's DELs all the same.
+    crate::shard::index_sync::run_tick();
     // Update RSS gauge on shard 0 only, once per second (not every 100ms tick).
     // Gated by a simple counter to reduce /proc/self/statm open/read/close churn.
     if shard_id == 0 {

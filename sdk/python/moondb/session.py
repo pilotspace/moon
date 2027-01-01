@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Union
 
+from ._resp import flat_search
 from .types import SearchResult, encode_vector
 
 if TYPE_CHECKING:
@@ -226,6 +227,7 @@ def _to_str(val: Any) -> str:
 
 def _parse_search_results(raw: Any) -> List[SearchResult]:
     """Parse FT.SEARCH response (same format as vector.py parser)."""
+    raw = flat_search(raw)
     if not isinstance(raw, list) or len(raw) < 1:
         return []
 

@@ -74,6 +74,7 @@ jobs:
           - dump_payload
           - acl_keyspec
           - ft_create_args
+          - ft_search_filter
           - canonical_i64_differential
           - parse_i64_bytes_differential
           - snapshot_cold_graves
@@ -165,6 +166,7 @@ jobs:
           - dump_payload
           - acl_keyspec
           - ft_create_args
+          - ft_search_filter
           - canonical_i64_differential
           - parse_i64_bytes_differential
           - snapshot_cold_graves

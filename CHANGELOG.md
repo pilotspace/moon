@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow. The LangGraph checkpointer still needs the JSON type.
+  - `FT.CREATE` accepts `SCORE 1.0` and `FLAT`. `FLAT` is served near-exact: see `docs/vector-search-guide.md`.
+  - `FT.CREATE` indexes the hashes that already exist, as RediSearch does, without blocking other commands; `FT.INFO` reports `indexing`. Before, only later writes were indexed until a restart, so re-creating an index lost every document from search.
+  - `FT.SEARCH` honours `RETURN` (with `AS`), `SORTBY`, `LIMIT`, `NOCONTENT`, `WITHSCORES` and `VECTOR_RANGE`. Filters read negation, alternatives, nesting and escaped tags.
+  - `FT.INFO` reports the key prefixes and every field as it was declared, in order, also after a restart.
+  - `MODULE LIST` names a `search` module, version 2.6.0, which these libraries look for.
+
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching
   redis 8.6.1 byte for byte: flags (`on`/`off`, `bcast`, `optin`,
   `caching-yes`, `optout`, `caching-no`, `noloop`, `broken_redirect`), the
@@ -53,6 +60,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Upgrade note:** an `appendonly.aof` that an earlier build opened over a loaded snapshot (the `--appendonly no` to `yes` switch) holds only the writes since the switch. It now boots without the snapshot's other keys, as redis would; move the AOF aside to boot from the snapshot instead.
 - **BEHAVIOUR CHANGE — `REPLICAOF host port` naming the node's current master is a no-op** (redis 7.2 parity). It answers `+OK Already connected to specified master` and restarts nothing, whether the link is connected, syncing or reconnecting; the host is compared case-insensitively and the port exactly. A different host string for the same master, or a repoint after `REPLICAOF NO ONE`, still starts a new replication task.
 - **The snapshot backup recipe in docs/production-guide.md copies the right files and fails loudly.** The sharded server has no `dump.rdb`, so the recipe now copies `shard-N/shard-N.rrdshard` (and `--dbfilename` does not name them). It waits for `BGSAVE` with a timeout instead of a fixed `sleep`, requires `rdb_last_bgsave_status:ok`, and exits non-zero when the save is refused, fails or times out, so cron reports it; before, a failed save was copied as if it were the new one. On both runtimes at `--shards` 4 it exits 0 with 4 files; with `BGSAVE` failing on a 1 MB tmpfs it prints "BGSAVE failed" and exits 1.
+- **BEHAVIOUR CHANGE — `FT.SEARCH` replies follow RediSearch more closely.**
+  - Without `RETURN`, a document comes with all its fields. A KNN that does not name its distance with `AS` still answers the key and `__vec_score`.
+  - A distance named with `AS` is RediSearch's: `1 - cos` for COSINE and IP. `__vec_score` keeps its earlier scale, twice that.
+  - Over RESP3, `FT.SEARCH` and `FT.INFO` answer maps. moondb (Python and Rust) reads both shapes.
+  - None of this applies to `FT.SEARCH` inside `MULTI` or Lua.
+
 - **CI: no workflow needs the self-hosted `moon-dev` runner any more.** The crash matrix, the default-runtime (monoio) suite and client-compat run on GitHub-hosted arm64, after every run since 2026-09-25 had expired waiting for a runner that no longer existed.
   - `scripts/ci-assert-uring.sh` fails the monoio job if the runner would silently put moon on the epoll fallback instead of io_uring.
   - The crash matrix steps now run with `pipefail`. Before, a failing `cargo test ... | tee` reported success.
@@ -775,6 +788,23 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   part of the stream twice (20,000 increments on both runtimes: counter 20,000,
   also after a restart).
 
+- **A filtered KNN no longer returns documents outside its filter.** Once an index had more than one compacted segment, the graph search of every segment after the first tested the wrong document ids: in a reproduction with 3,000 documents, 86 of 200 results were outside a numeric filter. An index partitioned by a user or tenant tag could answer another user's documents.
+- **Small `k` on a small index no longer misses a true neighbour**: at least 256 candidates are re-ranked with exact distances, not `4 * k`.
+
+- **A document leaves `FT.*` results the moment its key leaves the keyspace** (moon#1243). `DEL` and `UNLINK` reached only the vector index, so full-text, tag and numeric searches returned the deleted document until a restart. Expiry, eviction, an overwriting `SET`, `RENAME`, `MOVE`, `HDEL` of the last field, and any of these from a script reached neither index.
+  - Removals are now recorded where a hash leaves the table, not per command name, and applied before the next `FT.*` command on each shard it reaches. A key past its TTL is left out as soon as `GET` would miss it, whether or not a sweep has reaped it.
+  - A key that is deleted and re-created keeps nothing of its old document. A hash spilled to the cold tier stays searchable.
+  - The first `FT.*` command after a mass expiry pays for that cleanup.
+- **Changing some fields of an indexed hash no longer disturbs the others.** `HSET` of any field, declared or not, took the document out of full-text search for every `TEXT` field the command did not name, until those fields were written again or the server restarted.
+  - `HSET` of the vector alone also lost the `TAG`, `NUMERIC` and `TEXT` values that `<prefilter>=>[KNN …]` reads.
+  - A field removed by `HDEL`, `HGETDEL` or a field TTL now leaves the indexes. It stayed searchable, as text, tag, number and KNN prefilter.
+  - A vector written in a later command than the document's other fields, or written again after `HDEL`, is now found through a KNN prefilter on those fields.
+  - Not covered: `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` do not update the indexes.
+- **A KNN prefilter or `FILTER` on a vector field other than the index's first one matched the wrong documents.** It compared that field's vector numbers with the first field's. It now matches by document. A filter that few documents pass is slower on such a field, because the search widens until it has found them.
+- **KNN `FT.SEARCH` answers the same at every shard count** (moon#1239). At `--shards > 1` the scatter ignored `LIMIT`, searched the default vector field whatever `@field` named, ignored `RANGE` and `SESSION`, and folded a shard's error (unknown index, unknown field, wrong dimension) into an empty or partial page. All of them now answer the bytes `--shards 1` answers.
+  - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
+  - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
+  - Documents at exactly equal distance are ordered by key at `--shards > 1`, so `LIMIT` pages neither repeat nor skip one. `--shards 1` keeps insertion order for such ties.
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`

@@ -22,8 +22,11 @@
 //!   [field_count: u16]
 //!   Per field:
 //!     [field_name_len: u16] [field_name: bytes]
-//!     [dimension: u32] [metric: u8] [quantization: u8] [build_mode: u8] [reserved: 1B]
+//!     [dimension: u32] [metric: u8] [quantization: u8] [build_mode: u8] [flags: u8]
 //! ```
+//!
+//! `flags` bit 0: the field was declared `FLAT`. The byte was reserved (always
+//! 0, ignored on read) before, so older and newer servers read each other's files.
 //!
 //! ## Format v3 (W3-deep)
 //!
@@ -235,7 +238,7 @@ fn serialize_index_metas_versioned(pairs: &[(&IndexMeta, f32)], version: u8) -> 
             buf.push(f.metric as u8);
             buf.push(f.quantization as u8);
             buf.push(f.build_mode as u8);
-            buf.push(0); // reserved
+            buf.push(u8::from(f.flat));
         }
 
         // v3 extension: compaction_weight (4 bytes LE f32)
@@ -407,7 +410,7 @@ pub fn deserialize_index_metas_with_weights(data: &[u8]) -> io::Result<Vec<(Inde
                 let f_metric_u8 = read_u8(data, &mut cursor)?;
                 let f_quant_u8 = read_u8(data, &mut cursor)?;
                 let f_build_u8 = read_u8(data, &mut cursor)?;
-                cursor += 1; // reserved
+                let flat = read_u8(data, &mut cursor)? & 1 != 0;
 
                 let f_metric = decode_metric(f_metric_u8);
                 let f_quant = QuantizationConfig::from_u8(f_quant_u8);
@@ -421,6 +424,7 @@ pub fn deserialize_index_metas_with_weights(data: &[u8]) -> io::Result<Vec<(Inde
                     metric: f_metric,
                     quantization: f_quant,
                     build_mode: f_build,
+                    flat,
                 });
             }
             fields
@@ -433,6 +437,7 @@ pub fn deserialize_index_metas_with_weights(data: &[u8]) -> io::Result<Vec<(Inde
                 metric,
                 quantization,
                 build_mode,
+                flat: false,
             }]
         };
 
@@ -749,6 +754,7 @@ mod tests {
                 metric: DistanceMetric::L2,
                 quantization: QuantizationConfig::TurboQuant4,
                 build_mode: BuildMode::Light,
+                flat: false,
             }],
             schema_fields: Vec::new(),
             merge_mode: crate::vector::segment::compaction::MergeMode::GraphUnion,
@@ -1141,6 +1147,7 @@ mod tests {
                 metric: DistanceMetric::L2,
                 quantization: QuantizationConfig::TurboQuant4,
                 build_mode: BuildMode::Light,
+                flat: false,
             },
             VectorFieldMeta {
                 field_name: Bytes::from_static(b"body_vec"),
@@ -1149,6 +1156,7 @@ mod tests {
                 metric: DistanceMetric::Cosine,
                 quantization: QuantizationConfig::Sq8,
                 build_mode: BuildMode::Exact,
+                flat: true,
             },
             VectorFieldMeta {
                 field_name: Bytes::from_static(b"image_vec"),
@@ -1157,6 +1165,7 @@ mod tests {
                 metric: DistanceMetric::InnerProduct,
                 quantization: QuantizationConfig::TurboQuant2,
                 build_mode: BuildMode::Light,
+                flat: false,
             },
         ];
 
@@ -1164,6 +1173,8 @@ mod tests {
         let result = deserialize_index_metas(&data).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].vector_fields.len(), 3);
+        let flat: Vec<bool> = result[0].vector_fields.iter().map(|f| f.flat).collect();
+        assert_eq!(flat, [false, true, false]);
 
         // Field 0: title_vec
         assert_eq!(result[0].vector_fields[0].field_name, "title_vec");
