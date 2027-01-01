@@ -36,7 +36,18 @@ const QUERIES: [(&str, &str); 8] = [
     ("@body:{common words}=>[KNN 99 @vec $q]", "body"),
 ];
 
+const NO_AOF: [&str; 4] = ["--appendonly", "no", "--save", ""];
+const AOF: [&str; 4] = ["--appendonly", "yes", "--appendfsync", "always"];
+
 fn spawn(dir: &std::path::Path, shards: usize) -> (common::ServerGuard, common::Conn) {
+    spawn_with(dir, shards, &NO_AOF)
+}
+
+fn spawn_with(
+    dir: &std::path::Path,
+    shards: usize,
+    persistence: &[&str],
+) -> (common::ServerGuard, common::Conn) {
     std::fs::create_dir_all(dir).expect("create test dir");
     let bin = common::find_moon_binary();
     let (guard, port) = common::spawn_listening_guarded(|port| {
@@ -44,7 +55,7 @@ fn spawn(dir: &std::path::Path, shards: usize) -> (common::ServerGuard, common::
             .args(["--port", &port.to_string()])
             .args(["--dir", &dir.to_string_lossy()])
             .args(["--shards", &shards.to_string()])
-            .args(["--appendonly", "no", "--save", ""])
+            .args(persistence)
             .args(["--disk-free-min-pct", "0"])
             .stdout(common::server_stderr(dir))
             .stderr(common::server_stderr(dir))
@@ -375,5 +386,90 @@ fn a_prefilter_on_a_second_vector_field_matches_by_document() {
         drop(c);
         drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Newest modification time of a `.tpost` file under `dir`.
+fn newest_tpost(dir: &std::path::Path) -> Option<std::time::SystemTime> {
+    let entries = std::fs::read_dir(dir).ok()?.flatten();
+    entries
+        .filter_map(|e| {
+            let path = e.path();
+            if path.is_dir() {
+                newest_tpost(&path)
+            } else if path.extension().is_some_and(|x| x == "tpost") {
+                e.metadata().ok()?.modified().ok()
+            } else {
+                None
+            }
+        })
+        .max()
+}
+
+/// A crash keeps deleted values deleted. The saved postings of a document say
+/// which values they were built from, and the boot keeps them when the hash
+/// still has exactly those. After a partial write they named only the written
+/// fields, so a hash left with just those fields got its deleted ones back.
+///
+/// Red on `1d8eb0a2`.
+#[test]
+fn a_crash_does_not_bring_deleted_fields_back() {
+    for shards in [1, 4] {
+        let dir = common::unique_test_dir("ft-partial-crash");
+        let (mut guard, mut c) = spawn_with(&dir, shards, &AOF);
+        create_index(&mut c);
+        // One hash tag: every key is in the same shard's file.
+        let keys = ["d:{a}hdel", "d:{a}del", "d:{a}empty", "d:{a}kept"];
+        for key in keys {
+            let mut set = vec!["HSET", key, "body", "common words", "title", "hello"];
+            set.extend(["tag", "t", "n", "7", "vec", VEC]);
+            assert!(c.send(&set).starts_with(':'));
+        }
+        for key in ["d:{a}hdel", "d:{a}del", "d:{a}kept"] {
+            assert!(c.send(&["HSET", key, "tag", "t"]).starts_with(':'));
+        }
+        assert!(c.send(&["HDEL", "d:{a}empty", "tag"]).starts_with(":1"));
+
+        // Saved from here on, and one more write makes sure it is.
+        let written = std::time::SystemTime::now();
+        assert!(c.send(&["HSET", "d:{a}x", "tag", "other"]).starts_with(':'));
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        while newest_tpost(&dir).is_none_or(|t| t <= written) {
+            assert!(std::time::Instant::now() < give_up, "no .tpost written");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // The next save is at least a second away.
+        let r = c.pipeline(&[
+            &["HDEL", "d:{a}hdel", "body", "title", "n", "vec"],
+            &["DEL", "d:{a}del", "d:{a}empty"],
+            &["HSET", "d:{a}del", "tag", "t"],
+            &["HSET", "d:{a}empty", "tag", ""],
+        ]);
+        assert_eq!(r, ":4\r\n:2\r\n:1\r\n:1\r\n");
+        guard.kill_now();
+        drop(c);
+
+        let (_guard, mut c) = spawn_with(&dir, shards, &AOF);
+        let give_up = std::time::Instant::now() + Duration::from_secs(20);
+        // Each shard loads on its own, so ask what reaches them all.
+        while c
+            .send(&["FT.SEARCH", "idx", "@title:hello"])
+            .starts_with("-LOADING")
+        {
+            assert!(std::time::Instant::now() < give_up, "still loading");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The saved postings may answer before the boot has checked them.
+        let gone = ["body", "title", "n", "vec"];
+        while hits(&mut c, "@title:hello") != ["d:{a}kept"] && std::time::Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ctx = format!("shards={shards}");
+        assert_found(&mut c, "d:{a}hdel", &gone, &format!("{ctx} HDEL"));
+        assert_found(&mut c, "d:{a}del", &gone, &format!("{ctx} DEL, HSET"));
+        let all = ["body", "title", "tag", "n", "vec"];
+        assert_found(&mut c, "d:{a}empty", &all, &format!("{ctx} emptied"));
+        assert_found(&mut c, "d:{a}kept", &[], &format!("{ctx} kept"));
     }
 }
