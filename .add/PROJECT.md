@@ -7,7 +7,7 @@
 > that is the re-entrant arrow from the engine down to the foundation.
 
 slug: moon · stage: production · updated: 2026-06-17 · foundation-version: 7
-goal: a Redis-compatible server whose thread-per-core architecture measurably out-scales Redis on multi-core hardware — without sacrificing protocol compatibility or durability semantics
+goal: the self-hosted memory database for AI agents — one binary that popular agent libraries use unchanged, and that never loses a confirmed write or returns deleted data
 
 ---
 
@@ -45,6 +45,7 @@ goal: a Redis-compatible server whose thread-per-core architecture measurably ou
 ## Key Decisions (append-only)
 | date | decision | why | outcome |
 |------|----------|-----|---------|
+| 2027-01-01 | new v1.0 goal: self-hosted memory database for AI agents; clustering, GPU search, cross-shard speed work, MQ and workspaces paused until v1.0 (data-loss and security fixes continue everywhere) | one process already serves KV, vector, text and graph durably, but stock RedisVL, LangChain, LangGraph and Mem0 all fail during setup on `1f42e0f` (0 of 7 checks; Redis 8.12.2 passes 7) | replaces "measurably out-scales Redis"; done tests are PRODUCTION-CONTRACT.md section J |
 | 2026-06-23 | fold all → foundation-version 7 (SDD 1 · TDD 1 · ADD 2) | consolidate captured OBSERVE lessons into the versioned foundation | 4 lessons open→folded; +4 routed bullets; 6→7 |
 | pre-ADD | thread-per-core, monoio/io_uring default on Linux | syscall/wakeup cost dominates at high QPS | shipped v0.3.0 |
 | pre-ADD | per-shard WAL, no global append lock | Redis single-AOF serializes at depth | AOF advantage grows with pipeline depth |
