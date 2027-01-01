@@ -36,7 +36,9 @@ use crate::vector::turbo_quant::sq8::{SQ8_PARAMS_BYTES, decode_sq8, sq8_params};
 ///
 /// When the same `key_hash` appears in more than one segment (e.g., after a
 /// re-insert), the entry with the **highest `insert_lsn`** is kept and all
-/// others are dropped. Tombstoned entries (`delete_lsn != 0`) are skipped.
+/// others are dropped. Tombstoned entries are skipped, whether the tombstone is
+/// in the row (`delete_lsn != 0`) or in the segment's key set; of the copies of
+/// one key, all but the live one have it.
 ///
 /// # Memory ceiling
 ///
@@ -141,10 +143,17 @@ fn merge_graph_union(
         let tq_buf = seg.vectors_tq().as_slice();
         let headers = seg.mvcc_headers();
         let seg_raw = seg.raw_f16();
+        // A delete or a re-write after the segment was sealed is only in this
+        // set, not in the headers. Such a row must not reach the dedup below:
+        // LSNs restart at boot, so the dead copy of a key written before it
+        // can carry a higher `insert_lsn` than the live one. It would win, and
+        // the install, replaying the tombstone, would then drop the key.
+        let dead: std::collections::HashSet<u64> =
+            seg.tombstoned_key_hashes().into_iter().collect();
 
         for hdr in headers {
             // Skip tombstoned entries.
-            if hdr.delete_lsn != 0 {
+            if hdr.delete_lsn != 0 || dead.contains(&hdr.key_hash) {
                 continue;
             }
 

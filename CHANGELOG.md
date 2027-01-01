@@ -500,6 +500,18 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
   - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
   - Documents at exactly equal distance are ordered by key at `--shards > 1`, so `LIMIT` pages neither repeat nor skip one. `--shards 1` keeps insertion order for such ties.
+- **Vector search could lose documents for good after a restart.** Write
+  numbers start again at boot, and a merge of vector segments kept the copy of a
+  document with the higher number. A document re-written after the restart could
+  therefore lose to its own old copy, which was then dropped as deleted, and KNN
+  did not find it again until the next restart or re-write. A merge now skips
+  copies that are already deleted.
+
+- **The first KNN search after a segment grew could miss documents.** The
+  bitmap of visited graph nodes is reused between searches, and growing it kept
+  the marks of the search before, so the next search skipped those nodes. In the
+  new test it missed 40 of 240 documents. The search after that was right.
+
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`
