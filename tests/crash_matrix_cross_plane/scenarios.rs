@@ -1084,17 +1084,15 @@ pub fn concurrent_burst_no_corruption(cfg: &Config) {
         // that would mean the crash corrupted a plane's on-disk structures
         // badly enough that even a fresh boot can't parse them, which is
         // the actual invariant this scenario exists to check.
+        let graph_reply = c2.cmd_s(&[
+            "GRAPH.QUERY",
+            &graph_name(&tag),
+            "MATCH (n:BurstN) RETURN count(n)",
+        ]);
         assert!(
-            !is_unexpected_plane_error(
-                &c2.cmd_s(&[
-                    "GRAPH.QUERY",
-                    &graph_name(&tag),
-                    "MATCH (n:BurstN) RETURN count(n)"
-                ]),
-                &["ERR graph not found"],
-            ),
+            !is_unexpected_plane_error(&graph_reply, &["ERR graph not found"]),
             "cell {}: graph plane must not error (beyond ordinary \
-             not-found) after a mid-burst kill",
+             not-found) after a mid-burst kill (got {graph_reply:?})",
             cfg.label
         );
         // `FT.SEARCH ... "*" LIMIT 0 1` is not valid syntax for this engine
@@ -1112,9 +1110,10 @@ pub fn concurrent_burst_no_corruption(cfg: &Config) {
         // error this engine emits is a short, fixed, exact literal (never a
         // longer message with a variable/diagnostic suffix), so exact
         // equality is strictly correct here and closes that door.
+        let vec_reply = c2.cmd_s(&["FT.INFO", &vec_index_name(&tag)]);
         assert!(
             !is_unexpected_plane_error(
-                &c2.cmd_s(&["FT.INFO", &vec_index_name(&tag)]),
+                &vec_reply,
                 &[
                     "ERR unknown index",
                     "Unknown Index name",
@@ -1122,7 +1121,7 @@ pub fn concurrent_burst_no_corruption(cfg: &Config) {
                 ],
             ),
             "cell {}: vector plane must not error (beyond ordinary \
-             not-found) after a mid-burst kill",
+             not-found) after a mid-burst kill (got {vec_reply:?})",
             cfg.label
         );
         // XLEN on a never-durable queue replies Int(0), so no benign

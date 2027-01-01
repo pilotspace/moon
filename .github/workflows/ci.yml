@@ -723,8 +723,10 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.14'
-      - name: Install redis-py (the version the acceptance suite was recorded on)
-        run: python3 -m pip install redis==6.4.0
+      # redis-py at the version the acceptance suite was recorded on; PyYAML
+      # reads the differ's manifest. moon-dev had both from its distro.
+      - name: Install redis-py and PyYAML
+        run: python3 -m pip install redis==6.4.0 PyYAML==6.0.3
       - name: Build moon (default runtime — monoio, the one clients hit)
         run: cargo build --release
         timeout-minutes: 30
