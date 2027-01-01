@@ -163,6 +163,24 @@ mod text_index_impl {
             }
         }
 
+        /// Give `to` the terms `from` carries in every field `keep` accepts.
+        pub fn carry_over(&mut self, from: u32, to: u32, keep: impl Fn(&[u8]) -> bool) {
+            for (field, field_idx) in &mut self.indexes {
+                if !keep(field) {
+                    continue;
+                }
+                let Some(carried) = field_idx.docs.get(&from).cloned() else {
+                    continue;
+                };
+                for term in &carried {
+                    if let Some(bitmap) = field_idx.terms.get_mut(term) {
+                        bitmap.insert(to);
+                    }
+                }
+                field_idx.docs.insert(to, carried);
+            }
+        }
+
         /// Drop `doc` from one field, retiring any term it was the last to
         /// carry.
         fn retire_doc(field_idx: &mut FieldIndex, doc: u32) {

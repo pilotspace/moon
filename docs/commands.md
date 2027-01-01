@@ -207,4 +207,4 @@ FT.NAVIGATE idx "*=>[KNN 5 @vec $q]" PARAMS 2 q <vec> HOPS 2 DECAY 0.1
 ## Known limitations
 
 - `GETRANGE` / `SETRANGE` are not yet implemented.
-- `HDEL` of a vector field on an index with multiple vector fields tombstones the whole document, not just that field; `TEXT`/`TAG`/`NUMERIC` field removal via `HDEL` is not yet re-indexed. See the [vector search guide](vector-search-guide.md#flushall--flushdb--hdel).
+- `HDEL` of a vector field on an index with multiple vector fields tombstones the whole document, not just that field. A removed `TEXT`/`TAG`/`NUMERIC` field leaves the index; the document's other fields stay. See the [vector search guide](vector-search-guide.md#flushall--flushdb--hdel).

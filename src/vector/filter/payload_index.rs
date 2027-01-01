@@ -84,7 +84,7 @@ fn payload_text_flag(v: Option<&str>) -> bool {
 /// `SmallVec<[_; 1]>` because the overwhelmingly common case is a document
 /// holding exactly one value per field; a multi-value tag field stays correct,
 /// it just spills to the heap.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DocFieldValues {
     tags: smallvec::SmallVec<[Bytes; 1]>,
     numerics: smallvec::SmallVec<[OrderedFloat<f64>; 1]>,
@@ -397,6 +397,52 @@ impl PayloadIndex {
 
         #[cfg(feature = "text-index")]
         self.text_indexes.remove_field(field, internal_id);
+    }
+
+    /// Give document version `to` the values version `from` holds in every
+    /// field except those `rewritten` names.
+    ///
+    /// An `HSET` that replaces a document's vector gives it a new id; the
+    /// fields that command did not name still describe the document. `from`
+    /// keeps its values: older snapshots still read it. Call before `to`'s own
+    /// fields are inserted.
+    pub fn carry_over(&mut self, from: u32, to: u32, rewritten: impl Fn(&[u8]) -> bool) {
+        let keep = |field: &[u8]| {
+            // Geo values live under `{field}__lat` / `{field}__lon`.
+            let base = field
+                .strip_suffix(GEO_LAT_SUFFIX)
+                .or_else(|| field.strip_suffix(GEO_LON_SUFFIX));
+            !rewritten(field) && !base.is_some_and(&rewritten)
+        };
+        let fields: Vec<(Bytes, DocFieldValues)> = match self.doc_values.get(&from) {
+            Some(doc) => doc
+                .iter()
+                .filter(|(f, _)| keep(f))
+                .map(|(f, v)| (f.clone(), v.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        for (field, values) in &fields {
+            for tag in &values.tags {
+                if let Some(bm) = self.tag_indexes.get_mut(field).and_then(|t| t.get_mut(tag)) {
+                    bm.insert(to);
+                }
+            }
+            for n in &values.numerics {
+                if let Some(bm) = self
+                    .numeric_indexes
+                    .get_mut(field)
+                    .and_then(|t| t.get_mut(n))
+                {
+                    bm.insert(to);
+                }
+            }
+        }
+        if !fields.is_empty() {
+            self.doc_values.entry(to).or_default().extend(fields);
+        }
+        #[cfg(feature = "text-index")]
+        self.text_indexes.carry_over(from, to, keep);
     }
 
     /// Retire `internal_id` from every field it was written to (vector deletion).

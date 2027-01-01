@@ -3401,43 +3401,54 @@ pub fn auto_flush_indexes(
 /// keyed on one of them always agrees with the hash state (fields that were
 /// already absent tombstone a mapping that should not exist anyway).
 ///
-/// Known limitations (documented follow-ups): a multi-vector-field index
-/// tombstones the WHOLE document when any of its vector fields is removed
-/// (a later HSET re-indexes the remainder), and TEXT/TAG/NUMERIC field
-/// removal is not yet re-indexed.
+/// The removed fields also leave the TEXT/TAG/NUMERIC planes and the KNN
+/// prefilter values; the rest of the document stays.
+///
+/// Known limitation: a multi-vector-field index tombstones the WHOLE document
+/// when any of its vector fields is removed (a later HSET re-indexes the
+/// remainder).
 ///
 /// WS5a round 4 (adversarial review, bonus fix — same bug class as
 /// `auto_delete_documents`): db-scoped via `find_matching_index_names_for_db`
 /// so an HDEL issued in db N cannot tombstone a foreign db's vector field.
-pub fn auto_hdel_vectors(
+pub fn auto_hdel_fields(
     vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
     args: &[crate::protocol::Frame],
     db_index: u8,
 ) {
-    let Some(key) = args
-        .first()
-        .and_then(crate::server::connection::extract_bytes)
-    else {
+    if vector_store.is_empty() && text_store.index_count() == 0 {
+        return;
+    }
+    let mut names = args
+        .iter()
+        .filter_map(crate::server::connection::extract_bytes);
+    let Some(key) = names.next() else {
         return;
     };
+    let fields: smallvec::SmallVec<[bytes::Bytes; 4]> = names.collect();
+    text_store.remove_fields_for_db(key.as_ref(), &fields, db_index);
+
+    let key_hash = xxhash_rust::xxh64::xxh64(key.as_ref(), 0);
     let matching = vector_store.find_matching_index_names_for_db(key.as_ref(), db_index);
     for idx_name in matching {
-        let Some(idx) = vector_store.get_index(&idx_name) else {
+        let Some(idx) = vector_store.get_index_mut(&idx_name) else {
             continue;
         };
-        let removed_vector_field = args[1..]
-            .iter()
-            .filter_map(crate::server::connection::extract_bytes)
-            .any(|field| {
-                idx.meta.source_field.as_ref() == field.as_ref()
-                    || idx
-                        .meta
-                        .vector_fields
-                        .iter()
-                        .any(|vf| vf.field_name.as_ref() == field.as_ref())
-            });
+        let removed_vector_field = fields.iter().any(|field| {
+            idx.meta.source_field.as_ref() == field.as_ref()
+                || idx
+                    .meta
+                    .vector_fields
+                    .iter()
+                    .any(|vf| vf.field_name.as_ref() == field.as_ref())
+        });
         if removed_vector_field {
             vector_store.mark_deleted_for_key_in_index(&idx_name, key.as_ref());
+        } else if let Some(&global_id) = idx.key_hash_to_global_id.get(&key_hash) {
+            for field in &fields {
+                idx.payload_index.remove_field(field, global_id);
+            }
         }
     }
 }
@@ -3485,6 +3496,30 @@ pub fn auto_index_hset_recover(
         db_index,
         text_unchanged,
         false,
+        true,
+    )
+}
+
+/// [`auto_index_hset_public`] for a caller whose `args` are the key's WHOLE
+/// value, not the fields one `HSET` named: nothing of the document indexed
+/// before is kept.
+pub(crate) fn auto_index_whole_hash(
+    vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
+    key: &[u8],
+    args: &[crate::protocol::Frame],
+    db_index: u8,
+) -> smallvec::SmallVec<[(bytes::Bytes, u64); 4]> {
+    auto_index_hset_inner(
+        vector_store,
+        text_store,
+        key,
+        args,
+        0,
+        db_index,
+        &[],
+        true,
+        true,
     )
 }
 
@@ -3505,9 +3540,13 @@ fn auto_index_hset(
         db_index,
         &[],
         true,
+        false,
     )
 }
 
+/// `whole`: `args` carry every field the hash has, so a field they do not name
+/// is gone. Otherwise (`HSET`) it is unchanged and stays indexed.
+#[allow(clippy::too_many_arguments)]
 fn auto_index_hset_inner(
     vector_store: &mut VectorStore,
     text_store: &mut crate::text::store::TextStore,
@@ -3517,6 +3556,7 @@ fn auto_index_hset_inner(
     db_index: u8,
     text_unchanged: &[bytes::Bytes],
     live: bool,
+    whole: bool,
 ) -> smallvec::SmallVec<[(bytes::Bytes, u64); 4]> {
     let mut inserted: smallvec::SmallVec<[(bytes::Bytes, u64); 4]> = smallvec::SmallVec::new();
     let matching_names = vector_store.find_matching_index_names_for_db(key, db_index);
@@ -3588,6 +3628,7 @@ fn auto_index_hset_inner(
                     key_hash,
                     insert_lsn,
                     txn_id,
+                    whole,
                     &mut analysis,
                 );
             } else {
@@ -3648,6 +3689,9 @@ fn auto_index_hset_inner(
     for idx_name in text_matching {
         if let Some(idx) = text_store.get_index_mut(&idx_name) {
             let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+            if whole {
+                idx.remove_document(key_hash);
+            }
             let doc_id = idx.index_document_with_lsn_shared(
                 key_hash,
                 key,
@@ -3727,6 +3771,7 @@ fn handle_vector_insert(
     key_hash: u64,
     insert_lsn: u64,
     txn_id: u64,
+    whole: bool,
     analysis: &mut crate::text::analyzer::AnalysisCache,
 ) {
     let blob = match find_vector_blob(args, source_field, dim) {
@@ -3790,7 +3835,16 @@ fn handle_vector_insert(
 
     // Record key_hash → global_id mapping for future metadata-only updates.
     // Bucket-scoped COW, mirroring key_hash_to_key (QP-1 + RSS/CPU wave 4).
-    idx.key_hash_to_global_id.insert(key_hash, global_id);
+    let previous = idx.key_hash_to_global_id.insert(key_hash, global_id);
+    // The fields this HSET does not name still hold for the document; KNN
+    // prefilters look them up under the new id.
+    if let Some(old_gid) = previous.filter(|&old| !whole && old != global_id) {
+        idx.payload_index.carry_over(old_gid, global_id, |field| {
+            args[1..].chunks_exact(2).any(|pair| {
+                matches!(&pair[0], crate::protocol::Frame::BulkString(f) if f.as_ref() == field)
+            })
+        });
+    }
     // B2 (durability): mirror the same key_hash into the checksum map so the
     // two maps never drift — the B3 dedup rescan compares this checksum
     // against a freshly-hashed current value to decide unchanged-vs-changed.

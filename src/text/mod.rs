@@ -620,6 +620,53 @@ mod tests {
             assert_eq!(idx.field_postings[1].term_count(), 0);
         }
 
+        /// An upsert leaves the index as if the document had been written
+        /// whole: BM25 reads these statistics, so a drift moves every score.
+        #[test]
+        fn test_partial_upsert_keeps_other_fields_and_stats() {
+            let hash = |k: &str| xxhash_rust::xxh64::xxh64(k.as_bytes(), 0);
+            let build = |writes: &[&[(&str, &str)]]| {
+                let mut idx = make_title_body_index();
+                for w in writes {
+                    idx.index_document(hash("k"), b"k", &hset_args(w));
+                }
+                let doc = idx.key_hash_to_doc_id[&hash("k")];
+                let stats: Vec<_> = idx
+                    .field_stats
+                    .iter()
+                    .map(|s| (s.num_docs, s.total_field_length))
+                    .collect();
+                let lens: Vec<_> = (0..2).map(|f| idx.doc_field_lengths.get(doc, f)).collect();
+                (stats, lens)
+            };
+            let whole = build(&[&[("title", "green apple"), ("body", "one two three")]]);
+            for writes in [
+                // Undeclared field, then one field at a time.
+                &[
+                    &[("title", "green apple"), ("body", "one two three")][..],
+                    &[("x", "1")],
+                ][..],
+                &[&[("title", "green apple")], &[("body", "one two three")]],
+                &[
+                    &[("title", "old"), ("body", "one two three")],
+                    &[("title", "green apple")],
+                ],
+                // Emptied (`HDEL`), then written again.
+                &[
+                    &[("title", "green apple"), ("body", "one two three")],
+                    &[("body", "")],
+                    &[("body", "one two three")],
+                ],
+            ] {
+                assert_eq!(build(writes), whole, "{writes:?}");
+            }
+            let emptied = build(&[
+                &[("title", "green apple"), ("body", "one two three")],
+                &[("body", "")],
+            ]);
+            assert_eq!(emptied.0[1], (0, 0), "an emptied field counts for nothing");
+        }
+
         #[test]
         fn test_text_index_multiple_documents() {
             let mut idx = make_title_body_index();

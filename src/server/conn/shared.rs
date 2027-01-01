@@ -892,11 +892,12 @@ pub(crate) fn execute_transaction_sharded(
             }
         }
 
-        // R4: HDEL of an indexed vector field tombstones it.
+        // R4: HDEL of an indexed field takes it out of the indexes.
         if !matches!(response, Frame::Error(_)) && cmd.eq_ignore_ascii_case(b"HDEL") {
             crate::shard::slice::with_shard(|s| {
-                crate::shard::spsc_handler::auto_hdel_vectors(
+                crate::shard::spsc_handler::auto_hdel_fields(
                     &mut s.vector_store,
+                    &mut s.text_store,
                     cmd_args,
                     selected as u8,
                 );

@@ -2904,8 +2904,9 @@ async fn handle_connection_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                                 && cmd.eq_ignore_ascii_case(b"HDEL")
                             {
                                 crate::shard::slice::with_shard(|s| {
-                                    crate::shard::spsc_handler::auto_hdel_vectors(
+                                    crate::shard::spsc_handler::auto_hdel_fields(
                                         &mut s.vector_store,
+                                        &mut s.text_store,
                                         cmd_args,
                                         conn.selected_db as u8,
                                     );

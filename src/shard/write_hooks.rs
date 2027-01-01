@@ -40,7 +40,8 @@
 //!   record the delete in the recovery ledger text-only indexes read) and
 //!   [`auto_drop_mq_streams`] (tombstone durable queues so WAL replay does not
 //!   resurrect them, task #46).
-//! - `HDEL` → [`auto_hdel_vectors`]: a removed vector field tombstones it.
+//! - `HDEL` → [`auto_hdel_fields`]: the removed fields leave the indexes; a
+//!   removed vector field tombstones the vector.
 //! - `FLUSHDB`/`FLUSHALL` → [`auto_flush_indexes`] (index contents; the
 //!   `FT.CREATE` definitions survive) and [`auto_drop_mq_streams_on_flush`].
 //! - `RESTORE` → [`reindex_key_from_keyspace`] (moon#1285): the command
@@ -55,7 +56,7 @@
 //! [`index_sync::after_local_write`]: crate::shard::index_sync::after_local_write
 //! [`auto_index_hset_public`]: crate::shard::spsc_handler::auto_index_hset_public
 //! [`auto_delete_documents`]: crate::shard::spsc_handler::auto_delete_documents
-//! [`auto_hdel_vectors`]: crate::shard::spsc_handler::auto_hdel_vectors
+//! [`auto_hdel_fields`]: crate::shard::spsc_handler::auto_hdel_fields
 //! [`auto_flush_indexes`]: crate::shard::spsc_handler::auto_flush_indexes
 //! [`auto_drop_mq_streams`]: crate::shard::mq_exec::auto_drop_mq_streams
 //! [`auto_drop_mq_streams_on_flush`]: crate::shard::mq_exec::auto_drop_mq_streams_on_flush
@@ -153,7 +154,12 @@ pub(crate) fn run_post_write_hooks(
             crate::shard::mq_exec::auto_drop_mq_streams(s, args, db_index);
         }
         HookKind::Hdel => {
-            crate::shard::spsc_handler::auto_hdel_vectors(&mut s.vector_store, args, db_tag);
+            crate::shard::spsc_handler::auto_hdel_fields(
+                &mut s.vector_store,
+                &mut s.text_store,
+                args,
+                db_tag,
+            );
         }
         HookKind::FlushDb | HookKind::FlushAll => {
             crate::shard::spsc_handler::auto_flush_indexes(
@@ -230,7 +236,7 @@ pub(crate) fn reindex_key_from_keyspace(
             vector_store.mark_deleted_for_key_in_index(name, key);
         }
     }
-    let _ = crate::shard::spsc_handler::auto_index_hset_public(
+    let _ = crate::shard::spsc_handler::auto_index_whole_hash(
         vector_store,
         text_store,
         key,

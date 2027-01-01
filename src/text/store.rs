@@ -604,6 +604,17 @@ impl TextIndex {
         h.digest()
     }
 
+    /// Whether the schema declares any of `fields`.
+    fn declares_any(&self, fields: &[Bytes]) -> bool {
+        let named = |name: &Bytes| fields.iter().any(|f| f.eq_ignore_ascii_case(name));
+        let text = self.text_fields.iter().any(|f| named(&f.field_name));
+        #[cfg(feature = "text-index")]
+        let text = text
+            || self.tag_fields.iter().any(|f| named(&f.field_name))
+            || self.numeric_fields.iter().any(|f| named(&f.field_name));
+        text
+    }
+
     /// The per-document validity stamp: xxh64 over the values of every
     /// schema field (TEXT, then TAG, then NUMERIC, in schema order) present
     /// in `args`, with an explicit absent marker per missing field.
@@ -921,9 +932,12 @@ impl TextIndex {
 
     /// Index a document from HSET args.
     ///
-    /// Handles upsert correctly: if the key_hash already exists, the old
-    /// document's field lengths are subtracted from field_stats before
-    /// re-indexing (prevents avgdl drift per Pitfall 2).
+    /// On an already indexed key this replaces the fields `args` names and
+    /// keeps every other, as `HSET` does to the hash (and as
+    /// `tag_index_document` / `numeric_index_document` do). Replaced fields'
+    /// lengths are subtracted from field_stats first (prevents avgdl drift per
+    /// Pitfall 2). A caller holding the WHOLE new value removes the document
+    /// first.
     ///
     /// # Arguments
     /// * `key_hash` - xxh64 hash of the Redis key
@@ -953,7 +967,9 @@ impl TextIndex {
             // Upsert: reuse existing doc_id
             // Remove old postings and adjust stats
             for field_idx in 0..self.text_fields.len() {
-                if self.text_fields[field_idx].noindex {
+                if self.text_fields[field_idx].noindex
+                    || find_field_bytes(args, &self.text_fields[field_idx].field_name).is_none()
+                {
                     continue;
                 }
                 // Remove old postings for this doc
@@ -984,6 +1000,11 @@ impl TextIndex {
         let field_count = self.text_fields.len();
         let mut field_lengths: smallvec::SmallVec<[u32; 8]> =
             smallvec::smallvec![0u32; field_count];
+        if is_upsert {
+            for (field_idx, len) in field_lengths.iter_mut().enumerate() {
+                *len = self.doc_field_lengths.get(doc_id, field_idx);
+            }
+        }
 
         // Index each TEXT field
         for field_idx in 0..field_count {
@@ -996,6 +1017,12 @@ impl TextIndex {
             let Some(value_bytes) = find_field_bytes(args, field_name) else {
                 continue;
             };
+            // What the field counted for before; a value skipped below is empty.
+            let old_len = std::mem::take(&mut field_lengths[field_idx]);
+            if old_len > 0 {
+                let stats = &mut self.field_stats[field_idx];
+                stats.num_docs = stats.num_docs.saturating_sub(1);
+            }
 
             // Tokenize through the shared analysis (non-UTF8 values skip, as before).
             #[cfg(feature = "text-index")]
@@ -1038,7 +1065,7 @@ impl TextIndex {
             }
 
             // Update field stats
-            if !is_upsert {
+            if token_count > 0 {
                 self.field_stats[field_idx].num_docs += 1;
             }
             self.field_stats[field_idx].total_field_length += token_count as u64;
@@ -2053,6 +2080,15 @@ impl TextIndex {
             + numeric
     }
 
+    /// [`Self::remove_doc_by_doc_id`] by key hash; `false` if not indexed.
+    pub fn remove_document(&mut self, key_hash: u64) -> bool {
+        let Some(&doc_id) = self.key_hash_to_doc_id.get(&key_hash) else {
+            return false;
+        };
+        self.remove_doc_by_doc_id(doc_id);
+        true
+    }
+
     /// Hard-delete a document identified by `doc_id` from all inverted indexes.
     ///
     /// Removes:
@@ -2540,12 +2576,48 @@ impl TextStore {
             let Some(index) = self.indexes.get_mut(&name) else {
                 continue;
             };
-            if let Some(&doc_id) = index.key_hash_to_doc_id.get(&key_hash) {
-                index.remove_doc_by_doc_id(doc_id);
-                removed = true;
-            }
+            removed |= index.remove_document(key_hash);
         }
         if removed {
+            self.bump_version();
+        }
+    }
+
+    /// Take `fields` of `key` out of every index of database `db_index`, and
+    /// keep the rest of its document (`HDEL`). Same cost as writing them.
+    pub fn remove_fields_for_db(&mut self, key: &[u8], fields: &[Bytes], db_index: u8) {
+        use crate::protocol::Frame;
+        if self.indexes.is_empty() || fields.is_empty() {
+            return;
+        }
+        // An empty value is no terms, no tags and no number: writing it is
+        // the removal, through the accounting the write path already has.
+        let mut args: Vec<Frame> = Vec::with_capacity(fields.len() * 2);
+        for field in fields {
+            args.push(Frame::BulkString(field.clone()));
+            args.push(Frame::BulkString(Bytes::new()));
+        }
+        let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+        let mut changed = false;
+        for name in self.find_matching_index_names_for_db(key, db_index) {
+            let Some(index) = self.indexes.get_mut(&name) else {
+                continue;
+            };
+            if !index.key_hash_to_doc_id.contains_key(&key_hash) || !index.declares_any(fields) {
+                continue;
+            }
+            index.index_document(key_hash, key, &args);
+            #[cfg(feature = "text-index")]
+            {
+                index.tag_index_document(key_hash, key, &args);
+                index.numeric_index_document(key_hash, key, &args);
+            }
+            // Not the stamp of the whole hash, so a boot re-derives the
+            // document (`content_checksum`).
+            index.record_content_checksum(key_hash, &args);
+            changed = true;
+        }
+        if changed {
             self.bump_version();
         }
     }

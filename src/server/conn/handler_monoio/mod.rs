@@ -3753,10 +3753,11 @@ async fn handle_connection_body<
                             }
                         }
 
-                        // R4: HDEL of an indexed vector field tombstones it.
+                        // R4: HDEL of an indexed field takes it out of the indexes.
                         if !is_error && cmd.eq_ignore_ascii_case(b"HDEL") {
-                            crate::shard::spsc_handler::auto_hdel_vectors(
+                            crate::shard::spsc_handler::auto_hdel_fields(
                                 &mut s.vector_store,
+                                &mut s.text_store,
                                 cmd_args,
                                 sel_db as u8,
                             );

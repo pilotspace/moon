@@ -112,6 +112,15 @@ impl Database {
         }
     }
 
+    /// Fields left the hash under `key` by expiry or `HGETDEL`, which no
+    /// index hook sees: the reader re-derives the document.
+    #[inline]
+    pub(in crate::storage) fn journal_removed_fields(&mut self, key: &[u8]) {
+        if index_journal_armed() {
+            self.journal_key(key);
+        }
+    }
+
     pub(super) fn journal_key(&mut self, key: &[u8]) {
         RECORDED_HERE.with(|c| c.set(true));
         if self
