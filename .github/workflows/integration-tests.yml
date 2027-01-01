@@ -24,10 +24,16 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
       - uses: Swatinem/rust-cache@v2
+      # The routed-script tiering guards below drive the server with redis-cli.
+      - name: Install redis-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools
       - name: Build Moon (release)
         run: cargo build --release --no-default-features --features runtime-tokio,jemalloc
+      # --include-ignored here and on jepsen_lite: every kill -9 test in both is
+      # #[ignore]d because it needs the release binary built above. Without the
+      # flag these steps passed while running none of them.
       - name: Run crash matrix tests
-        run: cargo test --release --no-default-features --features runtime-tokio,jemalloc --test durability_tests
+        run: cargo test --release --no-default-features --features runtime-tokio,jemalloc --test durability_tests -- --include-ignored --test-threads=1
         timeout-minutes: 10
       # moon#1285: TXN.ABORT must survive kill -9 (tokio leg: KV + vector;
       # graph and the replica leg skip themselves without the `graph` feature).
@@ -51,7 +57,7 @@ jobs:
           --test review_w1_routed_eval_tiering_1290 -- --include-ignored --test-threads=1
         timeout-minutes: 8
       - name: Run jepsen-lite tests
-        run: cargo test --release --no-default-features --features runtime-tokio,jemalloc --test jepsen_lite
+        run: cargo test --release --no-default-features --features runtime-tokio,jemalloc --test jepsen_lite -- --include-ignored --test-threads=1
         timeout-minutes: 10
 
   crash-matrix-per-shard:

@@ -315,7 +315,14 @@ impl BenignDisconnectPanicFilter {
 impl Drop for BenignDisconnectPanicFilter {
     fn drop(&mut self) {
         if let Some(prev) = self.prev.take() {
-            std::panic::set_hook(Box::new(move |info| prev(info)));
+            // From a fresh thread: when a failed assertion is what drops this
+            // guard, the current thread is panicking, and std aborts the whole
+            // process if such a thread touches the hook — losing every later
+            // test's result along with this one's.
+            let _ = thread::spawn(move || {
+                std::panic::set_hook(Box::new(move |info| prev(info)));
+            })
+            .join();
         }
     }
 }

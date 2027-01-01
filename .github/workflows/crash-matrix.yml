@@ -6,9 +6,15 @@ name: Crash Matrix (Cross-Plane)
 # curated 42-cell matrix plus a few follow-on regression cells). Every
 # server-spawning cell needs a release binary and real wall-clock time
 # (spawn -> write -> sync -> SIGKILL -> restart -> verify), so this does
-# NOT run per-PR -- the self-hosted `moon-dev` runner is a single machine
-# and PR-time is already tight (see the `check` job in ci.yml). Nightly
-# gives same-day regression signal without contending with the PR gate.
+# NOT run per-PR: PR-time is already tight (see the `check` job in ci.yml).
+# Nightly gives same-day regression signal without slowing the PR gate.
+#
+# Runs on GitHub-hosted `ubuntu-24.04-arm` -- the same architecture as the
+# self-hosted `moon-dev` VM it used to need, and nothing here needs more than
+# that: the suites force epoll (MOON_NO_URING below), use /tmp, and kill a
+# process, not a machine. On moon-dev, every run from 2026-09-25 to 2026-12-31
+# expired in the queue because the runner had died with its VM, and an expired
+# run reports `cancelled`, not `failure`.
 #
 # As of 2026-07-16 (main @ ec084556) all 46 cells are GREEN by default --
 # `harness::red_guard` (the suite's RED-cell gate) has no remaining call
@@ -21,8 +27,8 @@ name: Crash Matrix (Cross-Plane)
 #
 # Two schedules:
 #   - nightly (03:17 UTC): the full matrix, MOON_CRASH_MATRIX_ITERS=1 (the
-#     default single-iteration pass -- ~80s of test time on the moon-dev
-#     VM, 2026-07-16 measurement).
+#     default single-iteration pass -- ~80s of test time, measured on
+#     moon-dev 2026-07-16).
 #   - weekly soak (Saturday 04:41 UTC): MOON_CRASH_MATRIX_ITERS=20 on just
 #     the probabilistic-kill-point cells (`mid_checkpoint`,
 #     `graph_drop_survives`, `txn_isolated_*` -- the ones kernel M3 stage 2
@@ -32,11 +38,15 @@ name: Crash Matrix (Cross-Plane)
 #     was hit -- see the suite's own "Honesty note on kill_mid_checkpoint".
 #
 # workflow_dispatch lets either mode run on demand (e.g. to re-verify a
-# fix before the next scheduled window).
+# fix before the next scheduled window). Adding the `ci-full` label to a PR
+# runs both modes on it, as it does for integration-tests.yml.
 on:
   schedule:
     - cron: '17 3 * * *'   # nightly: full matrix
     - cron: '41 4 * * 6'   # weekly soak (Saturday), offset off the hour
+  pull_request:
+    branches: [main]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       mode:
@@ -63,21 +73,30 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   CARGO_PROFILE_RELEASE_DEBUG: "0"
 
+# An explicit `bash` is what turns `pipefail` on. Without it GitHub runs steps
+# as plain `bash -e`, and `cargo test ... | tee log` reports TEE's exit code: a
+# failing matrix was a green job.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   nightly:
     name: Crash Matrix (nightly, full matrix)
-    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
-    runs-on: [self-hosted, moon-dev]
+    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: /home/tindang/ci-target/crash-matrix
-      # Spawned test servers must not trip the diskfull write-pause guard
-      # on the VM's shared-volume mounts (same rationale as the `check` job).
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # Spawned test servers must not trip the diskfull write-pause guard on
+      # a runner with low free disk (same rationale as ci.yml's `check` job).
       MOON_DISK_FREE_MIN_PCT: "0"
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-matrix-arm
       - name: Build release binary + test binary
         run: cargo build --release --test crash_matrix_cross_plane
       - name: Run full crash matrix (green-only default, --test-threads=1)
@@ -128,16 +147,20 @@ jobs:
   # saves little of it), plus the release build. 60 min is ~1.7x that.
   cold-tier:
     name: Cold-tier crash suites (nightly, --shards 4 and 1)
-    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
-    runs-on: [self-hosted, moon-dev]
+    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
-      CARGO_TARGET_DIR: /home/tindang/ci-target/crash-matrix
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MOON_DISK_FREE_MIN_PCT: "0"
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-matrix-arm
+      - name: Install redis-tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools
       - name: Build release binary + the cold-tier suites
         run: |
           cargo build --release --bin moon --test crash_recovery_cold_del_rewrite \
@@ -183,20 +206,21 @@ jobs:
   # correctness gates — a fast smoke variant (1k/128d) still runs per-PR.
   # This job runs the FULL family nightly, release-profile (realistic
   # kernels, ~10x faster than the debug test profile), sharing the nightly
-  # cron with the crash matrix. Runs after it thanks to the shared
-  # single-machine runner queue; order does not matter.
+  # cron with the crash matrix.
   recall-canaries:
     name: Recall canaries (nightly)
-    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
-    runs-on: [self-hosted, moon-dev]
+    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: /home/tindang/ci-target/crash-matrix
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MOON_DISK_FREE_MIN_PCT: "0"
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-matrix-arm
       - uses: taiki-e/install-action@nextest
       - name: Run all recall benchmarks (ignored + not) at release profile
         # --run-ignored all: the per-PR smoke variants AND the #[ignore]d
@@ -221,17 +245,19 @@ jobs:
 
   soak:
     name: Crash Matrix (weekly soak, probabilistic cells)
-    if: github.event.schedule == '41 4 * * 6' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'soak')
-    runs-on: [self-hosted, moon-dev]
+    if: github.event.schedule == '41 4 * * 6' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'soak') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: /home/tindang/ci-target/crash-matrix
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MOON_DISK_FREE_MIN_PCT: "0"
-      CARGO_BUILD_JOBS: "6"
       MOON_CRASH_MATRIX_ITERS: ${{ github.event_name == 'workflow_dispatch' && inputs.soak_iters || '20' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-matrix-arm
       - name: Build release binary + test binary
         run: cargo build --release --test crash_matrix_cross_plane
       - name: Soak the probabilistic-kill-point cells
