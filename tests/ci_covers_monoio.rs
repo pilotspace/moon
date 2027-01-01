@@ -185,18 +185,50 @@ fn the_monoio_job_cannot_pass_without_running() {
          which cannot unset it, and force-disables the io_uring driver that job exists to \
          exercise. Set it per-job on the tokio jobs instead."
     );
+    // The runner label alone proves nothing: monoio falls back to epoll without
+    // a word where io_uring is refused. This used to require `self-hosted`, on
+    // the belief that only that machine could run io_uring, and the job then sat
+    // queued for three months after the machine died. Require the proof instead.
     assert!(
-        job.contains("self-hosted"),
-        "`check-monoio` must run on the self-hosted Linux runner — it is the only runner \
-         where monoio's io_uring driver executes at all.\n{job}"
+        proves_uring_before_the_suite(&job),
+        "`check-monoio` must run scripts/ci-assert-uring.sh before the suite — it is what \
+         shows that moon is on the io_uring driver on this runner, not the epoll fallback.\n{job}"
     );
+}
+
+/// Does `job` run the io_uring proof, and run it before the suite? Comment lines
+/// are dropped first: a commented-out step still contains its text.
+fn proves_uring_before_the_suite(job: &str) -> bool {
+    let live: Vec<&str> = job
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let line_of = |needle: &str| live.iter().position(|l| l.contains(needle));
+    matches!(
+        (
+            line_of("scripts/ci-assert-uring.sh"),
+            line_of("cargo nextest run --profile ci"),
+        ),
+        (Some(proof), Some(suite)) if proof < suite
+    )
+}
+
+#[test]
+fn a_commented_out_uring_proof_does_not_count() {
+    let yaml = workflow();
+    let job = job_block(&yaml, "check-monoio").expect("no `check-monoio` job");
+    let disabled = job.replace(
+        "scripts/ci-assert-uring.sh \"",
+        "# scripts/ci-assert-uring.sh \"",
+    );
+    assert_ne!(job, disabled, "the fixture changed nothing");
+    assert!(!proves_uring_before_the_suite(&disabled));
 }
 
 #[test]
 fn the_monoio_job_does_not_share_artifacts_with_the_tokio_job() {
-    // `check` and `check-monoio` build INCOMPATIBLE feature sets from one
-    // checkout and can run concurrently on the same self-hosted runner. Sharing
-    // a target dir would make them invalidate each other's cache continuously,
+    // `check` and `check-monoio` build INCOMPATIBLE feature sets. If they ever
+    // share a machine again, sharing a target dir would make them invalidate each other's cache continuously,
     // and could let one job execute the other's binaries.
     let yaml = workflow();
     let mono = job_block(&yaml, "check-monoio").expect("no `check-monoio` job");
@@ -233,7 +265,7 @@ fn the_tokio_job_is_still_covered() {
 }
 
 /// moon#732 moved `check-monoio` off the pre-merge dispatch matrix: it duplicated
-/// what `ci-local` had just run, on the same self-hosted VM. That is only safe
+/// what `ci-local` had just run, on the then shared self-hosted VM. That is only safe
 /// while `ci-local` really does run the monoio suite — otherwise the shipped
 /// runtime silently leaves the merge bar entirely, which is the exact failure
 /// this file exists to prevent, just relocated from CI to the local script.
