@@ -3752,6 +3752,9 @@ fn auto_index_hset_inner(
             if whole {
                 idx.remove_document(key_hash);
             }
+            // Fields this HSET does not name keep their postings, so its args
+            // describe the document only when it is new to the index.
+            let partial = idx.key_hash_to_doc_id.contains_key(&key_hash);
             let doc_id = idx.index_document_with_lsn_shared(
                 key_hash,
                 key,
@@ -3772,7 +3775,11 @@ fn auto_index_hset_inner(
             // The `.tpost` validity stamp: what this doc's postings were
             // built from. Must follow every indexing call above and see
             // exactly the frames they saw.
-            idx.record_content_checksum(key_hash, text_args);
+            if partial {
+                idx.forget_content_checksum(key_hash);
+            } else {
+                idx.record_content_checksum(key_hash, text_args);
+            }
             any_text_indexed = true;
         }
     }

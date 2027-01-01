@@ -675,6 +675,15 @@ impl TextIndex {
         self.mark_dirty();
     }
 
+    /// Drop the stamp of `key_hash`'s document: its postings no longer equal
+    /// what any one argument list would build, so a boot re-derives it.
+    pub fn forget_content_checksum(&mut self, key_hash: u64) {
+        if let Some(&doc_id) = self.key_hash_to_doc_id.get(&key_hash) {
+            self.doc_id_to_content_checksum.remove(&doc_id);
+            self.mark_dirty();
+        }
+    }
+
     /// Stored stamp for a tracked key, if any.
     #[must_use]
     pub fn stored_content_checksum(&self, key_hash: u64) -> Option<u64> {
