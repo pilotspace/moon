@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **New v1.0 goal: the self-hosted memory database for AI agents.** The
+  production contract gains five agent-memory rows that block v1.0; the cluster,
+  encryption-at-rest and trace-export rows no longer do. The README comparison
+  is corrected: Redis 8 offers AGPLv3, bundles its query engine, and has had
+  hash-field TTLs since 7.4. Point-in-time recovery is marked library-only
+  (refs moon#1327).
+
 ### Added
 
 - **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow. The LangGraph checkpointer still needs the JSON type.
@@ -51,6 +60,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Over RESP3, `FT.SEARCH` and `FT.INFO` answer maps. moondb (Python and Rust) reads both shapes.
   - None of this applies to `FT.SEARCH` inside `MULTI` or Lua.
 
+- **CI: no workflow needs the self-hosted `moon-dev` runner any more.** The crash matrix, the default-runtime (monoio) suite and client-compat run on GitHub-hosted arm64, after every run since 2026-09-25 had expired waiting for a runner that no longer existed.
+  - `scripts/ci-assert-uring.sh` fails the monoio job if the runner would silently put moon on the epoll fallback instead of io_uring.
+  - The crash matrix steps now run with `pipefail`. Before, a failing `cargo test ... | tee` reported success.
+  - The Durability Tests job installs `redis-cli`, which its routed-script guards need. It also runs its nine `#[ignore]`d kill -9 and backup tests, which it had been skipping while passing.
+- **Docs: the production guide's snapshot backup recipe copies the files Moon writes.** It told operators to copy `dump.rdb`, which `BGSAVE` never creates; snapshots are `shard-N/shard-N.rrdshard`.
 - **BEHAVIOUR CHANGE — SWAPDB is refused while either database has cold-tier data** (moon#1237). This covers spilled keys, and spill files not yet reclaimed, on any shard. Error: `ERR SWAPDB is not allowed while either database has keys or unreclaimed spill files in the disk-offload cold tier; after deleting or reading back its cold keys, run BGREWRITEAOF (appendonly yes) or BGSAVE (appendonly no) and retry`.
   - If another shard holds a database through the whole bounded check (a few ms), SWAPDB answers `ERR SWAPDB could not check the disk-offload cold tier of every shard, try again` and swaps nothing.
   - Redis never refuses SWAPDB. The alternative, re-tagging spill files at swap time, cannot be made crash-consistent with the logged SWAPDB record without a format change.

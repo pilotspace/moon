@@ -59,9 +59,13 @@ been removed/struck accordingly.)*
 
 ## 2. Vision & positioning
 
-**Moon is the multi-model Redis replacement for the AI era**: one binary that serves cache,
-vectors, graph, text, and streams at thread-per-core speed, with database-grade durability
-(unified WAL, real crash recovery) that Redis never had.
+**Moon is the self-hosted memory database for AI agents**: one binary that serves key-value
+state, vectors, text and graph, works with popular agent libraries unchanged, and never loses a
+confirmed write or returns deleted data. Goal set 2027-01-01.
+
+**Paused until v1.0:** clustering, multi-shard replicas, GPU search, cross-shard speed work, message
+queues and workspaces. Data-loss and security fixes continue everywhere. §4 and §8 below keep the
+earlier plans for v0.9 (cluster) and v0.10 (enterprise) as reference; both now come after v1.0.
 
 Positioning axes:
 - **vs Redis/Valkey** — same protocol, more models, real durability, faster pipelined/vector paths.
@@ -184,9 +188,10 @@ deliberately aggressive but each release has a **single headline** and hard exit
 | **v0.7.1** | ✅ **shipped 2026-07-15** | SQ8 CPU-storm fix + deterministic replica TTL | Patch |
 | **v0.8.0** | ✅ **shipped 2026-07-16** | **One Storage Kernel: kill-9-lossless on every plane + 10× RAM datasets** | Close-out + verification of the already-built kernel (owner decision 2026-07-15) |
 | **v0.8.1** | ✅ **shipped 2026-07-19** | Deploy-safe busy-poll (O3 governor) + single-shard tuning preset; CPU-cache digest closed | Patch — folds the post-v0.8.0 perf/correctness train (#361–#392) + `conf/moon-standalone.conf` |
-| **v0.9.0** | 2026-10 | **Horizontal scale: cluster GA-hardened on monoio + multi-shard replicas** | Re-slotted from v0.8; adds the replica-side shard gap |
-| **v0.10.0** | 2026-12 | **Enterprise foundation** | Encryption at rest, audit, ecosystem (re-slotted from v0.9) |
-| **v1.0.0** | 2027-Q1 | **GA / production contract fulfilled** | Stability promise, LTS |
+| **v0.9.0** | — | **Agent libraries on hashes** | RedisVL, LangChain and Mem0 work unmodified |
+| **v0.10.0** | — | **JSON type and JSON indexing** | LangGraph checkpoints and store work unmodified |
+| **v1.0.0** | — | **GA / production contract fulfilled** | Agent-memory rows (section J) pass; stability promise, LTS |
+| *after v1.0* | — | Horizontal scale, then enterprise foundation | Previously v0.9.0 and v0.10.0; paused |
 | **Moon EE 1.0** | 2027-Q2 | Commercial enterprise layer EA→GA | Planned privately (open-core: CE never loses features) |
 
 ### v0.6.1 + v0.7.0 — SHIPPED (2026-07-14) · v0.7.1 (2026-07-15)
@@ -234,7 +239,7 @@ hygiene (recall canaries → nightly job, PR #354). Disclosed follow-ups: task #
 (read-vs-spill fairness), issue #355 (`DBSIZE` resident-only under offload), AOF-rewrite
 cadence bounds restart time.
 
-### v0.9.0 — Horizontal scale: cluster hardening + multi-shard replicas
+### After v1.0 (previously v0.9.0) — Horizontal scale: cluster hardening + multi-shard replicas
 
 Exit criterion: *3-master × 3-replica cluster on monoio survives node kill (auto-failover < node_timeout×2),
 live slot migration under load with zero lost acknowledged writes, 72h soak, jepsen-lite green.*
@@ -257,7 +262,7 @@ live slot migration under load with zero lost acknowledged writes, 72h soak, jep
 9. Re-rank the v0.7 slips here: keyspace notifications + MONITOR (R5), `moon://` URI
    implementation (R6).
 
-### v0.10.0 — Enterprise foundation
+### After v1.0 (previously v0.10.0) — Enterprise foundation
 
 Exit criterion: *a security-conscious enterprise can run Moon and pass an infosec review.*
 

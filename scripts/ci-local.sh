@@ -526,10 +526,8 @@ if [ -z "${CI_LOCAL_DRY_RUN:-}" ]; then
     echo "    Recreate (~15 min, then the first run is a cold build):"
     echo "      orb create ubuntu $VM"
     echo "      apt-get install build-essential pkg-config libssl-dev redis-server \\"
-    echo "                      git python3-redis libicu-dev curl"
+    echo "                      git python3-redis curl"
     echo "      rustup default stable; cargo-nextest from https://get.nexte.st"
-    echo "    The self-hosted Actions runner dies WITH the VM — reinstall it too,"
-    echo "    or the hosted monoio and client-compat legs queue forever."
     echo "    To gate without a VM meanwhile: scripts/ci-local.sh --native"
     exit 4
   fi
