@@ -245,6 +245,13 @@ impl super::Shard {
         //
         // We dup() the eventfd so AsyncFd can take ownership without conflicting
         // with io_uring's registered eventfd (which must stay open).
+        // `AsyncFd::with_interest` is deprecated since tokio 1.53.3
+        // (RUSTSEC-2026-0386): it accepts any `AsRawFd`, so the fd may be closed
+        // while registered. That cannot happen here — the `OwnedFd` is moved in,
+        // never replaced, and closes only when the `AsyncFd` drops. The
+        // replacement is an `unsafe fn`; keep the safe call rather than add an
+        // unsafe block (UNSAFE_POLICY.md).
+        #[allow(deprecated)]
         #[cfg(all(target_os = "linux", feature = "runtime-tokio"))]
         let uring_cqe_fd: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> = {
             if let Some(ref d) = uring_state {

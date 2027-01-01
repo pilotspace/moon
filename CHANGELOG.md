@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **New v1.0 goal: the self-hosted memory database for AI agents.** The
+  production contract gains five agent-memory rows that block v1.0; the cluster,
+  encryption-at-rest and trace-export rows no longer do. The README comparison
+  is corrected: Redis 8 offers AGPLv3, bundles its query engine, and has had
+  hash-field TTLs since 7.4. Point-in-time recovery is marked library-only
+  (refs moon#1327).
+
 ### Added
 
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching
@@ -44,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Upgrade note:** an `appendonly.aof` that an earlier build opened over a loaded snapshot (the `--appendonly no` to `yes` switch) holds only the writes since the switch. It now boots without the snapshot's other keys, as redis would; move the AOF aside to boot from the snapshot instead.
 - **BEHAVIOUR CHANGE — `REPLICAOF host port` naming the node's current master is a no-op** (redis 7.2 parity). It answers `+OK Already connected to specified master` and restarts nothing, whether the link is connected, syncing or reconnecting; the host is compared case-insensitively and the port exactly. A different host string for the same master, or a repoint after `REPLICAOF NO ONE`, still starts a new replication task.
 - **The snapshot backup recipe in docs/production-guide.md copies the right files and fails loudly.** The sharded server has no `dump.rdb`, so the recipe now copies `shard-N/shard-N.rrdshard` (and `--dbfilename` does not name them). It waits for `BGSAVE` with a timeout instead of a fixed `sleep`, requires `rdb_last_bgsave_status:ok`, and exits non-zero when the save is refused, fails or times out, so cron reports it; before, a failed save was copied as if it were the new one. On both runtimes at `--shards` 4 it exits 0 with 4 files; with `BGSAVE` failing on a 1 MB tmpfs it prints "BGSAVE failed" and exits 1.
+- **CI: no workflow needs the self-hosted `moon-dev` runner any more.** The crash matrix, the default-runtime (monoio) suite and client-compat run on GitHub-hosted arm64, after every run since 2026-09-25 had expired waiting for a runner that no longer existed.
+  - `scripts/ci-assert-uring.sh` fails the monoio job if the runner would silently put moon on the epoll fallback instead of io_uring.
+  - The crash matrix steps now run with `pipefail`. Before, a failing `cargo test ... | tee` reported success.
+  - The Durability Tests job installs `redis-cli`, which its routed-script guards need. It also runs its nine `#[ignore]`d kill -9 and backup tests, which it had been skipping while passing.
+- **Docs: the production guide's snapshot backup recipe copies the files Moon writes.** It told operators to copy `dump.rdb`, which `BGSAVE` never creates; snapshots are `shard-N/shard-N.rrdshard`.
 - **BEHAVIOUR CHANGE — SWAPDB is refused while either database has cold-tier data** (moon#1237). This covers spilled keys, and spill files not yet reclaimed, on any shard. Error: `ERR SWAPDB is not allowed while either database has keys or unreclaimed spill files in the disk-offload cold tier; after deleting or reading back its cold keys, run BGREWRITEAOF (appendonly yes) or BGSAVE (appendonly no) and retry`.
   - If another shard holds a database through the whole bounded check (a few ms), SWAPDB answers `ERR SWAPDB could not check the disk-offload cold tier of every shard, try again` and swaps nothing.
   - Redis never refuses SWAPDB. The alternative, re-tagging spill files at swap time, cannot be made crash-consistent with the logged SWAPDB record without a format change.
@@ -2841,6 +2855,19 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   `CH` as a did-anything-change signal silently skipped those updates. Fixed on
   both the listpack and B+tree arms, which carried separate copies.
 ### Security
+
+- **The 15 RUSTSEC vulnerabilities in `Cargo.lock`, and the 8 in
+  `fuzz/Cargo.lock`, are fixed.** The weekly Supply Chain check had failed since
+  2026-10-19. Each crate moves to its first patched release, and no advisory is
+  newly ignored: `rustls` 0.23.46, `rustls-webpki` 0.103.16, `serde_json`
+  1.0.157, `url` 2.5.9, `webpki-roots` 1.0.10, `ctutils` 0.4.4, `zstd` 0.13.4
+  (with `zstd-safe` 7.4.0 and `zstd-sys` 2.1.2).
+  - Unsound or unmaintained crates: `tokio` 1.53.3 (1.51.6 in `fuzz/`) and
+    `rustix` 1.1.6. The archived `pin-utils` leaves the tree: the vendored
+    monoio now takes only the `sched` feature of `nix` 0.26, the one it uses.
+  - `xxhash-rust` moves to 0.8.19, and `sdk/rust/Cargo.lock`, which no gate
+    audits, gets the same fixes plus `crossbeam-epoch` 0.9.20, `anyhow` 1.0.103
+    and `event-listener` 5.4.2.
 
 - **`fuzz/Cargo.lock` is audited and clean** (moon#1092). The fuzz workspace
   has its own lockfile, which no gate checked, and it carried

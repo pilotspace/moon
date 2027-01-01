@@ -159,7 +159,7 @@ jobs:
   # `client-compat` used to queue serially on the single moon-dev runner
   # (17-24m wall per PR, and every manual dispatch queued behind them).
   # The PR gate is this job + lint + msrv + memory-gate, all hosted and
-  # parallel; the self-hosted legs run on main-push/dispatch and — before
+  # parallel; the heavy legs (hosted too, since 2027-01) run on main-push/dispatch and — before
   # every push — locally via `scripts/ci-local.sh` (the merge bar).
   check:
     name: Check
@@ -275,9 +275,13 @@ jobs:
   # CI. That is how the v0.8.6 inline-GET ACL bypass (#457) shipped green: it
   # was wrong only on the monoio dispatch path, which no CI job could see.
   #
-  # Self-hosted is not a preference: it is the only Linux runner, and therefore
-  # the only place monoio's io_uring driver executes at all. MOON_NO_URING must
-  # reach this job from NOWHERE — the point is io_uring. Its first cut left the
+  # Hosted `ubuntu-24.04-arm` (aarch64, like the moon-dev VM this job used to
+  # need): its kernel allows io_uring, and `scripts/ci-assert-uring.sh` proves
+  # that on every run, because monoio falls back to epoll silently when it does
+  # not. On moon-dev this job last completed on 2026-09-24; the runner died with
+  # its VM and every later main push expired in the queue.
+  #
+  # MOON_NO_URING must reach this job from NOWHERE — the point is io_uring. Its first cut left the
   # job block clean but inherited `MOON_NO_URING: "1"` from workflow-level env,
   # which a job cannot unset; every cooperative_yield() fell back to the
   # sleep(ZERO) timer park and `monoio_yield_overhead_is_microscopic` failed at
@@ -293,19 +297,21 @@ jobs:
   # Guarded by tests/ci_covers_monoio.rs — weakening this job (wrong features,
   # continue-on-error, bare `cargo test`, shared target dir) fails that suite.
   #
-  # 2026-08 CI migration: main-push + dispatch, no longer per-PR. The single
-  # self-hosted runner serialized this job behind `check` and `client-compat`
-  # on every PR. Pre-push coverage of the shipped runtime now comes from
+  # 2026-08 CI migration: main-push + dispatch, no longer per-PR: the then
+  # single self-hosted runner serialized this job behind `check` and
+  # `client-compat` on every PR. Pre-push coverage of the shipped runtime now comes from
   # `scripts/ci-local.sh` (runs this exact suite in the moon-dev VM with
   # io_uring live). moon#732: NO LONGER on workflow_dispatch — it was
   # re-running, on this same VM, what ci-local had just finished. Main-push
   # only now, as a post-merge net; the pre-merge gate is ci-local, and
   # tests/ci_covers_monoio.rs asserts that script still selects the suite.
+  # A PR that carries the `ci-full` label runs it too, on its next push.
   check-monoio:
     name: Check (monoio — the shipped runtime)
-    runs-on: [self-hosted, moon-dev]
+    runs-on: ubuntu-24.04-arm
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main')
       || github.event_name == 'workflow_dispatch'
+      || contains(github.event.pull_request.labels.*.name, 'ci-full')
     env:
       # moon#735: no incremental cache (a one-shot job never reads it back;
       # 2.18 GiB and 85s per leg) and DWARF left beside the objects instead of
@@ -316,14 +322,33 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
       # MUST differ from `check`'s dir: the two jobs build incompatible feature
-      # sets from one checkout and can run concurrently on this runner.
-      CARGO_TARGET_DIR: /home/tindang/ci-target/check-monoio
+      # sets and must never read each other's artifacts.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       MOON_DISK_FREE_MIN_PCT: "0"
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
       - uses: taiki-e/install-action@nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-monoio-arm
+      # The oracle, at the version moon-dev carried. Without redis-server on
+      # PATH the oracle-backed suites have nothing to compare against.
+      - uses: actions/cache@v4
+        with:
+          path: ~/redis-oracle
+          key: redis-oracle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-redis.sh') }}
+      - name: Install pinned redis (oracle)
+        run: |
+          scripts/ci-install-redis.sh "$HOME/redis-oracle"
+          echo "$HOME/redis-oracle/bin" >> "$GITHUB_PATH"
+      # Before the suite: a green run on the epoll fallback proves nothing
+      # about the driver that ships.
+      - name: Assert moon really runs on io_uring here
+        run: |
+          cargo build
+          scripts/ci-assert-uring.sh "$CARGO_TARGET_DIR/debug/moon"
+        timeout-minutes: 15
 
       # Default features == runtime-monoio. Never --no-default-features here.
       # `--profile ci` is load-bearing: a bare `cargo test` has no retries, and
@@ -642,8 +667,9 @@ jobs:
           path: /tmp/moon-*.txt
 
   # ── Client compatibility — raw-RESP diff against a real redis-server ─
-  # Runs on the self-hosted moon-dev VM because it already carries
-  # redis-server, and because this job MUST have an oracle: the harness exits 2
+  # This job MUST have an oracle, so it builds the same redis-server 8.0.5 the
+  # waiver baseline was last green against (moon-dev's distro version) instead
+  # of taking ubuntu-24.04's 7.0.15: the harness exits 2
   # with ERR_NO_ORACLE rather than skipping when redis-server is absent. A
   # differential harness with nothing to differ against would report a green
   # that means nothing — the exact failure class this milestone exists to close.
@@ -658,9 +684,10 @@ jobs:
   # default (the VM carries the same redis-server oracle this job insists on).
   client-compat:
     name: Client compat (RESP2/RESP3 diff vs Redis)
-    runs-on: [self-hosted, moon-dev]
+    runs-on: ubuntu-24.04-arm
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main')
       || github.event_name == 'workflow_dispatch'
+      || contains(github.event.pull_request.labels.*.name, 'ci-full')
     env:
       # moon#735: no incremental cache (a one-shot job never reads it back;
       # 2.18 GiB and 85s per leg) and DWARF left beside the objects instead of
@@ -670,17 +697,36 @@ jobs:
       # wrong for Windows (MSVC/PDB) and redundant on macOS (already default).
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: unpacked
-      CARGO_TARGET_DIR: /home/tindang/ci-target/client-compat
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       # Kept from when this was a workflow-level global, so this job's recorded
       # waiver baseline stays comparable: the differ probes RESP wire shapes,
       # which the I/O driver does not change. Drop it if the driver ever
       # becomes part of what this job is meant to prove.
       MOON_NO_URING: "1"
       MOON_DISK_FREE_MIN_PCT: "0"
-      CARGO_BUILD_JOBS: "6"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: client-compat-arm
+      # The oracle, at the version moon-dev carried. Without redis-server on
+      # PATH the oracle-backed suites have nothing to compare against.
+      - uses: actions/cache@v4
+        with:
+          path: ~/redis-oracle
+          key: redis-oracle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-install-redis.sh') }}
+      - name: Install pinned redis (oracle)
+        run: |
+          scripts/ci-install-redis.sh "$HOME/redis-oracle"
+          echo "$HOME/redis-oracle/bin" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      # redis-py at the version the acceptance suite was recorded on; PyYAML
+      # reads the differ's manifest. moon-dev had both from its distro.
+      - name: Install redis-py and PyYAML
+        run: python3 -m pip install redis==6.4.0 PyYAML==6.0.3
       - name: Build moon (default runtime — monoio, the one clients hit)
         run: cargo build --release
         timeout-minutes: 30
@@ -747,12 +793,8 @@ jobs:
             cargo test --manifest-path sdk/rust/Cargo.toml --test round_trip -- --ignored
         timeout-minutes: 20
       - name: Python SDK version derivation
-        # Plain `unittest`, matching the differ steps above, because the runner
-        # has NO pytest and cannot get one: Ubuntu 24.04 / Python 3.14 ships
-        # PEP 668 EXTERNALLY-MANAGED (so `pip install --user` aborts) and
-        # `python3.14-venv` is not installed (so `python3 -m venv` fails at
-        # ensurepip). Both verified on the runner rather than assumed. The
-        # guard is written as `unittest.TestCase` so it needs only stdlib —
+        # Plain `unittest`, matching the differ steps above: no pytest is
+        # installed for this job. The guard is written as `unittest.TestCase` so it needs only stdlib —
         # pytest still collects it for local development.
         #
         # Scoped to the version guards, not the whole offline suite: seven
@@ -772,9 +814,8 @@ jobs:
       # redis-py, so this drives redis-py's own idioms instead of sockets:
       # connection pools, pipeline(), pubsub(), scan_iter(), Lock, from_url.
       #
-      # redis-py comes from the distro package (python3-redis 6.4.0) for the
-      # same reason the version guard uses plain unittest — PEP 668 blocks pip
-      # and python3.14-venv is absent. Verified on the runner.
+      # redis-py is pinned to 6.4.0 above, the version this suite was recorded
+      # against (moon-dev's python3-redis).
       #
       # Runs at --shards 2 deliberately: single-shard hides the multi-shard
       # defects this suite found (#507, #508). Each is pinned inside the suite

@@ -366,18 +366,18 @@ Three Redis-protocol servers, three bets. Moon competes on a **vertical
 moat** — thread-per-core architecture and an AI-native in-core surface.
 Valkey competes on a **horizontal moat** — Linux Foundation governance,
 every major cloud, drop-in compatibility. Redis OSS is the upstream
-reference but ships under SSPL since 2024. Full traced review:
+reference; it left BSD for RSALv2/SSPLv1 in 2024, and Redis 8 added AGPLv3 as an option. Full traced review:
 [`docs/comparison-valkey.md`](docs/comparison-valkey.md).
 
 | Dimension                  | **Moon v0.8.9**                  | **Valkey 9.1.0**            | **Redis 8.6.1 (OSS)**     |
 |----------------------------|----------------------------------|-----------------------------|----------------------------|
-| Language / license         | Rust 2024 / Apache-2.0           | C99 / BSD-3 (LF TSC)        | C99 / **SSPL** since 2024 |
+| Language / license         | Rust 2024 / Apache-2.0           | C99 / BSD-3 (LF TSC)        | C99 / RSALv2, SSPLv1 or AGPLv3 (since 8.0) |
 | Threading                  | Thread-per-core, shared-nothing  | Main thread + ≤9 I/O threads | Single-threaded core      |
 | I/O driver (Linux)         | io_uring (`monoio`)              | epoll                       | epoll                     |
 | Snapshot                   | **Forkless** (segment COW)       | `fork()` + COW              | `fork()` + COW            |
-| Vector / BM25 / graph      | **In-core** (HNSW+TQ, BM25, Cypher) | `valkey-search` module   | RediSearch module / none  |
+| Vector / BM25 / graph      | **In-core** (HNSW+TQ, BM25, Cypher) | `valkey-search` module / no graph | Redis Query Engine, bundled since 8.0 / no graph |
 | Cross-store ACID           | `TXN.BEGIN/COMMIT/ABORT`         | None                        | None                      |
-| Hash-field TTL             | **Yes** (feature parity; 4–10% slower than Valkey) | **Yes** (9.0+)              | No                        |
+| Hash-field TTL             | **Yes** (feature parity; 4–10% slower than Valkey) | **Yes** (9.0+)              | **Yes** (7.4+)            |
 | Tiered NVMe offload        | **Yes** (KV under `maxmemory` + idle engine segments) | No (OSS)   | No (OSS)                  |
 | Multi-tenant isolation     | **Per-db quotas + db-scoped indexes + workspaces** | ACL only  | ACL only                  |
 | Multi-node cluster (GA)    | **Alpha** (single-node GA today) | **Production**              | **Production**            |
@@ -404,7 +404,7 @@ reference but ships under SSPL since 2024. Full traced review:
 | **Workspaces** | `WS CREATE`/`AUTH`/`LIST` — multi-tenant namespace isolation with transparent key prefixing |
 | **Memory offload** | Idle vector segments HOT→WARM (mmap)→COLD (`--engine-offload-idle-secs`, `--segment-warm-after`); DEL/HDEL-correct across all tiers |
 | **Message queues** | `MQ CREATE`/`PUSH`/`POP`/`ACK` — durable queues with dead-letter, triggers, WAL recovery |
-| **Temporal / CDC** | Bi-temporal MVCC (`TEMPORAL.SNAPSHOT_AT`), PITR (`--recovery-target-lsn`), `CDC.READ` change stream |
+| **Temporal / CDC** | Bi-temporal MVCC (`TEMPORAL.SNAPSHOT_AT`), PITR (library only; the server ignores `--recovery-target-*`, [#1327](https://github.com/pilotspace/moon/issues/1327)), `CDC.READ` change stream |
 | **Web console** | 7-view React app embedded in the binary, served at `/ui/` |
 | **Observability** | `INFO`, `SLOWLOG`, `COMMAND DOCS`, `OBJECT`, `DEBUG`, `MEMORY`, Prometheus metrics, structured `tracing` logs |
 
@@ -466,7 +466,11 @@ Full list in [CLAUDE.md](CLAUDE.md) "Gotchas".
 
 ### The journey
 
-Moon's goal from day one: a Redis-compatible server whose thread-per-core
+**Moon's goal for v1.0: the self-hosted memory database for AI agents** — one
+binary that popular agent libraries use unchanged, and that never loses a
+memory or brings back a deleted one.
+
+It builds on the goal from day one: a Redis-compatible server whose thread-per-core
 architecture **measurably** out-scales Redis on multi-core hardware — without
 giving up protocol compatibility or durability. The path there, release by
 release and measurement by measurement (including the ideas that were
@@ -497,8 +501,10 @@ Redis 8.6.1.*
 | **v0.8.7** | `MULTI` queues every command — eight connection-intercept families (`CONFIG`, `CLIENT`, `ACL`, `CLUSTER`, `SCRIPT`, `WAIT`, `PUBSUB`, `AUTH`/`HELLO`) stop executing at queue time; blocking pops invalidate the key they served; three per-client teardown paths stop sweeping the whole collection (tracking table and pub/sub registry each under a lock every shard blocks behind) | **GA** |
 | **v0.8.8** | Client-parity + search correctness — DEBUG DIGEST, DUMP/RESTORE and EVAL_RO wire-compatible with redis-server 8.6.1; FT.SEARCH finds ordinary words again (a 1298-word stoplist had been zeroing queries); FLUSHALL clears every database; ordinary keyspace commands skip 21 name-dependent intercept gates | **GA** |
 | **v0.8.9** (current) | The propagation gate — a command must not write what it cannot propagate. A Lua `nil`/boolean/table argument is refused at the boundary instead of being half-applied by nine commands; `XADD` stops creating a stream it then rejects; and blocking pops (`BLPOP`/`BRPOP`/`BLMOVE`/`BZPOPMIN`/…) reach the AOF and replicas instead of being undone by the next restart | **GA** |
-| **v0.9** | Horizontal scale — cluster-on-monoio + multi-shard replicas | planned |
-| **v1.0** | Every [`PRODUCTION-CONTRACT.md`](docs/PRODUCTION-CONTRACT.md) GA box ticked | gate |
+| **v0.9** | Agent libraries on hashes — RedisVL, LangChain and Mem0 work unmodified | planned |
+| **v0.10** | JSON type and JSON indexing — LangGraph checkpoints and store work unmodified | planned |
+| **v1.0** | Every [`PRODUCTION-CONTRACT.md`](docs/PRODUCTION-CONTRACT.md) GA box ticked, including the agent-memory rows | gate |
+| **after v1.0** | Horizontal scale — cluster-on-monoio + multi-shard replicas; encryption at rest; trace export | paused until v1.0 |
 
 Full history: [The Moon Journey](docs/journey.md) · [RELEASES.md](RELEASES.md) · [CHANGELOG.md](CHANGELOG.md).
 

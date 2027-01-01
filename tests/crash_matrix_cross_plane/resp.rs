@@ -123,7 +123,29 @@ impl Conn {
         Conn::new(connect(port, Duration::from_secs(15)))
     }
 
+    /// Send one command and return its reply, resending while the server
+    /// answers `-LOADING`.
+    ///
+    /// A restarted moon accepts connections before its indexes are rebuilt and
+    /// refuses data commands, unexecuted, until they are (moon#476). That is
+    /// the documented contract, not a lost plane, so a client waits it out. A
+    /// shard that never leaves the loading state still fails the cell.
     pub fn cmd(&mut self, parts: &[&[u8]]) -> Resp {
+        let start = Instant::now();
+        loop {
+            match self.cmd_once(parts) {
+                Resp::Error(e) if e.starts_with("LOADING ") => assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "[{}]: still -LOADING after 30 s",
+                    self.last_cmd
+                ),
+                reply => return reply,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn cmd_once(&mut self, parts: &[&[u8]]) -> Resp {
         self.note_cmd(parts);
         let mut req = Vec::with_capacity(128);
         req.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
