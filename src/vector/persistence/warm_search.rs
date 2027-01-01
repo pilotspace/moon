@@ -31,7 +31,7 @@ use crate::persistence::page::{
 use crate::storage::tiered::SegmentHandle;
 use crate::vector::hnsw::graph::HnswGraph;
 use crate::vector::hnsw::prepared::PreparedTqQuery;
-use crate::vector::hnsw::search::{SearchScratch, hnsw_search_filtered_prepared};
+use crate::vector::hnsw::search::{GraphFilter, SearchScratch, hnsw_search_filtered_prepared};
 use crate::vector::persistence::warm_segment::{
     VEC_CODES_SUB_HEADER_SIZE, VEC_FULL_SUB_HEADER_SIZE, VEC_GRAPH_SUB_HEADER_SIZE,
     VEC_MVCC_SUB_HEADER_SIZE, codes_mpf_has_sub_signs,
@@ -612,7 +612,7 @@ impl WarmSearchSegment {
             ef_search,
             ef_search,
             scratch,
-            allow_bitmap,
+            allow_bitmap.map(|bm| GraphFilter::by_global_id(bm, &self.global_ids)),
             &self.sub_signs,
             self.sub_sign_bpv,
             // Warm segments carry no f16 sidecar — quantized ADC beam only.

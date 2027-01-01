@@ -270,6 +270,68 @@ pub fn hnsw_search_subcent(
     )
 }
 
+/// What a filter bitmap's ids mean for the nodes of one segment's graph.
+#[derive(Clone, Copy)]
+enum RowIds<'a> {
+    /// The graph's own original ids.
+    Original,
+    /// The index-wide ids in the segment's MVCC rows, by graph position.
+    Mvcc(&'a [crate::vector::segment::immutable::MvccHeader]),
+    /// The same as a plain list.
+    Global(&'a [u32]),
+}
+
+/// The documents a search may answer, and how to recognise them in a segment.
+///
+/// A query's filter is one bitmap of index-wide ids for all segments, while a
+/// graph numbers its nodes from 0. The two agree only in an index's first
+/// segment: testing the graph's ids against the bitmap answered documents
+/// outside the filter from every later one.
+#[derive(Clone, Copy)]
+pub struct GraphFilter<'a> {
+    allowed: &'a RoaringBitmap,
+    ids: RowIds<'a>,
+}
+
+impl<'a> GraphFilter<'a> {
+    /// `allowed` holds the graph's original ids.
+    pub fn by_original_id(allowed: &'a RoaringBitmap) -> Self {
+        Self {
+            allowed,
+            ids: RowIds::Original,
+        }
+    }
+
+    /// `allowed` holds the index-wide ids of these MVCC rows.
+    pub fn by_mvcc_row(
+        allowed: &'a RoaringBitmap,
+        rows: &'a [crate::vector::segment::immutable::MvccHeader],
+    ) -> Self {
+        Self {
+            allowed,
+            ids: RowIds::Mvcc(rows),
+        }
+    }
+
+    /// `allowed` holds the index-wide ids listed here by graph position.
+    pub fn by_global_id(allowed: &'a RoaringBitmap, ids: &'a [u32]) -> Self {
+        Self {
+            allowed,
+            ids: RowIds::Global(ids),
+        }
+    }
+
+    #[inline]
+    fn passes(&self, graph: &HnswGraph, bfs: u32) -> bool {
+        let id = match self.ids {
+            RowIds::Original => Some(graph.to_original(bfs)),
+            RowIds::Mvcc(rows) => rows.get(bfs as usize).map(|r| r.global_id),
+            RowIds::Global(ids) => ids.get(bfs as usize).copied(),
+        };
+        id.is_some_and(|id| self.allowed.contains(id))
+    }
+}
+
 /// HNSW search with optional filter bitmap (ACORN 2-hop expansion).
 ///
 /// When `allow_bitmap` is Some, only vectors whose ORIGINAL ID is in the bitmap
@@ -298,7 +360,7 @@ pub fn hnsw_search_filtered(
         k,
         ef_search,
         scratch,
-        allow_bitmap,
+        allow_bitmap.map(GraphFilter::by_original_id),
         sub_centroid_signs,
         sub_sign_bpv,
         exact_f16,
@@ -320,7 +382,7 @@ pub fn hnsw_search_filtered_prepared(
     k: usize,
     ef_search: usize,
     scratch: &mut SearchScratch,
-    allow_bitmap: Option<&RoaringBitmap>,
+    filter: Option<GraphFilter<'_>>,
     sub_centroid_signs: &[u8],
     sub_sign_bpv: usize,
     exact_f16: Option<&[u16]>,
@@ -921,7 +983,7 @@ pub fn hnsw_search_filtered_prepared(
     let entry_bfs = graph.to_bfs(current_orig);
     scratch.visited.test_and_set(entry_bfs);
 
-    let entry_passes = allow_bitmap.map_or(true, |bm| bm.contains(graph.to_original(entry_bfs)));
+    let entry_passes = filter.is_none_or(|f| f.passes(graph, entry_bfs));
 
     scratch
         .candidates
@@ -976,9 +1038,8 @@ pub fn hnsw_search_filtered_prepared(
             // Fast domination check: d == f32::MAX means budgeted ADC aborted early.
             let dominated = d == f32::MAX || (scratch.results.len() >= ef && d >= worst_dist);
 
-            if let Some(bm) = allow_bitmap {
-                let orig_id = graph.to_original(nb);
-                if bm.contains(orig_id) {
+            if let Some(f) = filter {
+                if f.passes(graph, nb) {
                     // Passes filter: add to candidates AND results
                     if !dominated {
                         scratch.candidates.push(Reverse(OrdF32Pair(d, nb)));
@@ -1008,8 +1069,7 @@ pub fn hnsw_search_filtered_prepared(
                         let hop2_dominated = scratch.results.len() >= ef && d2 >= worst_dist;
                         if !hop2_dominated {
                             scratch.candidates.push(Reverse(OrdF32Pair(d2, hop2_nb)));
-                            let hop2_orig = graph.to_original(hop2_nb);
-                            if bm.contains(hop2_orig) {
+                            if f.passes(graph, hop2_nb) {
                                 scratch.results.push(OrdF32Pair(d2, hop2_nb));
                                 if scratch.results.len() > ef {
                                     scratch.results.pop();
