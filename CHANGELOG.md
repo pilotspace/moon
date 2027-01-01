@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **New v1.0 goal: the self-hosted memory database for AI agents.** The
+  production contract gains five agent-memory rows that block v1.0; the cluster,
+  encryption-at-rest and trace-export rows no longer do. The README comparison
+  is corrected: Redis 8 offers AGPLv3, bundles its query engine, and has had
+  hash-field TTLs since 7.4. Point-in-time recovery is marked library-only
+  (refs moon#1327).
+
 ### Added
 
 - **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow. The LangGraph checkpointer still needs the JSON type.
