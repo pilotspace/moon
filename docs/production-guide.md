@@ -772,9 +772,14 @@ redis-cli -p 6379 BGSAVE
 # Wait for completion
 redis-cli -p 6379 LASTSAVE
 
-# Copy the dump file
-docker cp moon:/data/dump.rdb ./backup/dump.rdb
+# Copy each shard's snapshot, keeping the shard-N/ directory
+for n in 0 1 2 3; do   # one per shard (--shards 4 here)
+  mkdir -p ./backup/shard-$n
+  docker cp moon:/data/shard-$n/shard-$n.rrdshard ./backup/shard-$n/
+done
 ```
+
+Moon writes one snapshot per shard, `shard-N/shard-N.rrdshard`. It does not write a `dump.rdb`. A snapshot holds the keyspace at the moment of the save; to back up a data directory in full, stop the server and copy all of `/data`.
 
 ### AOF backup
 
@@ -792,12 +797,14 @@ docker cp moon:/data/ ./backup/
 # Stop the server
 docker compose down
 
-# Replace persistence files
-cp backup/dump.rdb /var/lib/moon/dump.rdb
-# OR for AOF:
-cp backup/appendonly.aof /var/lib/moon/appendonly.aof
+# From snapshots: start from an EMPTY data directory, so that no older AOF is
+# loaded with them, and use the same --shards as the backup
+mkdir -p /var/lib/moon
+cp -r backup/shard-* /var/lib/moon/
+# OR from a full copy of the data directory:
+cp -r backup/data/. /var/lib/moon/
 
-# Start the server (will replay from persistence files)
+# Start the server (will load the persistence files)
 docker compose up -d
 ```
 
@@ -805,7 +812,7 @@ docker compose up -d
 
 ```bash
 # /etc/cron.d/moon-backup
-0 */6 * * * root docker exec moon redis-cli BGSAVE && sleep 5 && docker cp moon:/data/dump.rdb /backup/moon/dump-$(date +\%Y\%m\%d-\%H\%M).rdb
+0 */6 * * * root docker exec moon redis-cli BGSAVE && sleep 5 && docker cp moon:/data/shard-0/shard-0.rrdshard /backup/moon/shard-0-$(date +\%Y\%m\%d-\%H\%M).rrdshard   # repeat the copy for every shard
 ```
 
 ## Security Checklist
