@@ -38,11 +38,15 @@ name: Crash Matrix (Cross-Plane)
 #     was hit -- see the suite's own "Honesty note on kill_mid_checkpoint".
 #
 # workflow_dispatch lets either mode run on demand (e.g. to re-verify a
-# fix before the next scheduled window).
+# fix before the next scheduled window). Adding the `ci-full` label to a PR
+# runs both modes on it, as it does for integration-tests.yml.
 on:
   schedule:
     - cron: '17 3 * * *'   # nightly: full matrix
     - cron: '41 4 * * 6'   # weekly soak (Saturday), offset off the hour
+  pull_request:
+    branches: [main]
+    types: [labeled]
   workflow_dispatch:
     inputs:
       mode:
@@ -79,7 +83,7 @@ defaults:
 jobs:
   nightly:
     name: Crash Matrix (nightly, full matrix)
-    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
+    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
@@ -143,7 +147,7 @@ jobs:
   # saves little of it), plus the release build. 60 min is ~1.7x that.
   cold-tier:
     name: Cold-tier crash suites (nightly, --shards 4 and 1)
-    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
+    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
@@ -205,7 +209,7 @@ jobs:
   # cron with the crash matrix.
   recall-canaries:
     name: Recall canaries (nightly)
-    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly')
+    if: github.event.schedule == '17 3 * * *' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
@@ -241,7 +245,7 @@ jobs:
 
   soak:
     name: Crash Matrix (weekly soak, probabilistic cells)
-    if: github.event.schedule == '41 4 * * 6' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'soak')
+    if: github.event.schedule == '41 4 * * 6' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'soak') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci-full'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:

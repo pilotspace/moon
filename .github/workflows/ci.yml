@@ -305,11 +305,13 @@ jobs:
   # re-running, on this same VM, what ci-local had just finished. Main-push
   # only now, as a post-merge net; the pre-merge gate is ci-local, and
   # tests/ci_covers_monoio.rs asserts that script still selects the suite.
+  # A PR that carries the `ci-full` label runs it too, on its next push.
   check-monoio:
     name: Check (monoio — the shipped runtime)
     runs-on: ubuntu-24.04-arm
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main')
       || github.event_name == 'workflow_dispatch'
+      || contains(github.event.pull_request.labels.*.name, 'ci-full')
     env:
       # moon#735: no incremental cache (a one-shot job never reads it back;
       # 2.18 GiB and 85s per leg) and DWARF left beside the objects instead of
@@ -685,6 +687,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main')
       || github.event_name == 'workflow_dispatch'
+      || contains(github.event.pull_request.labels.*.name, 'ci-full')
     env:
       # moon#735: no incremental cache (a one-shot job never reads it back;
       # 2.18 GiB and 85s per leg) and DWARF left beside the objects instead of
