@@ -2521,6 +2521,19 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   both the listpack and B+tree arms, which carried separate copies.
 ### Security
 
+- **The 15 RUSTSEC vulnerabilities in `Cargo.lock`, and the 8 in
+  `fuzz/Cargo.lock`, are fixed.** The weekly Supply Chain check had failed since
+  2026-10-19. Each crate moves to its first patched release, and no advisory is
+  newly ignored: `rustls` 0.23.46, `rustls-webpki` 0.103.16, `serde_json`
+  1.0.157, `url` 2.5.9, `webpki-roots` 1.0.10, `ctutils` 0.4.4, `zstd` 0.13.4
+  (with `zstd-safe` 7.4.0 and `zstd-sys` 2.1.2).
+  - Unsound or unmaintained crates: `tokio` 1.53.3 (1.51.6 in `fuzz/`) and
+    `rustix` 1.1.6. The archived `pin-utils` leaves the tree: the vendored
+    monoio now takes only the `sched` feature of `nix` 0.26, the one it uses.
+  - `xxhash-rust` moves to 0.8.19, and `sdk/rust/Cargo.lock`, which no gate
+    audits, gets the same fixes plus `crossbeam-epoch` 0.9.20, `anyhow` 1.0.103
+    and `event-listener` 5.4.2.
+
 - **`fuzz/Cargo.lock` is audited and clean** (moon#1092). The fuzz workspace
   has its own lockfile, which no gate checked, and it carried
   RUSTSEC-2026-0204 (`crossbeam-epoch` 0.9.18) and RUSTSEC-2026-0258 (`h2`
