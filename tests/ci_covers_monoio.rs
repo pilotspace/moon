@@ -189,13 +189,40 @@ fn the_monoio_job_cannot_pass_without_running() {
     // a word where io_uring is refused. This used to require `self-hosted`, on
     // the belief that only that machine could run io_uring, and the job then sat
     // queued for three months after the machine died. Require the proof instead.
-    let proof = job.find("scripts/ci-assert-uring.sh");
-    let suite = job.find("cargo nextest run --profile ci");
     assert!(
-        matches!((proof, suite), (Some(p), Some(s)) if p < s),
+        proves_uring_before_the_suite(&job),
         "`check-monoio` must run scripts/ci-assert-uring.sh before the suite — it is what \
          shows that moon is on the io_uring driver on this runner, not the epoll fallback.\n{job}"
     );
+}
+
+/// Does `job` run the io_uring proof, and run it before the suite? Comment lines
+/// are dropped first: a commented-out step still contains its text.
+fn proves_uring_before_the_suite(job: &str) -> bool {
+    let live: Vec<&str> = job
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let line_of = |needle: &str| live.iter().position(|l| l.contains(needle));
+    matches!(
+        (
+            line_of("scripts/ci-assert-uring.sh"),
+            line_of("cargo nextest run --profile ci"),
+        ),
+        (Some(proof), Some(suite)) if proof < suite
+    )
+}
+
+#[test]
+fn a_commented_out_uring_proof_does_not_count() {
+    let yaml = workflow();
+    let job = job_block(&yaml, "check-monoio").expect("no `check-monoio` job");
+    let disabled = job.replace(
+        "scripts/ci-assert-uring.sh \"",
+        "# scripts/ci-assert-uring.sh \"",
+    );
+    assert_ne!(job, disabled, "the fixture changed nothing");
+    assert!(!proves_uring_before_the_suite(&disabled));
 }
 
 #[test]

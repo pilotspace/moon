@@ -9,8 +9,9 @@
 #
 # The count is compared against a control started with `--io-driver epoll`:
 # moon opens rings besides the shard drivers', so "some rings" is true even
-# when every shard is on epoll. The default server must hold at least one more
-# per shard than the control does.
+# when every shard is on epoll. The default server must hold one more
+# per shard than the control does, plus the listener thread's. Counting the
+# listener is what keeps its ring from standing in for a shard that fell back.
 #
 # Usage: scripts/ci-assert-uring.sh <moon-binary>
 set -euo pipefail
@@ -54,8 +55,9 @@ rings() {
 rings control --io-driver epoll; control="$count"
 rings default; default="$count"
 echo "io_uring descriptors: default=$default, --io-driver epoll=$control, shards=$shards"
-if [ $((default - control)) -lt "$shards" ]; then
-  echo "error: the shards are not on io_uring; this host runs moon on the epoll fallback" >&2
+want=$((shards + 1)) # one per shard, one for the listener
+if [ $((default - control)) -lt "$want" ]; then
+  echo "error: want $want more than the control; at least one runtime is on the epoll fallback" >&2
   exit 1
 fi
 echo "ok: the shards run on io_uring"
