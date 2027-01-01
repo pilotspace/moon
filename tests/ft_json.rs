@@ -21,6 +21,14 @@ const SCHEMA: &str = "$.title AS title TEXT NOSTEM $.meta.kind AS kind TAG $.tag
      $.n AS n NUMERIC $.v AS v VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2";
 
 fn spawn(dir: &std::path::Path, shards: usize) -> (common::ServerGuard, Conn, u16) {
+    spawn_with(dir, shards, &[])
+}
+
+fn spawn_with(
+    dir: &std::path::Path,
+    shards: usize,
+    extra: &[&str],
+) -> (common::ServerGuard, Conn, u16) {
     std::fs::create_dir_all(dir).expect("create test dir");
     let bin = common::find_moon_binary();
     let (guard, port) = common::spawn_listening_guarded(|port| {
@@ -30,6 +38,7 @@ fn spawn(dir: &std::path::Path, shards: usize) -> (common::ServerGuard, Conn, u1
             .args(["--shards", &shards.to_string()])
             .args(["--disk-free-min-pct", "0"])
             .args(["--appendonly", "yes", "--appendfsync", "always"])
+            .args(extra)
             .stdout(common::server_stderr(dir))
             .stderr(common::server_stderr(dir))
             .spawn()
@@ -284,6 +293,48 @@ fn a_cursor_reads_every_row_once() {
         assert_eq!(keys.len(), DOCS, "a row came twice");
         let gone = send(&mut c, "FT.CURSOR READ idx 77");
         assert!(gone.starts_with("-Cursor not found"), "{gone}");
+    }
+}
+
+/// Documents moved to disk still count, and still show their fields.
+#[test]
+fn documents_on_disk_stay_in_every_result() {
+    for shards in [1, 4] {
+        let dir = common::unique_test_dir("ft_json_cold");
+        let off = dir.join("off");
+        std::fs::create_dir_all(&off).expect("offload dir");
+        let off = off.to_str().expect("utf-8 path");
+        let args = format!(
+            "--maxmemory 8388608 --maxmemory-policy allkeys-lru --disk-offload enable \
+             --disk-offload-dir {off}"
+        );
+        let args: Vec<&str> = args.split_whitespace().collect();
+        let (_guard, mut c, _) = spawn_with(&dir, shards, &args);
+        create(&mut c);
+        fill(&mut c, 0..DOCS);
+        let pad = "F".repeat(600);
+        for batch in 0..32 {
+            let keys: Vec<String> = (0..500).map(|i| format!("fill:{batch}:{i}")).collect();
+            let cmds: Vec<[&str; 3]> = keys.iter().map(|k| ["SET", k, &pad]).collect();
+            let cmds: Vec<&[&str]> = cmds.iter().map(|c| &c[..]).collect();
+            c.pipeline(&cmds);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let files = std::fs::read_dir(off).expect("offload dir").count();
+        assert!(files > 0, "nothing was evicted to disk");
+
+        assert_eq!(found(&mut c, "@title:note"), where_(|_| true));
+        let groups = send(
+            &mut c,
+            "FT.AGGREGATE idx * GROUPBY 1 @kind REDUCE COUNT 0 AS many",
+        );
+        assert_eq!(
+            groups.matches("$4\r\nmany\r\n$2\r\n10\r\n").count(),
+            3,
+            "{groups}"
+        );
+        let rows = send(&mut c, "FT.AGGREGATE idx * LOAD 2 @__key @n LIMIT 0 100");
+        assert_eq!(rows.matches("\r\nn\r\n").count(), DOCS, "{rows}");
     }
 }
 

@@ -514,7 +514,7 @@ pub fn materialize_rows(
         // it is left out.
         let mut row: AggregateRow = SmallVec::new();
         if let Some(schema) = &text_index.json {
-            let Some(entry) = db.peek_if_alive(key, now_ms) else {
+            let Some(entry) = db.peek_if_alive_any_plane(key, now_ms) else {
                 continue;
             };
             let RedisValueRef::Json(text) = entry.value.as_redis_value() else {
