@@ -35,6 +35,7 @@ pub(crate) mod txn_abort;
 pub(crate) mod txn_log;
 pub(crate) mod txn_script;
 pub(crate) mod txn_script_undo;
+pub mod txn_split;
 pub mod util;
 pub mod watch;
 

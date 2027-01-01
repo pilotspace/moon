@@ -281,8 +281,18 @@ pub fn ft_info(
         Some(&idx.meta),
         text_store.get_index_for_db(&name, db_index),
     ));
+    push_stop_words(&mut items, text_store.get_index_for_db(&name, db_index));
 
     Frame::Array(items.into())
+}
+
+/// `stopwords_list`, which RediSearch reports only for an index that set its
+/// own. Moon's only such choice is none at all, `STOPWORDS 0`.
+fn push_stop_words(items: &mut Vec<Frame>, idx: Option<&crate::text::store::TextIndex>) {
+    if idx.is_some_and(|i| i.no_stop_words) {
+        items.push(bulk(b"stopwords_list"));
+        items.push(Frame::Array(Vec::new().into()));
+    }
 }
 
 fn bulk(s: &'static [u8]) -> Frame {
@@ -773,6 +783,7 @@ fn ft_info_text_only(
     push_indexing(&mut items, &idx.name, idx.db_index);
     items.push(bulk(b"attributes"));
     items.push(attributes(None, Some(idx)));
+    push_stop_words(&mut items, Some(idx));
 
     Frame::Array(items.into())
 }

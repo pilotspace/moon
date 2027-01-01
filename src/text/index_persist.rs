@@ -937,7 +937,15 @@ mod tests {
             .windows(ORDER_MAGIC.len())
             .rposition(|w| w == ORDER_MAGIC)
             .expect("order block");
-        for cut in (ext_at + 4..order_at).chain(order_at + 4..data.len()) {
+        // The same holds for `TMX5`.
+        let json_at = data
+            .windows(JSON_MAGIC.len())
+            .rposition(|w| w == JSON_MAGIC)
+            .expect("json block");
+        for cut in (ext_at + 4..order_at)
+            .chain(order_at + 4..json_at)
+            .chain(json_at + 4..data.len())
+        {
             assert!(
                 deserialize_text_index_metas(&data[..cut]).is_err(),
                 "cut at {cut} of {} accepted a torn block",
