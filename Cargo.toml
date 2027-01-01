@@ -153,7 +153,8 @@ text-index = [
 # MOON_URING_SPIN_US; legacy epoll/kqueue: MOON_EPOLL_SPIN_US / --io-busy-poll-us),
 # plus a per-thread spin-hook handshake. Diff vs upstream is confined to FOUR files —
 # src/lib.rs, src/driver/mod.rs, src/driver/uring/mod.rs, src/driver/legacy/mod.rs
-# (search "moon patch"); adds zero new unsafe. Default-off => byte-identical behavior
+# (search "moon patch") — plus one Cargo.toml edit that trims nix to its `sched`
+# feature (drops the unmaintained pin-utils); adds zero new unsafe. Default-off => byte-identical behavior
 # when the MOON_* spin knobs are unset.
 [patch.crates-io]
 monoio = { path = "vendor/monoio" }
