@@ -83,6 +83,7 @@ pub(crate) fn hash_rescan_args(
 /// Every key of one db that an index prefix covers: the hot ones first, then
 /// the ones that were only in the cold tier when the list was taken, sorted
 /// by heap file and page so their reads walk each file forwards.
+#[derive(Default)]
 pub(crate) struct RescanKeys {
     keys: Vec<Bytes>,
     hot: usize,
@@ -114,6 +115,19 @@ impl RescanKeys {
             hot,
             shard_dir: db.cold_shard_dir.clone(),
         }
+    }
+
+    /// A list made elsewhere, of keys of `db`.
+    pub(crate) fn of(db: &Database, keys: Vec<Bytes>) -> Self {
+        Self {
+            hot: keys.len(),
+            keys,
+            shard_dir: db.cold_shard_dir.clone(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
     }
 
     /// Keys that were hot when the list was taken.

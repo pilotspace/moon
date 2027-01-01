@@ -202,6 +202,9 @@ pub struct ColdIndex {
     /// disk until a committed fold covers them (moon#1231) — see
     /// [`super::unlink_hold`].
     pub(super) hold: super::unlink_hold::UnlinkHold,
+    /// Keys [`Self::sweep_expired`] reclaimed while the process has search
+    /// indexes, until the shard takes them out of those (moon#1243).
+    pub(crate) expired_unindexed: Vec<Bytes>,
 }
 
 /// Approximate fixed cost of one cold-index entry beyond the key bytes: the
@@ -381,6 +384,7 @@ impl ColdIndex {
             graves: super::slot_graves::SlotGraves::default(),
             reclaim: super::cold_reclaim::ReclaimState::default(),
             hold: super::unlink_hold::UnlinkHold::default(),
+            expired_unindexed: Vec::new(),
         }
     }
 
@@ -1056,6 +1060,10 @@ impl ColdIndex {
                     self.pending_unlink.push(old.file_id);
                 }
             }
+        }
+
+        if crate::storage::db::index_journal_armed() {
+            self.expired_unindexed.append(&mut expired_keys);
         }
 
         // moon#1286: each reclaimed entry is one expired key. Counted before

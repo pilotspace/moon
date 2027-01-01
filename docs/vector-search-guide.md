@@ -24,8 +24,8 @@ redis-cli FT.SEARCH myidx "*=>[KNN 10 @embedding $query]" \
 ## FT.CREATE Parameters
 
 ```
-FT.CREATE <index_name> ON HASH PREFIX <count> <prefix>...
-  SCHEMA <field> VECTOR HNSW <param_count>
+FT.CREATE <index_name> ON HASH PREFIX <count> <prefix>... [SCORE 1.0]
+  SCHEMA <field> VECTOR <HNSW|FLAT> <param_count>
     TYPE FLOAT32
     DIM <dimension>
     DISTANCE_METRIC <L2|COSINE|IP>
@@ -57,6 +57,10 @@ Two more per-index recall knobs are runtime-only (set via `FT.CONFIG`, persisted
 |---------------------|---------|-------|-------------|
 | `RERANK_MULT` | 4 | 1-64 | Exact-rerank depth: re-score the top `mult×k` beam candidates with true f16 distances before truncation. Deeper recovers neighbors the quantized ranking dropped, at ~`mult·k·dim` f16 decodes per segment |
 | `EXACT_BEAM` | OFF | ON/OFF | Navigate the HNSW beam with exact f16 distances instead of quantized estimates — recall becomes graph-limited (~1.0 at high ef). QPS cost grows with dimension; segments without an exact-rerank sidecar keep the quantized beam |
+
+### FLAT
+
+`FLAT` is accepted so that libraries which ask for it work unchanged. It is close to exact, not the exhaustive scan RediSearch runs: the index keeps up to 10,000 vectors in the scanned segment before it builds a graph, and re-ranks 64×k candidates with f16 distances. An index whose first vector field is `FLAT` takes these settings. `FT.INFO` reports the algorithm that was declared.
 
 ### BUILD_MODE: Light vs Exact
 
@@ -117,16 +121,27 @@ FT.CREATE idx ... VECTOR HNSW 8
 ## Commands
 
 ### FT.CREATE
-Create a vector index with HNSW. Auto-indexes HSET commands matching the prefix.
+Create an index. HSET commands matching the prefix are indexed from then on, and hashes that already exist are indexed right away: a small data set before `FT.CREATE` answers, a larger one in the background. `FT.INFO` reports `indexing` as 1 until every shard is done; a search before that can miss documents.
 
 ### FT.SEARCH
 ```
 FT.SEARCH <index> "*=>[KNN <k> @<field> $<param>]"
   PARAMS 2 <param> <vector_blob>
-  [RETURN 0]
+  [RETURN <n> <field> [AS <name>] ...] [NOCONTENT] [WITHSCORES]
+  [SORTBY <field> [ASC|DESC]] [LIMIT <offset> <count>]
   [DIALECT 2]
 ```
 Returns up to `k` nearest neighbors. The query vector must be a binary blob of `DIM × 4` bytes (little-endian f32).
+
+**Filters** combine `@tag:{a|b}`, `@num:[1 (5]`, `@text:(words)`, `-` for negation, `|` for alternatives and parentheses, before a KNN or on their own. `@vec:[VECTOR_RANGE <radius> $q]=>{$YIELD_DISTANCE_AS: <name>}` keeps the documents inside a radius.
+
+**Distances.** Name the distance (`[KNN 10 @vec $q AS dist]`) to get what RediSearch reports: `1 − cos` for COSINE and IP, squared L2 for L2. Without `AS`, a KNN answers the key and `__vec_score`, as in earlier Moon versions; for COSINE and IP that number is twice the named one.
+
+**Differences from RediSearch:**
+
+- Without `LIMIT`, every match is returned. RediSearch returns 10.
+- The `RETURN`, `SORTBY` and distance handling above applies to commands sent directly, not to `FT.SEARCH` inside `MULTI` or Lua.
+- Over RESP3 (`HELLO 3`, the default of redis-py 8) `FT.SEARCH` and `FT.INFO` answer maps, as RediSearch does. Over RESP2 they answer lists.
 
 A KNN prefilter goes before the arrow (`@lang:{en}=>[KNN …]`) or in `FILTER`. A tag value containing a space (`@body:{red apple}`) is a **full-text** filter: every word must occur in the field. Full-text filters are answered by the index's payload text index, which the process-wide opt-out `MOON_VECTOR_PAYLOAD_TEXT=off` drops to save memory (typically the largest per-document cost of a RAG-shaped index). With it off, a full-text filter is refused with `ERR full-text KNN filter … disabled by MOON_VECTOR_PAYLOAD_TEXT=off` rather than matching nothing; `FT.INFO` reports the setting as `payload_text_index` (`on`/`off`). The setting is environment-only, so give a primary and its replicas the same value. (Under `MOON_VECTOR_PAYLOAD_SCHEMA=declared`, a full-text filter on a declared `TEXT` field is answered by the BM25 plane and works either way.)
 
@@ -158,7 +173,7 @@ Drop the index and free all associated memory.
 >
 > **Known gaps** (documented, not silently mishandled): `SWAPDB` does **not** retag index ownership yet — an index stays bound to its original db even after `SWAPDB` moves the underlying keyspace, so `SWAPDB` + FT indexes is currently a footgun; avoid combining them until this closes. `MOVE`/`COPY` of an indexed hash does not auto-reindex into the target db (re-`HSET` there instead). The multi-shard remote leg of hybrid search's DFS scatter and `FT.AGGREGATE`'s partial-merge leg are unscoped on deployments with >1 shard (the single-shard fast path for both is fully scoped). The graph engine (`FT.NAVIGATE`'s underlying `GraphStore`, plus Cypher graph commands) remains structurally global across all logical dbs — not yet scoped to `SELECT`. None of this is the multi-tenancy isolation guarantee (see [Workspaces](guides/workspaces.md) for the shipped, UUID-prefix-based isolation mechanism) — it is a separate effort to scope FT indexes to Redis's `SELECT 0..N` logical databases. Full status: `.planning/v0.6.0-release/WS5A-NOTES.md` in the repo.
 
-`HDEL key <vector-field>` tombstones that key in exactly the indexes whose vector field was removed (a sibling index keyed on a different field keeps its entry). Whole-key deletion (`DEL`/`UNLINK`) already tombstoned every index. Known limitations: an index with multiple vector fields tombstones the *whole* document if any one of its vector fields is removed (a later `HSET` re-indexes the remainder), and `TEXT`/`TAG`/`NUMERIC` field removal via `HDEL` is not yet re-indexed.
+`HDEL key <vector-field>` tombstones that key in exactly the indexes whose vector field was removed (a sibling index keyed on a different field keeps its entry). Whole-key deletion (`DEL`/`UNLINK`) already tombstoned every index. A removed `TEXT`/`TAG`/`NUMERIC` field (`HDEL`, `HGETDEL`, field expiry) leaves the index, and the document's other fields stay searchable. Known limitation: an index with multiple vector fields tombstones the *whole* document if any one of its vector fields is removed (a later `HSET` re-indexes the remainder).
 
 ## How It Works
 

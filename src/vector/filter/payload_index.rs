@@ -36,6 +36,9 @@ fn owned_key<V>(map: &HashMap<Bytes, V>, key: &Bytes) -> Bytes {
     }
 }
 
+/// Longest TAG value indexed, the same bound the text engine applies.
+const MAX_DECLARED_TAG_LEN: usize = 4096;
+
 /// Whether any TAG filter can ever select a document by this exact stored
 /// value (moon#1194).
 ///
@@ -48,6 +51,9 @@ fn owned_key<V>(map: &HashMap<Bytes, V>, key: &Bytes) -> Bytes {
 /// document; ~2 KB+ for a RAG `content` field) only cost memory. Skipping it
 /// changes no query result. Full-text matching of such values is untouched
 /// (it goes through the text index).
+///
+/// A declared TAG field is the exception: an escaped `{New\ York}` does parse
+/// as a tag, and [`PayloadIndex::insert_declared_tag`] indexes such values.
 pub fn tag_value_is_matchable(value: &[u8]) -> bool {
     !value.contains(&b' ') && std::str::from_utf8(value).is_ok()
 }
@@ -84,7 +90,7 @@ fn payload_text_flag(v: Option<&str>) -> bool {
 /// `SmallVec<[_; 1]>` because the overwhelmingly common case is a document
 /// holding exactly one value per field; a multi-value tag field stays correct,
 /// it just spills to the heap.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct DocFieldValues {
     tags: smallvec::SmallVec<[Bytes; 1]>,
     numerics: smallvec::SmallVec<[OrderedFloat<f64>; 1]>,
@@ -120,6 +126,18 @@ pub struct PayloadIndex {
     /// Schema-aware indexing policy (moon#1194, opt-in — see
     /// `payload_schema`). `None`: every field is indexed (HEAD behaviour).
     schema: Option<PayloadSchema>,
+    /// How each declared TAG field splits and folds its values; see
+    /// [`Self::insert_declared_tag`].
+    tag_rules: Vec<TagRule>,
+}
+
+/// The FT.CREATE options of a declared TAG field that decide what a
+/// `@field:{value}` filter matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRule {
+    pub field: Bytes,
+    pub separator: u8,
+    pub case_sensitive: bool,
 }
 
 impl PayloadIndex {
@@ -138,7 +156,68 @@ impl PayloadIndex {
             #[cfg(feature = "text-index")]
             text_indexes: crate::vector::filter::text_index::TextIndex::new(),
             schema,
+            tag_rules: Vec::new(),
         }
+    }
+
+    /// Adopt the declared TAG fields' rules. Called ahead of every document
+    /// insert with the index's own declarations, so a recovered index learns
+    /// them with its first document; a no-op when nothing changed.
+    pub fn set_tag_rules(&mut self, rules: impl Iterator<Item = TagRule> + Clone) {
+        if !self.tag_rules.iter().cloned().eq(rules.clone()) {
+            self.tag_rules = rules.collect();
+        }
+    }
+
+    fn tag_rule(&self, field: &[u8]) -> Option<&TagRule> {
+        self.tag_rules
+            .iter()
+            .find(|r| r.field.eq_ignore_ascii_case(field))
+    }
+
+    /// Index `value` under a declared TAG field the way RediSearch does: split
+    /// on the field's separator, trimmed, case-folded unless CASESENSITIVE.
+    ///
+    /// Without this the value was classified by what it LOOKS like, so a TAG
+    /// holding `123` was numeric-only and `@user_id:{123}` matched nothing,
+    /// and neither `a,b` nor `New York` nor a different letter case matched.
+    /// A no-op for an undeclared field.
+    pub fn insert_declared_tag(&mut self, field: &Bytes, value: &Bytes, internal_id: u32) {
+        let Some(rule) = self.tag_rule(field) else {
+            return;
+        };
+        if value.len() > MAX_DECLARED_TAG_LEN {
+            return;
+        }
+        let (separator, fold) = (rule.separator, !rule.case_sensitive);
+        for part in value.split(|b| *b == separator) {
+            let part = part.trim_ascii();
+            if part.is_empty() {
+                continue;
+            }
+            let token = if fold && part.iter().any(u8::is_ascii_uppercase) {
+                Bytes::from(part.to_ascii_lowercase())
+            } else {
+                value.slice_ref(part)
+            };
+            self.insert_tag(field, &token, internal_id);
+        }
+    }
+
+    /// The documents whose `field` holds the tag `value`.
+    fn tag_bitmap(&self, field: &Bytes, value: &Bytes) -> RoaringBitmap {
+        let Some(values) = self.tag_indexes.get(field) else {
+            return RoaringBitmap::new();
+        };
+        let mut hits = values.get(value).cloned().unwrap_or_default();
+        if value.iter().any(u8::is_ascii_uppercase)
+            && self.tag_rule(field).is_some_and(|r| !r.case_sensitive)
+        {
+            if let Some(folded) = values.get(value.to_ascii_lowercase().as_slice()) {
+                hits |= folded;
+            }
+        }
+        hits
     }
 
     /// The error `expr` must answer on THIS index instead of a silently empty
@@ -399,6 +478,63 @@ impl PayloadIndex {
         self.text_indexes.remove_field(field, internal_id);
     }
 
+    /// Whether `internal_id` has a value of any kind in `field`.
+    pub fn holds(&self, field: &[u8], internal_id: u32) -> bool {
+        let stored = self
+            .doc_values
+            .get(&internal_id)
+            .is_some_and(|doc| doc.contains_key(field));
+        #[cfg(feature = "text-index")]
+        let stored = stored || self.text_indexes.holds(field, internal_id);
+        stored
+    }
+
+    /// Give document version `to` the values version `from` holds in every
+    /// field except those `rewritten` names.
+    ///
+    /// An `HSET` that replaces a document's vector gives it a new id; the
+    /// fields that command did not name still describe the document. `from`
+    /// keeps its values: older snapshots still read it. Call before `to`'s own
+    /// fields are inserted.
+    pub fn carry_over(&mut self, from: u32, to: u32, rewritten: impl Fn(&[u8]) -> bool) {
+        let keep = |field: &[u8]| {
+            // Geo values live under `{field}__lat` / `{field}__lon`.
+            let base = field
+                .strip_suffix(GEO_LAT_SUFFIX)
+                .or_else(|| field.strip_suffix(GEO_LON_SUFFIX));
+            !rewritten(field) && !base.is_some_and(&rewritten)
+        };
+        let fields: Vec<(Bytes, DocFieldValues)> = match self.doc_values.get(&from) {
+            Some(doc) => doc
+                .iter()
+                .filter(|(f, _)| keep(f))
+                .map(|(f, v)| (f.clone(), v.clone()))
+                .collect(),
+            None => Vec::new(),
+        };
+        for (field, values) in &fields {
+            for tag in &values.tags {
+                if let Some(bm) = self.tag_indexes.get_mut(field).and_then(|t| t.get_mut(tag)) {
+                    bm.insert(to);
+                }
+            }
+            for n in &values.numerics {
+                if let Some(bm) = self
+                    .numeric_indexes
+                    .get_mut(field)
+                    .and_then(|t| t.get_mut(n))
+                {
+                    bm.insert(to);
+                }
+            }
+        }
+        if !fields.is_empty() {
+            self.doc_values.entry(to).or_default().extend(fields);
+        }
+        #[cfg(feature = "text-index")]
+        self.text_indexes.carry_over(from, to, keep);
+    }
+
     /// Retire `internal_id` from every field it was written to (vector deletion).
     ///
     /// `O(values this document wrote)`, was `O(fields * distinct values)`.
@@ -480,12 +616,7 @@ impl PayloadIndex {
         bm25: Option<Bm25TextResolver<'_>>,
     ) -> RoaringBitmap {
         match expr {
-            FilterExpr::TagEq { field, value } => self
-                .tag_indexes
-                .get(field)
-                .and_then(|m| m.get(value))
-                .cloned()
-                .unwrap_or_default(),
+            FilterExpr::TagEq { field, value } => self.tag_bitmap(field, value),
 
             FilterExpr::NumEq { field, value } => self
                 .numeric_indexes
@@ -877,6 +1008,47 @@ mod tests {
 
     fn field(s: &str) -> Bytes {
         Bytes::from(s.to_owned())
+    }
+
+    /// A declared TAG is matched by its declaration, not by what it looks like.
+    #[test]
+    fn declared_tags_split_fold_and_never_turn_numeric() {
+        let mut idx = PayloadIndex::new();
+        let rule = |f: &str, separator, case_sensitive| TagRule {
+            field: field(f),
+            separator,
+            case_sensitive,
+        };
+        idx.set_tag_rules([rule("u", b',', false), rule("cs", b';', true)].into_iter());
+        for (f, v, id) in [
+            ("u", "123", 1),
+            ("u", "Red, blue", 2),
+            ("u", "New York", 3),
+            ("cs", "Abc;x,y", 4),
+            ("other", "Zed", 5),
+        ] {
+            idx.insert_declared_tag(&field(f), &field(v), id);
+        }
+        let hits_in = |idx: &PayloadIndex, f: &str, v: &str| {
+            let e = FilterExpr::TagEq {
+                field: field(f),
+                value: field(v),
+            };
+            idx.evaluate_bitmap(&e, 10).iter().collect::<Vec<_>>()
+        };
+        let hits = |f: &str, v: &str| hits_in(&idx, f, v);
+        assert_eq!(hits("u", "123"), [1]);
+        assert_eq!(hits("u", "red"), [2]);
+        assert_eq!(hits("u", "BLUE"), [2]);
+        assert_eq!(hits("u", "New York"), [3]);
+        assert_eq!(hits("cs", "Abc"), [4]);
+        assert_eq!(hits("cs", "x,y"), [4]);
+        assert!(hits("cs", "abc").is_empty(), "CASESENSITIVE");
+        assert!(hits("other", "Zed").is_empty(), "undeclared: not ours");
+        // Replacing one field's value retires every token it had.
+        idx.remove_field(&field("u"), 2);
+        assert!(hits_in(&idx, "u", "red").is_empty());
+        assert!(hits_in(&idx, "u", "blue").is_empty());
     }
 
     #[test]

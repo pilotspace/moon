@@ -29,11 +29,18 @@ use smallvec::SmallVec;
 use super::MutableSegment;
 use crate::vector::types::{DistanceMetric, SearchResult};
 
+/// Fewest candidates the mutable scan re-scores. With a small `k` or few
+/// dimensions, `rerank_mult · k` is too short a list for the quantized ranking:
+/// an index of 60 documents missed one of the five nearest.
+const MIN_RERANK_DEPTH: usize = 256;
+
 /// Candidates the mutable scan keeps for the exact rerank: `rerank_mult · k`
-/// (`rerank_mult` ≥ 1, FT.CONFIG RERANK_MULT, default 4).
+/// (`rerank_mult` ≥ 1, FT.CONFIG RERANK_MULT, default 4), at least
+/// [`MIN_RERANK_DEPTH`].
 #[inline]
 pub(crate) fn exact_rerank_depth(k: usize, rerank_mult: u32) -> usize {
     k.saturating_mul(rerank_mult.max(1) as usize)
+        .max(MIN_RERANK_DEPTH)
 }
 
 impl MutableSegment {
@@ -547,9 +554,10 @@ mod tests {
     }
 
     #[test]
-    fn rerank_depth_is_mult_times_k() {
-        assert_eq!(super::exact_rerank_depth(10, 4), 40);
-        assert_eq!(super::exact_rerank_depth(10, 0), 10, "mult is at least 1");
+    fn rerank_depth_is_mult_times_k_above_the_floor() {
+        assert_eq!(super::exact_rerank_depth(10, 4), 256);
+        assert_eq!(super::exact_rerank_depth(100, 4), 400);
+        assert_eq!(super::exact_rerank_depth(300, 0), 300, "mult is at least 1");
         assert_eq!(super::exact_rerank_depth(usize::MAX, 4), usize::MAX);
     }
 }

@@ -229,6 +229,9 @@ fn head_eval_set(node: &QueryNode, idx: &TextIndex, model: &Model) -> RoaringBit
     match node {
         QueryNode::Empty => RoaringBitmap::new(),
         QueryNode::MatchAll => idx.doc_id_to_key.keys().collect(),
+        QueryNode::Not(child) => {
+            idx.doc_id_to_key.keys().collect::<RoaringBitmap>() - head_eval_set(child, idx, model)
+        }
         QueryNode::Term {
             field,
             token,
@@ -333,6 +336,7 @@ fn head_accumulate_text_scores(
     match node {
         QueryNode::Empty
         | QueryNode::MatchAll
+        | QueryNode::Not(_)
         | QueryNode::Tag { .. }
         | QueryNode::Numeric { .. } => {}
         QueryNode::Term {

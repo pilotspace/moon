@@ -321,6 +321,7 @@ pub(crate) fn drain_spsc_shared(
                         | ShardMessage::TxnExecute(_)
                         | ShardMessage::PipelineBatchSlotted { .. }
                         | ShardMessage::VectorSearch(_)
+                        | ShardMessage::SessionClaim(_)
                         | ShardMessage::VectorCommand { .. }
                         | ShardMessage::DocFreq(_)
                         | ShardMessage::TextSearch(_) => {
@@ -522,6 +523,12 @@ pub(crate) fn handle_shard_message_shared(
     // "time this command" on both sides of the SPSC boundary.
     probe: &mut crate::admin::metrics_setup::LatencyProbe<'_>,
 ) {
+    // moon#1243: no FT.* leg may see a document whose key this shard has lost.
+    if let Some(db_index) = msg.ft_db_index() {
+        crate::shard::slice::with_shard(|s| {
+            crate::shard::index_sync::before_ft_command(s, db_index);
+        });
+    }
     match msg {
         ShardMessage::Execute {
             db_index,
@@ -786,6 +793,7 @@ pub(crate) fn handle_shard_message_shared(
                     // so this cannot re-enter with_shard.
                     let frame = {
                         crate::shard::slice::with_shard(|s| {
+                            crate::shard::index_sync::before_ft_command(s, db_idx);
                             // SESSION clause needs Database access for sorted set storage.
                             // Only acquire write lock when SESSION keyword is present.
                             // FT.NAVIGATE internally calls ft_search which may use SESSION.
@@ -820,6 +828,7 @@ pub(crate) fn handle_shard_message_shared(
                             )
                         })
                     };
+                    crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
                     let _ = reply_tx.send(crate::shard::dispatch::ExecReply::plain(frame));
                     return;
                 }
@@ -1917,6 +1926,7 @@ pub(crate) fn handle_shard_message_shared(
         ShardMessage::VectorSearch(payload) => {
             let crate::shard::dispatch::VectorSearchPayload {
                 index_name,
+                field_name,
                 query_blob,
                 k,
                 filter,
@@ -1943,6 +1953,7 @@ pub(crate) fn handle_shard_message_shared(
                     &index_name,
                     &query_blob,
                     k,
+                    field_name.as_ref(),
                     filter.as_deref(),
                     as_of_lsn,
                     db_index,
@@ -1956,6 +1967,17 @@ pub(crate) fn handle_shard_message_shared(
                     let _ = reply_tx.send(response);
                 }
             }
+        }
+        ShardMessage::SessionClaim(payload) => {
+            let _ = payload
+                .reply_tx
+                .send(crate::shard::vector_scatter::claim_session(
+                    payload.db_index,
+                    &payload.session_key,
+                    &payload.keys,
+                    payload.limit,
+                    cached_clock,
+                ));
         }
         ShardMessage::ReadVersions(payload) => {
             // WATCH snapshot on the owning shard (task `watch-cas-transactions`).
@@ -2132,6 +2154,7 @@ pub(crate) fn handle_shard_message_shared(
                     )
                 })
             };
+            crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
             let _ = reply_tx.send(response);
         }
         #[cfg(feature = "graph")]
@@ -3282,7 +3305,7 @@ pub fn auto_index_hset_public(
     auto_index_hset(vector_store, text_store, key, args, 0, db_index)
 }
 
-/// Tombstone auto-indexed vectors for every key argument of a successful
+/// Remove the vector and text documents of every key argument of a successful
 /// DEL/UNLINK. Wire-parity requirement: every dispatch path that runs
 /// `auto_index_hset*` on HSET must run this on DEL/UNLINK, or deleted keys
 /// keep matching FT.SEARCH forever (resurrection + live-set recall collapse;
@@ -3292,21 +3315,28 @@ pub fn auto_index_hset_public(
 /// — a DEL issued in db N must only tombstone indexes owned by db N, or a
 /// foreign db's documents get silently unindexed (data-integrity leak, worse
 /// than the read-path leak fixed in round 3).
-pub fn auto_delete_vectors(
+///
+/// moon#1243: the text half was missing, so a deleted document stayed in
+/// every TEXT/TAG/NUMERIC result until a restart. Removals no command names —
+/// expiry, eviction, overwrites — reach the indexes through
+/// [`crate::shard::index_sync`].
+pub fn auto_delete_documents(
     vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
     args: &[crate::protocol::Frame],
     db_index: u8,
 ) {
     for arg in args {
         if let Some(key) = crate::server::connection::extract_bytes(arg) {
             vector_store.mark_deleted_for_key_for_db(key.as_ref(), db_index);
+            text_store.remove_key_for_db(key.as_ref(), db_index);
         }
     }
 }
 
 /// FLUSHALL/FLUSHDB parity (persistence-review R3): clear vector + text
 /// index CONTENTS while keeping the FT.CREATE definitions. Wire-parity
-/// requirement mirrors `auto_delete_vectors`: every dispatch path that runs
+/// requirement mirrors `auto_delete_documents`: every dispatch path that runs
 /// the HSET auto-index hook must run this on a successful FLUSH, or flushed
 /// hashes stay searchable as ghost documents until restart.
 ///
@@ -3373,44 +3403,60 @@ pub fn auto_flush_indexes(
 /// keyed on one of them always agrees with the hash state (fields that were
 /// already absent tombstone a mapping that should not exist anyway).
 ///
-/// Known limitations (documented follow-ups): a multi-vector-field index
-/// tombstones the WHOLE document when any of its vector fields is removed
-/// (a later HSET re-indexes the remainder), and TEXT/TAG/NUMERIC field
-/// removal is not yet re-indexed.
+/// The removed fields also leave the TEXT/TAG/NUMERIC planes and the KNN
+/// prefilter values; the rest of the document stays.
+///
+/// Known limitation: a multi-vector-field index tombstones the WHOLE document
+/// when any of its vector fields is removed (a later HSET re-indexes the
+/// remainder).
 ///
 /// WS5a round 4 (adversarial review, bonus fix — same bug class as
-/// `auto_delete_vectors`): db-scoped via `find_matching_index_names_for_db`
+/// `auto_delete_documents`): db-scoped via `find_matching_index_names_for_db`
 /// so an HDEL issued in db N cannot tombstone a foreign db's vector field.
-pub fn auto_hdel_vectors(
+pub fn auto_hdel_fields(
     vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
     args: &[crate::protocol::Frame],
     db_index: u8,
 ) {
-    let Some(key) = args
-        .first()
-        .and_then(crate::server::connection::extract_bytes)
-    else {
+    if vector_store.is_empty() && text_store.index_count() == 0 {
+        return;
+    }
+    let mut names = args
+        .iter()
+        .filter_map(crate::server::connection::extract_bytes);
+    let Some(key) = names.next() else {
         return;
     };
+    let fields: smallvec::SmallVec<[bytes::Bytes; 4]> = names.collect();
+    text_store.remove_fields_for_db(key.as_ref(), &fields, db_index);
+
+    let key_hash = xxhash_rust::xxh64::xxh64(key.as_ref(), 0);
     let matching = vector_store.find_matching_index_names_for_db(key.as_ref(), db_index);
+    let mut payload_changed = false;
     for idx_name in matching {
-        let Some(idx) = vector_store.get_index(&idx_name) else {
+        let Some(idx) = vector_store.get_index_mut(&idx_name) else {
             continue;
         };
-        let removed_vector_field = args[1..]
-            .iter()
-            .filter_map(crate::server::connection::extract_bytes)
-            .any(|field| {
-                idx.meta.source_field.as_ref() == field.as_ref()
-                    || idx
-                        .meta
-                        .vector_fields
-                        .iter()
-                        .any(|vf| vf.field_name.as_ref() == field.as_ref())
-            });
+        let removed_vector_field = fields.iter().any(|field| {
+            idx.meta.source_field.as_ref() == field.as_ref()
+                || idx
+                    .meta
+                    .vector_fields
+                    .iter()
+                    .any(|vf| vf.field_name.as_ref() == field.as_ref())
+        });
         if removed_vector_field {
             vector_store.mark_deleted_for_key_in_index(&idx_name, key.as_ref());
+        } else if let Some(&global_id) = idx.key_hash_to_global_id.get(&key_hash) {
+            for field in &fields {
+                payload_changed |= idx.payload_index.holds(field, global_id);
+                idx.payload_index.remove_field(field, global_id);
+            }
         }
+    }
+    if payload_changed {
+        vector_store.bump_version();
     }
 }
 
@@ -3457,7 +3503,57 @@ pub fn auto_index_hset_recover(
         db_index,
         text_unchanged,
         false,
+        true,
+        None,
     )
+}
+
+/// [`auto_index_hset_public`] for a caller whose `args` are the key's WHOLE
+/// value, not the fields one `HSET` named: nothing of the document indexed
+/// before is kept.
+pub(crate) fn auto_index_whole_hash(
+    vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
+    key: &[u8],
+    args: &[crate::protocol::Frame],
+    db_index: u8,
+) -> smallvec::SmallVec<[(bytes::Bytes, u64); 4]> {
+    auto_index_hset_inner(
+        vector_store,
+        text_store,
+        key,
+        args,
+        0,
+        db_index,
+        &[],
+        true,
+        true,
+        None,
+    )
+}
+
+/// Index a whole hash into the one index named, leaving every other index that
+/// covers the key as it is (`FT.CREATE` over documents that already exist).
+pub(crate) fn index_hash_into(
+    vector_store: &mut VectorStore,
+    text_store: &mut crate::text::store::TextStore,
+    key: &[u8],
+    args: &[crate::protocol::Frame],
+    db_index: u8,
+    index: &bytes::Bytes,
+) {
+    let _ = auto_index_hset_inner(
+        vector_store,
+        text_store,
+        key,
+        args,
+        0,
+        db_index,
+        &[],
+        true,
+        true,
+        Some(index),
+    );
 }
 
 fn auto_index_hset(
@@ -3477,9 +3573,14 @@ fn auto_index_hset(
         db_index,
         &[],
         true,
+        false,
+        None,
     )
 }
 
+/// `whole`: `args` carry every field the hash has, so a field they do not name
+/// is gone. Otherwise (`HSET`) it is unchanged and stays indexed.
+#[allow(clippy::too_many_arguments)]
 fn auto_index_hset_inner(
     vector_store: &mut VectorStore,
     text_store: &mut crate::text::store::TextStore,
@@ -3489,10 +3590,16 @@ fn auto_index_hset_inner(
     db_index: u8,
     text_unchanged: &[bytes::Bytes],
     live: bool,
+    whole: bool,
+    only: Option<&bytes::Bytes>,
 ) -> smallvec::SmallVec<[(bytes::Bytes, u64); 4]> {
     let mut inserted: smallvec::SmallVec<[(bytes::Bytes, u64); 4]> = smallvec::SmallVec::new();
-    let matching_names = vector_store.find_matching_index_names_for_db(key, db_index);
+    let mut matching_names = vector_store.find_matching_index_names_for_db(key, db_index);
     let mut text_matching = text_store.find_matching_index_names_for_db(key, db_index);
+    if let Some(only) = only {
+        matching_names.retain(|n| n == only);
+        text_matching.retain(|n| n == only);
+    }
     if !text_unchanged.is_empty() {
         text_matching.retain(|n| !text_unchanged.contains(n));
     }
@@ -3527,6 +3634,7 @@ fn auto_index_hset_inner(
     // HSET, shared between the vector payload index and the BM25 text plane.
     // Whichever consumer reaches a value first analyzes it; the other reads.
     let mut analysis = crate::text::analyzer::AnalysisCache::new();
+    let mut first_vector = false;
 
     for idx_name in matching_names {
         let idx = match vector_store.get_index_mut(&idx_name) {
@@ -3534,6 +3642,20 @@ fn auto_index_hset_inner(
             None => continue,
         };
         let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+
+        // The TAG declarations (separator, CASESENSITIVE) live in the text
+        // index created by the same FT.CREATE.
+        #[cfg(feature = "text-index")]
+        if let Some(text) = text_store.get_index_for_db(&idx_name, db_index) {
+            let rules = text.tag_fields.iter().filter(|t| !t.noindex).map(|t| {
+                crate::vector::filter::payload_index::TagRule {
+                    field: t.field_name.clone(),
+                    separator: t.separator,
+                    case_sensitive: t.case_sensitive,
+                }
+            });
+            idx.payload_index.set_tag_rules(rules);
+        }
 
         // Iterate ALL vector fields defined in the index.
         // For single-field indexes, this is exactly one iteration (backward compatible).
@@ -3550,6 +3672,7 @@ fn auto_index_hset_inner(
             }
 
             if field_idx == 0 {
+                first_vector |= !whole && !idx.key_hash_to_global_id.contains_key(&key_hash);
                 // Default field: use existing top-level segments
                 handle_vector_insert(
                     idx,
@@ -3560,6 +3683,7 @@ fn auto_index_hset_inner(
                     key_hash,
                     insert_lsn,
                     txn_id,
+                    whole,
                     &mut analysis,
                 );
             } else {
@@ -3607,6 +3731,11 @@ fn auto_index_hset_inner(
         }
     }
 
+    // Armed means `index_sync` runs in this process and will read it back.
+    if first_vector && crate::storage::db::index_journal_armed() {
+        vector_store.note_first_vector(db_index, key);
+    }
+
     // TEXT field indexing: use pre-computed text_matching from guard.
     // args[0] is the Redis key; field-value pairs start at args[1..].
     //
@@ -3620,6 +3749,9 @@ fn auto_index_hset_inner(
     for idx_name in text_matching {
         if let Some(idx) = text_store.get_index_mut(&idx_name) {
             let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+            if whole {
+                idx.remove_document(key_hash);
+            }
             let doc_id = idx.index_document_with_lsn_shared(
                 key_hash,
                 key,
@@ -3699,6 +3831,7 @@ fn handle_vector_insert(
     key_hash: u64,
     insert_lsn: u64,
     txn_id: u64,
+    whole: bool,
     analysis: &mut crate::text::analyzer::AnalysisCache,
 ) {
     let blob = match find_vector_blob(args, source_field, dim) {
@@ -3762,7 +3895,16 @@ fn handle_vector_insert(
 
     // Record key_hash → global_id mapping for future metadata-only updates.
     // Bucket-scoped COW, mirroring key_hash_to_key (QP-1 + RSS/CPU wave 4).
-    idx.key_hash_to_global_id.insert(key_hash, global_id);
+    let previous = idx.key_hash_to_global_id.insert(key_hash, global_id);
+    // The fields this HSET does not name still hold for the document; KNN
+    // prefilters look them up under the new id.
+    if let Some(old_gid) = previous.filter(|&old| !whole && old != global_id) {
+        idx.payload_index.carry_over(old_gid, global_id, |field| {
+            args[1..].chunks_exact(2).any(|pair| {
+                matches!(&pair[0], crate::protocol::Frame::BulkString(f) if f.as_ref() == field)
+            })
+        });
+    }
     // B2 (durability): mirror the same key_hash into the checksum map so the
     // two maps never drift — the B3 dedup rescan compares this checksum
     // against a freshly-hashed current value to decide unchanged-vs-changed.
@@ -3871,6 +4013,44 @@ fn update_metadata_only(
     }
 }
 
+/// Give `key`'s vectors the prefilter values of the fields in `args` (the
+/// whole hash) that the payload index holds nothing for: they were written
+/// before the document had a vector.
+pub(crate) fn fill_missing_payload(
+    vector_store: &mut VectorStore,
+    key: &[u8],
+    args: &[crate::protocol::Frame],
+    db_index: u8,
+) {
+    let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
+    let mut analysis = crate::text::analyzer::AnalysisCache::new();
+    for idx_name in vector_store.find_matching_index_names_for_db(key, db_index) {
+        let Some(idx) = vector_store.get_index_mut(&idx_name) else {
+            continue;
+        };
+        let Some(&global_id) = idx.key_hash_to_global_id.get(&key_hash) else {
+            continue;
+        };
+        for pair in args.get(1..).unwrap_or_default().chunks_exact(2) {
+            if let [
+                crate::protocol::Frame::BulkString(name),
+                crate::protocol::Frame::BulkString(value),
+            ] = pair
+                && !name.eq_ignore_ascii_case(&idx.meta.source_field)
+                && !idx.payload_index.holds(name, global_id)
+            {
+                index_payload_field(
+                    &mut idx.payload_index,
+                    name,
+                    value,
+                    global_id,
+                    &mut analysis,
+                );
+            }
+        }
+    }
+}
+
 /// Classify and insert a payload field into the PayloadIndex.
 ///
 /// Shared by both vector-present and metadata-only paths. Detects geo
@@ -3890,6 +4070,7 @@ fn index_payload_field(
     use crate::vector::filter::payload_index::{
         payload_text_index_enabled, tag_value_is_matchable,
     };
+    payload_index.insert_declared_tag(field, value, global_id);
     if let Ok(val_str) = std::str::from_utf8(value) {
         // Geo detection: "lon,lat" pattern (two floats separated by comma)
         if let Some((lon, lat)) = parse_geo_value(val_str) {

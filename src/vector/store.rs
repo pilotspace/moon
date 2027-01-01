@@ -45,6 +45,10 @@ pub struct VectorFieldMeta {
     pub quantization: QuantizationConfig,
     /// Build mode for this field.
     pub build_mode: BuildMode,
+    /// `FT.CREATE` declared the field `FLAT`. The same engine serves it; this is
+    /// what FT.INFO reports, so a client comparing the schema it asked for with
+    /// the one it finds sees the same algorithm.
+    pub flat: bool,
 }
 
 /// Field type variants for mixed-schema indexes (TEXT + VECTOR).
@@ -1697,6 +1701,10 @@ pub struct VectorStore {
     /// live auto-index path wrote meanwhile, which the recovery deletion
     /// probe must not remove (moon#1124). `None` in steady state.
     recovery_live_writes: Option<crate::vector::persistence::live_writes::LiveWriteLedger>,
+    /// `(db, key)` of documents whose `HSET` gave them their first vector.
+    /// Fields written before it are only in the hash; `shard::index_sync`
+    /// reads them back before the next `FT.*` command.
+    first_vectors: Vec<(u8, crate::storage::compact_key::CompactKey)>,
 }
 
 /// Make `mutable`'s global_id allocator resume strictly above `max_gid`, the
@@ -1786,7 +1794,33 @@ impl VectorStore {
             version_token: AtomicU64::new(0),
             prefix_map: crate::util::prefix_map::PrefixMap::new(),
             recovery_live_writes: None,
+            first_vectors: Vec::new(),
         }
+    }
+
+    /// Documents waiting for [`Self::take_first_vectors`].
+    #[inline]
+    pub(crate) fn has_first_vectors(&self) -> bool {
+        !self.first_vectors.is_empty()
+    }
+
+    pub(crate) fn note_first_vector(&mut self, db_index: u8, key: &[u8]) {
+        self.first_vectors.push((db_index, key.into()));
+    }
+
+    /// Hand out the documents recorded by [`Self::note_first_vector`].
+    pub(crate) fn take_first_vectors(
+        &mut self,
+    ) -> Vec<(u8, crate::storage::compact_key::CompactKey)> {
+        std::mem::take(&mut self.first_vectors)
+    }
+
+    /// Put back what a bounded caller did not get to.
+    pub(crate) fn restore_first_vectors(
+        &mut self,
+        rest: impl Iterator<Item = (u8, crate::storage::compact_key::CompactKey)>,
+    ) {
+        self.first_vectors.extend(rest);
     }
 
     /// Start recording live index writes for the boot recovery's deletion
@@ -1941,6 +1975,7 @@ impl VectorStore {
                 metric: meta.metric,
                 quantization: meta.quantization,
                 build_mode: meta.build_mode,
+                flat: false,
             }];
         }
         let collection_id = self.next_collection_id;
@@ -2084,6 +2119,7 @@ impl VectorStore {
                 metric: meta.metric,
                 quantization: meta.quantization,
                 build_mode: meta.build_mode,
+                flat: false,
             }];
         }
 
@@ -4998,6 +5034,7 @@ mod bg_compact_tests {
                 metric: DistanceMetric::L2,
                 quantization: QuantizationConfig::TurboQuant4,
                 build_mode: crate::vector::turbo_quant::collection::BuildMode::Light,
+                flat: false,
             },
             VectorFieldMeta {
                 field_name: Bytes::from_static(b"vec2"),
@@ -5006,6 +5043,7 @@ mod bg_compact_tests {
                 metric: DistanceMetric::L2,
                 quantization: QuantizationConfig::TurboQuant4,
                 build_mode: crate::vector::turbo_quant::collection::BuildMode::Light,
+                flat: false,
             },
         ];
         store.create_index(meta).unwrap();

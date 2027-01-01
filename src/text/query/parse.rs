@@ -5,7 +5,7 @@
 //!   query      = union                         (empty -> EmptyQuery)
 //!   union      = intersect ( '|' intersect )*   (OR — lowest precedence)
 //!   intersect  = factor+                        (implicit AND by juxtaposition)
-//!   factor     = group | field_clause | term
+//!   factor     = '-' factor | group | field_clause | term
 //!   group      = '(' union ')'
 //!   field_clause = '@' name ':' ( tag | numeric | group | term+ )   (field pushed onto leaf Terms)
 //!   tag        = '{' value ( '|' value )* '}'
@@ -208,6 +208,18 @@ impl Parser<'_> {
                 Ok(Some(node))
             }
             Some(b'@') => Ok(Some(self.parse_field_clause(depth)?)),
+            // A leading `-` negates a group or a field clause. `-word` keeps reading as the word,
+            // as it always has: prose holds hyphens, and dropping documents for one is worse.
+            Some(b'-') if matches!(self.input.get(self.pos + 1), Some(b'(' | b'@' | b'-')) => {
+                if depth + 1 >= MAX_DEPTH {
+                    return Err(QueryError::Syntax);
+                }
+                self.pos += 1;
+                match self.parse_factor(depth + 1)? {
+                    Some(node) => Ok(Some(QueryNode::Not(Box::new(node)))),
+                    None => Err(QueryError::Syntax),
+                }
+            }
             // A tag/numeric delimiter or stray closer with no field in front is malformed.
             Some(b'{') | Some(b'}') | Some(b'[') | Some(b']') => Err(QueryError::Syntax),
             Some(_) => Ok(Some(self.parse_term(None)?)),
@@ -292,7 +304,7 @@ impl Parser<'_> {
             if b == b'}' {
                 break;
             }
-            self.pos += 1;
+            self.pos += if b == b'\\' { 2 } else { 1 };
         }
         if self.peek() != Some(b'}') {
             return Err(QueryError::Syntax); // unbalanced
@@ -300,12 +312,24 @@ impl Parser<'_> {
         let body = &self.input[start..self.pos];
         self.pos += 1; // consume '}'
         let mut values = Vec::new();
-        for raw in body.split(|&b| b == b'|') {
-            let v = trim(raw);
+        let mut rest = body;
+        loop {
+            // Next unescaped '|'. An escaped byte is part of the value: clients send
+            // `{New\ York\|NY}` for the one tag `New York|NY`.
+            let mut end = 0;
+            while end < rest.len() && rest[end] != b'|' {
+                end += if rest[end] == b'\\' { 2 } else { 1 };
+            }
+            let end = end.min(rest.len());
+            let v = unescape(trim(&rest[..end]));
             if v.is_empty() {
                 return Err(QueryError::TagInvalid);
             }
-            values.push(Bytes::copy_from_slice(v));
+            values.push(v);
+            match rest.get(end + 1..) {
+                Some(next) if end < rest.len() => rest = next,
+                _ => break,
+            }
         }
         if values.is_empty() {
             return Err(QueryError::TagInvalid);
@@ -357,7 +381,9 @@ impl Parser<'_> {
         self.skip_ws();
         let start = self.pos;
         while let Some(b) = self.peek() {
-            if is_term_byte(b) {
+            if b == b'\\' && self.pos + 1 < self.input.len() {
+                self.pos += 2; // an escaped byte never ends the word
+            } else if is_term_byte(b) {
                 self.pos += 1;
             } else {
                 break;
@@ -377,10 +403,27 @@ impl Parser<'_> {
         let (token, modifier) = classify_term(word)?;
         Ok(QueryNode::Term {
             field,
-            token: Bytes::copy_from_slice(token),
+            token: unescape(token),
             modifier,
         })
     }
+}
+
+/// Drop the backslashes that made the following byte literal.
+fn unescape(s: &[u8]) -> Bytes {
+    if !s.contains(&b'\\') {
+        return Bytes::copy_from_slice(s);
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut it = s.iter().copied();
+    while let Some(b) = it.next() {
+        out.push(if b == b'\\' {
+            it.next().unwrap_or(b)
+        } else {
+            b
+        });
+    }
+    Bytes::from(out)
 }
 
 /// Push `idx` onto every still-unscoped `Term` inside `node` (field-scoped group `@f:(…)`).
@@ -398,6 +441,7 @@ fn push_field(node: &mut QueryNode, idx: usize) {
                 push_field(c, idx);
             }
         }
+        QueryNode::Not(child) => push_field(child, idx),
         QueryNode::Tag { .. } | QueryNode::Numeric { .. } | QueryNode::Empty => {}
     }
 }

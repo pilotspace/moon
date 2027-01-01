@@ -175,11 +175,12 @@ pub(super) fn search_local_raw(
                 ef_defaulted,
                 tuning,
             };
-            let results = fs.segments.search_mvcc(
+            let results = search_additional_field(
+                fs,
+                &idx.key_hash_to_global_id,
                 &query_f32,
                 k,
                 ef_search,
-                &mut fs.scratch,
                 filter_bitmap.as_ref(),
                 &mvcc_ctx,
             );
@@ -194,6 +195,55 @@ pub(super) fn search_local_raw(
                 String::from_utf8_lossy(fname)
             ))))
         }
+    }
+}
+
+/// KNN on a vector field other than the index's first.
+///
+/// `filter` holds ids of the FIRST field, and each field numbers its vectors
+/// itself, so it cannot be handed to this field's segments: the candidates are
+/// matched by key instead. The search widens until `k` of them match or the
+/// whole field has been asked for, so a rare filter on a large field is slow
+/// rather than short of results.
+fn search_additional_field(
+    fs: &mut crate::vector::store::FieldSegments,
+    first_field_ids: &BucketedKeyMap<u32>,
+    query_f32: &[f32],
+    k: usize,
+    ef_search: usize,
+    filter: Option<&roaring::RoaringBitmap>,
+    mvcc: &crate::vector::segment::holder::MvccContext<'_>,
+) -> SmallVec<[SearchResult; 32]> {
+    let Some(filter) = filter else {
+        return fs
+            .segments
+            .search_mvcc(query_f32, k, ef_search, &mut fs.scratch, None, mvcc);
+    };
+    let wanted = k.min(filter.len() as usize);
+    if wanted == 0 {
+        return SmallVec::new();
+    }
+    let total = fs.segments.total_vectors() as usize;
+    let mut fetch = k.saturating_mul(3);
+    loop {
+        let mut found = fs.segments.search_mvcc(
+            query_f32,
+            fetch,
+            ef_search.max(fetch),
+            &mut fs.scratch,
+            None,
+            mvcc,
+        );
+        found.retain(|r| {
+            first_field_ids
+                .get(&r.key_hash)
+                .is_some_and(|&id| filter.contains(id))
+        });
+        if found.len() >= wanted || fetch >= total {
+            found.truncate(k);
+            return found;
+        }
+        fetch = fetch.saturating_mul(4).min(total);
     }
 }
 
@@ -388,11 +438,12 @@ pub fn search_local_filtered_with_text(
                 ef_defaulted,
                 tuning,
             };
-            let results = fs.segments.search_mvcc(
+            let results = search_additional_field(
+                fs,
+                &idx.key_hash_to_global_id,
                 &query_f32,
                 k,
                 ef_search,
-                &mut fs.scratch,
                 filter_bitmap.as_ref(),
                 &mvcc_ctx,
             );
@@ -407,7 +458,7 @@ pub fn search_local_filtered_with_text(
 }
 
 /// Maximum results from a RANGE query to prevent memory explosion.
-const RANGE_HARD_CAP: usize = 10_000;
+pub(crate) const RANGE_HARD_CAP: usize = 10_000;
 
 /// Which direction of a [`SearchResult::distance`] means "better".
 ///

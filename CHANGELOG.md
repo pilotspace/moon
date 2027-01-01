@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow. The LangGraph checkpointer still needs the JSON type.
+  - `FT.CREATE` accepts `SCORE 1.0` and `FLAT`. `FLAT` is served near-exact: see `docs/vector-search-guide.md`.
+  - `FT.CREATE` indexes the hashes that already exist, as RediSearch does, without blocking other commands; `FT.INFO` reports `indexing`. Before, only later writes were indexed until a restart, so re-creating an index lost every document from search.
+  - `FT.SEARCH` honours `RETURN` (with `AS`), `SORTBY`, `LIMIT`, `NOCONTENT`, `WITHSCORES` and `VECTOR_RANGE`. Filters read negation, alternatives, nesting and escaped tags.
+  - `FT.INFO` reports the key prefixes and every field as it was declared, in order, also after a restart.
+  - `MODULE LIST` names a `search` module, version 2.6.0, which these libraries look for.
+
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching
   redis 8.6.1 byte for byte: flags (`on`/`off`, `bcast`, `optin`,
   `caching-yes`, `optout`, `caching-no`, `noloop`, `broken_redirect`), the
@@ -43,6 +50,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The crash matrix steps now run with `pipefail`. Before, a failing `cargo test ... | tee` reported success.
   - The Durability Tests job installs `redis-cli`, which its routed-script guards need. It also runs its nine `#[ignore]`d kill -9 and backup tests, which it had been skipping while passing.
 - **Docs: the production guide's snapshot backup recipe copies the files Moon writes.** It told operators to copy `dump.rdb`, which `BGSAVE` never creates; snapshots are `shard-N/shard-N.rrdshard`.
+- **BEHAVIOUR CHANGE — `FT.SEARCH` replies follow RediSearch more closely.**
+  - Without `RETURN`, a document comes with all its fields. A KNN that does not name its distance with `AS` still answers the key and `__vec_score`.
+  - A distance named with `AS` is RediSearch's: `1 - cos` for COSINE and IP. `__vec_score` keeps its earlier scale, twice that.
+  - Over RESP3, `FT.SEARCH` and `FT.INFO` answer maps. moondb (Python and Rust) reads both shapes.
+  - None of this applies to `FT.SEARCH` inside `MULTI` or Lua.
+
 - **BEHAVIOUR CHANGE — SWAPDB is refused while either database has cold-tier data** (moon#1237). This covers spilled keys, and spill files not yet reclaimed, on any shard. Error: `ERR SWAPDB is not allowed while either database has keys or unreclaimed spill files in the disk-offload cold tier; after deleting or reading back its cold keys, run BGREWRITEAOF (appendonly yes) or BGSAVE (appendonly no) and retry`.
   - If another shard holds a database through the whole bounded check (a few ms), SWAPDB answers `ERR SWAPDB could not check the disk-offload cold tier of every shard, try again` and swaps nothing.
   - Redis never refuses SWAPDB. The alternative, re-tagging spill files at swap time, cannot be made crash-consistent with the logged SWAPDB record without a format change.
@@ -477,6 +490,23 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **A filtered KNN no longer returns documents outside its filter.** Once an index had more than one compacted segment, the graph search of every segment after the first tested the wrong document ids: in a reproduction with 3,000 documents, 86 of 200 results were outside a numeric filter. An index partitioned by a user or tenant tag could answer another user's documents.
+- **Small `k` on a small index no longer misses a true neighbour**: at least 256 candidates are re-ranked with exact distances, not `4 * k`.
+
+- **A document leaves `FT.*` results the moment its key leaves the keyspace** (moon#1243). `DEL` and `UNLINK` reached only the vector index, so full-text, tag and numeric searches returned the deleted document until a restart. Expiry, eviction, an overwriting `SET`, `RENAME`, `MOVE`, `HDEL` of the last field, and any of these from a script reached neither index.
+  - Removals are now recorded where a hash leaves the table, not per command name, and applied before the next `FT.*` command on each shard it reaches. A key past its TTL is left out as soon as `GET` would miss it, whether or not a sweep has reaped it.
+  - A key that is deleted and re-created keeps nothing of its old document. A hash spilled to the cold tier stays searchable.
+  - The first `FT.*` command after a mass expiry pays for that cleanup.
+- **Changing some fields of an indexed hash no longer disturbs the others.** `HSET` of any field, declared or not, took the document out of full-text search for every `TEXT` field the command did not name, until those fields were written again or the server restarted.
+  - `HSET` of the vector alone also lost the `TAG`, `NUMERIC` and `TEXT` values that `<prefilter>=>[KNN …]` reads.
+  - A field removed by `HDEL`, `HGETDEL` or a field TTL now leaves the indexes. It stayed searchable, as text, tag, number and KNN prefilter.
+  - A vector written in a later command than the document's other fields, or written again after `HDEL`, is now found through a KNN prefilter on those fields.
+  - Not covered: `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` do not update the indexes.
+- **A KNN prefilter or `FILTER` on a vector field other than the index's first one matched the wrong documents.** It compared that field's vector numbers with the first field's. It now matches by document. A filter that few documents pass is slower on such a field, because the search widens until it has found them.
+- **KNN `FT.SEARCH` answers the same at every shard count** (moon#1239). At `--shards > 1` the scatter ignored `LIMIT`, searched the default vector field whatever `@field` named, ignored `RANGE` and `SESSION`, and folded a shard's error (unknown index, unknown field, wrong dimension) into an empty or partial page. All of them now answer the bytes `--shards 1` answers.
+  - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
+  - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
+  - Documents at exactly equal distance are ordered by key at `--shards > 1`, so `LIMIT` pages neither repeat nor skip one. `--shards 1` keeps insertion order for such ties.
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`

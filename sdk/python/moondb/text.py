@@ -40,6 +40,7 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, Union, overload
 
+from ._resp import flat_search
 from .types import (
     AggregateStep,
     Avg,
@@ -441,6 +442,7 @@ def _parse_text_search_results(
     """
     del highlight_requested  # reserved for future format-aware parsing
 
+    raw = flat_search(raw)
     if not isinstance(raw, list) or len(raw) < 1:
         return ([], {}) if return_stream_hits else []
 

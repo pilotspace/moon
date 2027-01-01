@@ -165,7 +165,7 @@ pub async fn coordinate_multi_key(
 /// documents exactly like the remote legs do. `cmd_dispatch` also captures the
 /// BGSAVE pre-images of every key it writes (moon#558/#1217), which is why
 /// local legs go through here rather than calling a command body directly.
-fn run_local(
+pub(crate) fn run_local(
     shard_databases: &Arc<ShardDatabases>,
     db_index: usize,
     cached_clock: &CachedClock,
@@ -2818,24 +2818,36 @@ pub async fn coordinate_hotkeys(
 /// the length of a search. Merge input order is unchanged: local first, then
 /// the remote shards in ascending order.
 ///
-/// moon#1238: `filter` is the query's KNN prefilter. It rides to every leg —
-/// one `Arc` shared by refcount, not a deep clone per shard — and a leg that
-/// cannot evaluate it makes the whole query an error
-/// (`vector_scatter::merge_knn_legs`), never an unfiltered or partial answer.
+/// The field and the prefilter ride to every leg (the filter as one `Arc`, not
+/// a deep clone per shard), and a leg's error is the whole query's reply,
+/// never an unfiltered or partial answer (moon#1238, moon#1239). `RANGE`,
+/// `SESSION` and `LIMIT` apply to the merged top `k`, as `--shards 1` applies
+/// them to its own: no single leg knows which of its rows are in it.
+#[allow(clippy::too_many_arguments)]
 pub async fn scatter_vector_search_remote(
-    index_name: Bytes,
-    query_blob: Bytes,
-    k: usize,
-    filter: Option<Arc<crate::vector::filter::FilterExpr>>,
+    search: crate::command::vector_search::FtSearchArgs,
     as_of_lsn: u64,
     my_shard: usize,
     num_shards: usize,
     shard_databases: &Arc<crate::shard::shared_databases::ShardDatabases>,
     dispatch_tx: &Rc<RefCell<Vec<HeapProd<ShardMessage>>>>,
     spsc_notifiers: &[Arc<channel::Notify>],
+    cached_clock: &CachedClock,
     db_index: u8,
 ) -> Frame {
     let _ = shard_databases; // E2 removes
+    let crate::command::vector_search::FtSearchArgs {
+        index_name,
+        field_name,
+        query_blob,
+        k,
+        filter,
+        range,
+        session,
+        offset,
+        count,
+    } = search;
+    let filter = filter.map(Arc::new);
     // moon#1182: REMOTE legs first. The local search used to run before any
     // other shard received its request, so end-to-end latency was local
     // search + hop + slowest remote search instead of hop + slowest search.
@@ -2848,6 +2860,7 @@ pub async fn scatter_vector_search_remote(
         let msg =
             ShardMessage::VectorSearch(Box::new(crate::shard::dispatch::VectorSearchPayload {
                 index_name: index_name.clone(),
+                field_name: field_name.clone(),
                 query_blob: query_blob.clone(),
                 k,
                 filter: filter.clone(),
@@ -2872,6 +2885,7 @@ pub async fn scatter_vector_search_remote(
             &index_name,
             &query_blob,
             k,
+            field_name.as_ref(),
             filter.as_deref(),
             as_of_lsn,
             db_index,
@@ -2897,7 +2911,57 @@ pub async fn scatter_vector_search_remote(
         }
     }
 
-    crate::shard::vector_scatter::merge_knn_legs(&shard_responses, k, filter.is_some())
+    use crate::command::vector_search::ft_search::{
+        RANGE_HARD_CAP, build_hits_page, merge_knn_hits,
+    };
+    let mut hits = match merge_knn_hits(&shard_responses, k) {
+        Ok(hits) => hits,
+        Err(e) => return e,
+    };
+    if let Some(threshold) = range {
+        hits.retain(|h| h.0 <= threshold);
+    }
+    let limit = if range.is_some() {
+        RANGE_HARD_CAP
+    } else {
+        usize::MAX
+    };
+    if let Some(session_key) = session.filter(|_| !hits.is_empty()) {
+        let keys: Vec<Bytes> = hits.iter().map(|h| h.1.clone()).collect();
+        let owner = key_to_shard(&session_key, num_shards);
+        let kept = if owner == my_shard {
+            crate::shard::vector_scatter::claim_session(
+                usize::from(db_index),
+                &session_key,
+                &keys,
+                limit,
+                cached_clock,
+            )
+        } else {
+            let (reply_tx, reply_rx) = channel::oneshot();
+            let msg =
+                ShardMessage::SessionClaim(Box::new(crate::shard::dispatch::SessionClaimPayload {
+                    db_index: usize::from(db_index),
+                    session_key,
+                    keys,
+                    limit,
+                    reply_tx,
+                }));
+            let _ = spsc_send(dispatch_tx, my_shard, owner, msg, spsc_notifiers).await;
+            match reply_rx.recv().await {
+                Ok(kept) => kept,
+                Err(_) => {
+                    return Frame::Error(Bytes::from_static(
+                        b"ERR shard reply channel closed during vector search session",
+                    ));
+                }
+            }
+        };
+        let mut kept = kept.into_iter();
+        hits.retain(|_| kept.next().unwrap_or(false));
+    }
+    hits.truncate(limit);
+    build_hits_page(hits, offset, count)
 }
 
 /// Broadcast an FT.* command (FT.CREATE, FT.DROPINDEX) to ALL shards.
