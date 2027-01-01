@@ -37,6 +37,9 @@ jobs:
         run: cargo build --profile release-fast
       - name: Run the libraries
         run: scripts/agent-libs/run.sh target/release-fast/moon
+        env:
+          # Not under target/, which the Rust cache prunes and restores.
+          VENVS: ${{ runner.temp }}/agent-libs
 
   # The same checks against Redis itself: a check that fails here is wrong, not
   # a moon bug.

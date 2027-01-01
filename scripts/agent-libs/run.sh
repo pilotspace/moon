@@ -15,8 +15,9 @@ VENVS="${VENVS:-$HERE/../../target/agent-libs}"
 PORT="${PORT:-7460}"
 
 venv() { # name requirements-file
-    [ -x "$VENVS/$1/bin/python" ] || python3 -m venv "$VENVS/$1"
-    "$VENVS/$1/bin/pip" install -q --disable-pip-version-check -r "$HERE/$2"
+    # A build cache that prunes target/ can leave half of one behind.
+    "$VENVS/$1/bin/python" -m pip --version >/dev/null 2>&1 || python3 -m venv --clear "$VENVS/$1"
+    "$VENVS/$1/bin/python" -m pip install -q --disable-pip-version-check -r "$HERE/$2"
 }
 venv libs requirements.txt
 
