@@ -315,8 +315,13 @@ fn the_declared_schema_survives_a_restart() {
         guard.kill_now();
         let (guard, mut c) = start(&dir, shards, "yes");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !c.send(&["PING"]).starts_with("+PONG") {
-            assert!(Instant::now() < deadline, "still loading");
+        // PING answers before the last shard has its indexes back.
+        loop {
+            let info = c.send(&["FT.INFO", "idx"]);
+            if !info.starts_with('-') && !info.contains("shards_missing_index") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "still loading: {info}");
             std::thread::sleep(Duration::from_millis(50));
         }
         let back = info_words(&mut c, "attributes");
