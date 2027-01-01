@@ -227,14 +227,14 @@ impl Database {
         let now_secs = self.cached_now;
         let now_ms = self.cached_now_ms;
 
-        // `insert_or_update` invariant: exactly one of the two closures fires
-        // exactly once per call, so the `Cell::take()` below cannot observe
-        // a None value. Annotated for the hot-path unwrap ratchet.
-        #[allow(clippy::expect_used)]
         // moon#1159: keyed by the borrowed slice — the owned `CompactKey` is
         // built only on a miss. `insert_or_update(CompactKey::from(key), ..)`
         // allocated (and dropped) a heap key block on every overwrite of a
         // key longer than 23 bytes.
+        // `insert_or_update` invariant: exactly one of the two closures fires
+        // exactly once per call, so the `Cell::take()` below cannot observe
+        // a None value. Annotated for the hot-path unwrap ratchet.
+        #[allow(clippy::expect_used)]
         let result = self.data.insert_or_update_slice(
             key,
             |existing: &mut Entry| {
