@@ -374,3 +374,81 @@ fn an_evicted_document_leaves_every_result() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A hash spilled to the cold tier left RAM, not the keyspace: it stays
+/// searchable, and leaves the results when it is deleted or expires there.
+#[test]
+fn a_spilled_document_stays_until_it_is_deleted_or_expires() {
+    for shards in SHARD_COUNTS {
+        let dir = common::unique_test_dir(&format!("ft1243-spill-s{shards}"));
+        let (guard, mut c) = spawn(&dir, shards, &["--disk-offload", "enable"]);
+        create_index(&mut c);
+        let pad = "x".repeat(4096);
+        let all: Vec<String> = (0..200).map(|i| format!("d:{i}")).collect();
+        for k in &all {
+            let r = c.send(&[
+                "HSET",
+                k,
+                "body",
+                "common words",
+                "tag",
+                "t",
+                "n",
+                "7",
+                "vec",
+                VEC,
+                "pad",
+                &pad,
+            ]);
+            assert_eq!(r, ":5\r\n", "HSET {k}");
+        }
+        let (gone, rest) = all.split_at(40);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        for k in &gone[..20] {
+            assert_eq!(c.send(&["PEXPIRE", k, "4000"]), ":1\r\n");
+        }
+        let policy = ["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"];
+        assert!(c.send(&policy).starts_with("+OK"));
+        assert!(
+            c.send(&["CONFIG", "SET", "maxmemory", "1"])
+                .starts_with("+OK")
+        );
+        // Written to disk, and not one key lost: spilled, not evicted.
+        let spilled = |c: &mut common::Conn| {
+            let info = c.send(&["INFO"]);
+            let line = info
+                .lines()
+                .find(|l| l.starts_with("spill_batches_flushed:"));
+            line.is_some_and(|l| !l.trim_end().ends_with(":0"))
+        };
+        while !spilled(&mut c) {
+            assert!(Instant::now() < deadline, "nothing spilled");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(c.send(&["DBSIZE"]), ":200\r\n");
+        let _ = c.send(&["CONFIG", "SET", "maxmemory", "0"]);
+        let mut want: Vec<String> = all.clone();
+        want.sort();
+        assert!(
+            Instant::now() < deadline,
+            "the deadline passed during setup"
+        );
+        assert_live(&mut c, &want, &format!("shards={shards} spilled"));
+
+        for k in &gone[20..] {
+            assert_eq!(c.send(&["DEL", k]), ":1\r\n", "DEL {k}");
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(left + Duration::from_millis(50));
+        let mut want = rest.to_vec();
+        want.sort();
+        assert_live(
+            &mut c,
+            &want,
+            &format!("shards={shards} spilled, then gone"),
+        );
+        drop(c);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
