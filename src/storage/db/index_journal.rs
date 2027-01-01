@@ -168,6 +168,14 @@ impl Database {
         }
     }
 
+    /// Run `f`, which moves a value between tiers and removes nothing, and
+    /// drop the records it made.
+    pub(super) fn without_index_removals(&mut self, f: impl FnOnce(&mut Self)) {
+        let before = self.index_journal.removed.len();
+        f(self);
+        self.index_journal.removed.truncate(before);
+    }
+
     /// Withdraw every record of `key`: the caller rebuilds its documents.
     pub(crate) fn forget_index_removal(&mut self, key: &[u8]) {
         self.index_journal.removed.retain(|k| k.as_bytes() != key);
@@ -335,5 +343,26 @@ mod tests {
         db.remove(b"k");
         assert_eq!(taken(&mut db, now), [b"k"]);
         assert!(!db.has_index_removals(now + 11), "no watch left");
+    }
+
+    #[test]
+    fn overwriting_a_hash_still_in_flight_records_it() {
+        arm_index_journal();
+        let now = current_time_ms();
+        let mut db = Database::new();
+        db.spill_inflight_mark(
+            Bytes::from_static(b"k"),
+            crate::storage::db::PendingSpill {
+                req_id: 1,
+                value_type: crate::persistence::kv_page::ValueType::Hash,
+                value_bytes: Bytes::from_static(b"v"),
+                ttl_ms: None,
+            },
+        );
+        db.set_string(b"k", Bytes::from_static(b"now a string"));
+        assert_eq!(taken(&mut db, now), [b"k"]);
+        // A plain new key replaces nothing.
+        db.set_string(b"new", Bytes::from_static(b"x"));
+        assert!(!db.has_index_removals(now));
     }
 }

@@ -442,6 +442,11 @@ fn a_spilled_document_stays_until_it_is_deleted_or_expires() {
         for k in &gone[20..] {
             assert_eq!(c.send(&["DEL", k]), ":1\r\n", "DEL {k}");
         }
+        // Overwritten while only the cold tier holds the hash.
+        let (strings, rest) = rest.split_at(20);
+        for k in strings {
+            assert_eq!(c.send(&["SET", k, "now a string"]), "+OK\r\n", "SET {k}");
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         std::thread::sleep(left + Duration::from_millis(50));
         let mut want = rest.to_vec();

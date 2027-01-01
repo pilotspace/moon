@@ -240,7 +240,8 @@ impl Database {
                     // moon#1232: bringing a cold value back into RAM changes
                     // nothing in the keyspace — a GET must not count.
                     let _quiet = crate::admin::metrics_setup::mute_keyspace_changes();
-                    self.set(key, entry);
+                    // Nor is it an overwrite: the document is still right.
+                    self.without_index_removals(|db| db.set(key, entry));
                 }
                 if let Some(ref mut ci) = self.cold_index {
                     ci.remove(key);

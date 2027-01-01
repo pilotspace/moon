@@ -185,8 +185,10 @@ impl Database {
         // new hot value and become authoritative again after a restart
         // demoted the hot copy (#459). One `is_empty()` load on the write
         // hot path when nothing is spilling, which is the normal case.
+        self.forget_tiered_deadline(key);
+        let mut replaced_tiered = false;
         if !self.spill_inflight_is_empty() {
-            self.spill_inflight_forget(key);
+            replaced_tiered = self.spill_inflight_forget(key);
         }
         // moon#1163: a stream arriving whole is billed at its measured size.
         super::settle_stream_billing(&mut entry);
@@ -305,6 +307,13 @@ impl Database {
             }
             InsertOrUpdate::Inserted(_) => {
                 self.used_memory += new_cost;
+                // moon#1243: the value this write replaces may be a hash only
+                // the cold tier held. Its type is not known here.
+                replaced_tiered |= watch_hashes
+                    && self
+                        .cold_index
+                        .as_ref()
+                        .is_some_and(|ci| ci.len() > 0 && ci.lookup(key).is_some());
                 // moon#1286 review N4: the same reap for a key only the cold
                 // tier held. Its deadline is in the in-RAM index (no I/O),
                 // and the lookup runs only for a NEW hot key while anything
@@ -324,7 +333,7 @@ impl Database {
                 }
             }
         }
-        if replaced_hash {
+        if replaced_hash || (watch_hashes && replaced_tiered) {
             self.journal_key(key);
         }
         // moon#1286: overwriting an entry whose TTL had passed reaps it, as
