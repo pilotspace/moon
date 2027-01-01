@@ -146,6 +146,9 @@ impl Database {
             }
             return false;
         };
+        // The hot deadline index takes over; an expired copy above keeps its
+        // watch, which is what tells the search indexes.
+        self.forget_tiered_deadline(key);
         self.spill_inflight_forget(key);
         // moon#1232: a read's promotion is no keyspace change.
         let _quiet = crate::admin::metrics_setup::mute_keyspace_changes();

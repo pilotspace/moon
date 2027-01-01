@@ -346,6 +346,37 @@ mod tests {
     }
 
     #[test]
+    fn promoting_a_hash_still_in_flight_drops_its_deadline_watch() {
+        arm_index_journal();
+        let now = current_time_ms();
+        let mut db = Database::new();
+        hash(&mut db, b"k");
+        assert!(db.set_expiry(b"k", now + 60_000));
+        let value_bytes = crate::storage::tiered::kv_serde::serialize_collection(
+            &db.get(b"k").unwrap().value.as_redis_value(),
+        )
+        .unwrap();
+        db.remove(b"k");
+        db.journal_tiered(b"k", Some(now + 60_000));
+        db.spill_inflight_mark(
+            Bytes::from_static(b"k"),
+            crate::storage::db::PendingSpill {
+                req_id: 1,
+                value_type: crate::persistence::kv_page::ValueType::Hash,
+                value_bytes: value_bytes.into(),
+                ttl_ms: Some(now + 60_000),
+            },
+        );
+        assert_eq!(db.index_journal.tiered_deadlines.len(), 1);
+        assert!(db.promote_inflight_if_present(b"k", now));
+        assert!(db.index_journal.tiered_deadlines.is_empty());
+        assert!(!db.has_index_removals(now), "a promotion removes nothing");
+        db.remove(b"k");
+        assert_eq!(taken(&mut db, now), [b"k"]);
+        assert!(!db.has_index_removals(now + 60_001), "no watch left");
+    }
+
+    #[test]
     fn overwriting_a_hash_still_in_flight_records_it() {
         arm_index_journal();
         let now = current_time_ms();

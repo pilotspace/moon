@@ -1163,6 +1163,31 @@ mod tests {
         assert_eq!(encode_index(&loaded), bytes);
     }
 
+    /// A document whose `body` has no terms does not count towards that
+    /// field's average length, before or after a restart.
+    #[test]
+    fn an_empty_field_keeps_its_stats_across_a_round_trip() {
+        let mut live = empty_like(&sample_index());
+        for (key, body) in [("t:0", "quick brown fox"), ("t:1", "")] {
+            let kh = xxhash_rust::xxh64::xxh64(key.as_bytes(), 0);
+            let args = frames(&[("title", "hello"), ("body", body)]);
+            live.index_document_with_lsn(kh, key.as_bytes(), &args, 10);
+        }
+        let mut loaded = empty_like(&live);
+        loaded
+            .install_recovered(decode(&encode_index(&live)).expect("decode"))
+            .expect("install");
+        for idx in [&live, &loaded] {
+            let stats: Vec<_> = idx
+                .field_stats
+                .iter()
+                .map(|s| (s.num_docs, s.total_field_length))
+                .collect();
+            assert_eq!(stats, [(2, 2), (1, 3)], "title, body");
+        }
+        assert_eq!(hits(&live, 1, &["quick"]), hits(&loaded, 1, &["quick"]));
+    }
+
     /// moon#1195: postings longer than the flat threshold live in chunked
     /// columns. Their `.tpost` encoding is the same flat rank-order stream, a
     /// decode rebuilds the same columns, and the installed index answers — and
