@@ -542,6 +542,24 @@ pub(crate) fn sync_and_fulfill_drain(
     }
 }
 
+/// [`sync_and_fulfill_drain`], without the fsync where the fold puts it off
+/// (`FoldStream::defers_sync`): the acks then confirm the `write(2)`.
+#[cfg(any(feature = "runtime-monoio", feature = "runtime-tokio"))]
+fn settle_fold_drain(
+    outcome: &mut DrainOutcome,
+    file: &mut std::fs::File,
+    incr_path: PathBuf,
+    ctx: &RecordCtx,
+    stream: Option<FoldStream<'_>>,
+) -> Result<(), MoonError> {
+    if stream.is_some_and(|s| s.defers_sync(ctx)) {
+        outcome.fulfill_acks(true);
+        return Ok(());
+    }
+    super::fsync_agent::sync_gate_for_test();
+    sync_and_fulfill_drain(outcome, file, incr_path)
+}
+
 pub use super::rewrite_overflow::{AOF_REWRITE_OVERFLOW_SPILLED, RewriteOverflow};
 
 /// Bounded variant of [`drain_pending_appends`]: drain at most `max_drain`
@@ -900,7 +918,13 @@ pub(crate) fn do_rewrite_per_shard(
     // stream the live writer was appending to before the fold — so they
     // continue the writer's running db context (`last_db`), not a fresh 0.
     let mut pre_drain = drain_pending_appends_framed(rx, file, pre_drain_bound, last_db, floor)?;
-    sync_and_fulfill_drain(&mut pre_drain, file, PathBuf::from("<aof per-shard incr>"))?;
+    settle_fold_drain(
+        &mut pre_drain,
+        file,
+        PathBuf::from("<aof per-shard incr>"),
+        last_db,
+        stream,
+    )?;
     info!(
         "F6 shard {} phase1 done: drained {} appends ({:.1}ms)",
         shard_id,
@@ -966,7 +990,13 @@ pub(crate) fn do_rewrite_per_shard(
     // prevents an infinite drain loop under sustained high write load where new
     // (post-snapshot) appends arrive faster than we can drain them.
     let mut mid_drain = drain_pending_appends_framed(rx, file, pending_aof_count, last_db, floor)?;
-    sync_and_fulfill_drain(&mut mid_drain, file, PathBuf::from("<aof per-shard incr>"))?;
+    settle_fold_drain(
+        &mut mid_drain,
+        file,
+        PathBuf::from("<aof per-shard incr>"),
+        last_db,
+        stream,
+    )?;
     info!(
         "F6 shard {} phase3 done: drained {} mid-appends ({:.1}ms total)",
         shard_id,
@@ -1254,7 +1284,7 @@ pub(crate) fn do_rewrite_sharded(
     // task #35: continues the writer's running db context (this IS the
     // writer's live `file`).
     let mut pre_drain = drain_pending_appends(rx, file, last_db, floor)?;
-    sync_and_fulfill_drain(&mut pre_drain, file, manifest.incr_path())?;
+    settle_fold_drain(&mut pre_drain, file, manifest.incr_path(), last_db, stream)?;
     info!(
         "TopLevel fold phase1 done: drained {} appends ({:.1}ms)",
         pre_drain.drained,
@@ -1288,7 +1318,7 @@ pub(crate) fn do_rewrite_sharded(
     // at the end of phase 4.  This mirrors the identical bound used by
     // `drain_pending_appends_framed` in `do_rewrite_per_shard`.
     let mut mid_drain = drain_pending_appends_bounded(rx, file, pending_aof_count, last_db, floor)?;
-    sync_and_fulfill_drain(&mut mid_drain, file, manifest.incr_path())?;
+    settle_fold_drain(&mut mid_drain, file, manifest.incr_path(), last_db, stream)?;
     info!(
         "TopLevel fold phase3 done: drained {} mid-appends ({:.1}ms)",
         mid_drain.drained,
@@ -1457,7 +1487,13 @@ pub(crate) fn rewrite_aof_sharded_sync(
     // AppendSync acks (D2 fix: park acks here; fulfill after boundary fsync so
     // clients are never told Synced before the bytes are durable).
     let mut pre_drain = drain_pending_appends_bounded(rx, old_file, usize::MAX, last_db, floor)?;
-    sync_and_fulfill_drain(&mut pre_drain, old_file, aof_path.to_path_buf())?;
+    settle_fold_drain(
+        &mut pre_drain,
+        old_file,
+        aof_path.to_path_buf(),
+        last_db,
+        stream,
+    )?;
     info!(
         "rewrite_aof_sharded_sync (tokio) phase1 done ({:.1}ms)",
         _fold_t0.elapsed().as_secs_f64() * 1000.0
@@ -1490,7 +1526,13 @@ pub(crate) fn rewrite_aof_sharded_sync(
     // the rename in phase 4 → those bytes are lost on restart (D1 bug).
     let mut mid_drain =
         drain_pending_appends_bounded(rx, old_file, pending_aof_count, last_db, floor)?;
-    sync_and_fulfill_drain(&mut mid_drain, old_file, aof_path.to_path_buf())?;
+    settle_fold_drain(
+        &mut mid_drain,
+        old_file,
+        aof_path.to_path_buf(),
+        last_db,
+        stream,
+    )?;
     info!(
         "rewrite_aof_sharded_sync (tokio) phase3 mid-drain done: {} messages ({:.1}ms)",
         mid_drain.drained,

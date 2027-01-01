@@ -39,9 +39,10 @@
 
 use super::*;
 use crate::error::MoonError;
+use crate::persistence::aof::fsync_agent::sync_gate_for_test;
 use crate::persistence::aof::rewrite::resolve_unrunnable_rewrite;
 use crate::persistence::aof::rewrite_overflow::RewriteOverflow;
-use crate::persistence::aof::{AofAck, AofError};
+use crate::persistence::aof::{AofAck, AofError, FsyncPolicy};
 
 /// Payload bytes a fold may keep for its new incr.
 const MAX_RETAINED_BYTES: usize =
@@ -164,13 +165,27 @@ impl FoldTee {
 pub(crate) struct FoldStream<'a> {
     pub(crate) lane: &'a AofLane,
     pub(crate) overflow: &'a RewriteOverflow,
-    /// The fsync policy in force. Under `always` a reply waits for its own
-    /// fsync, which comes after the fold: nothing acknowledged is exposed and
-    /// the position stays with the writer.
-    pub(crate) always: bool,
+    /// The writer's fsync policy (the one in force is read when it matters,
+    /// [`Self::always`]).
+    pub(crate) policy: FsyncPolicy,
 }
 
 impl FoldStream<'_> {
+    /// Whether an ack needs an fsync now. Read AFTER taking the record off the
+    /// queue (`batch_needs_fsync`). Under `always` a reply waits for its own
+    /// fsync, which comes after the fold: nothing acknowledged is exposed and
+    /// the position stays with the writer.
+    fn always(&self) -> bool {
+        crate::persistence::aof::group_commit::batch_needs_fsync(self.policy)
+    }
+
+    /// The fold's drains before [`Self::begin`] need no fsync: their replies
+    /// only wait for the `write(2)`, and a slow disk must not hold them
+    /// (`begin` syncs once they no longer wait).
+    pub(crate) fn defers_sync(&self, ctx: &RecordCtx) -> bool {
+        self.lane.on && !ctx.is_torn() && !self.always()
+    }
+
     /// Hand the old incr's append position to the shard threads for the rest
     /// of the fold (see the module doc). `file`, `ctx` and `floor` are the
     /// writer's; `snapshot` is the fold's snapshot epoch, and every record
@@ -187,7 +202,7 @@ impl FoldStream<'_> {
         snapshot: FoldEpoch,
     ) -> Result<(), MoonError> {
         let lane = self.lane;
-        if !lane.on || self.always {
+        if !lane.on || self.always() {
             return Ok(());
         }
         if ctx.is_torn() {
@@ -263,7 +278,12 @@ impl FoldStream<'_> {
                 );
                 acks.extend(ack);
             }
-            let wrote = write_all(file, &buf);
+            let wrote = write_all(file, &buf).and_then(|()| {
+                if !acks.is_empty() && self.always() {
+                    file.sync_data()?; // switched to `always` meanwhile
+                }
+                Ok(())
+            });
             buf.clear();
             lane.written.store(true, Ordering::Release);
             for ack in acks {
@@ -287,7 +307,7 @@ impl FoldStream<'_> {
                     match core.release(direct, file, idle) {
                         Ok(()) => {
                             lane.count_hold(was, false);
-                            return Ok(());
+                            break;
                         }
                         Err((back, file)) => {
                             direct = back;
@@ -311,9 +331,12 @@ impl FoldStream<'_> {
                     .into());
                 }
                 lane.unhold();
-                return Ok(());
+                break;
             }
         }
+        // What `defers_sync` put off: no reply waits for it any more.
+        sync_gate_for_test();
+        file.sync_data().map_err(io)
     }
 
     /// Bring the new incr up to date and keep it so (see the module doc).
@@ -474,7 +497,7 @@ mod tests {
             FoldStream {
                 lane: &self.lane,
                 overflow: &self.overflow,
-                always: false,
+                policy: FsyncPolicy::EverySec,
             }
         }
         fn write(&self, epoch: FoldEpoch, body: &'static [u8]) {

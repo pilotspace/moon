@@ -26,6 +26,16 @@ const KEYS: usize = 16;
 const PRELOAD: usize = 400_000;
 
 fn start_moon(port: u16, dir: &std::path::Path, shards: usize) -> Child {
+    start_moon_gated(port, dir, shards, None)
+}
+
+/// `gate`: every AOF data fsync waits while this file exists.
+fn start_moon_gated(
+    port: u16,
+    dir: &std::path::Path,
+    shards: usize,
+    gate: Option<&std::path::Path>,
+) -> Child {
     Command::new(common::find_moon_binary())
         .args(["--port", &port.to_string()])
         .args(["--shards", &shards.to_string()])
@@ -34,6 +44,7 @@ fn start_moon(port: u16, dir: &std::path::Path, shards: usize) -> Child {
         .args(["--disk-free-min-pct", "0"])
         .arg("--dir")
         .arg(dir)
+        .envs(gate.map(|g| ("MOON_TEST_AOF_SYNC_GATE", g)))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -205,4 +216,53 @@ fn a_kill_during_a_rewrite_loses_nothing_s1() {
 #[ignore = "spawns real servers"]
 fn a_kill_during_a_rewrite_loses_nothing_s4() {
     kill_during_rewrite(4);
+}
+
+/// Replies wait for the writer until the rewrite's snapshot, never for the
+/// disk: with every AOF fsync held, writes go on through a rewrite request.
+fn writes_go_on_while_the_disk_is_slow(shards: usize) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gate = dir.path().join("hold-fsync");
+    let (_server, port) = common::spawn_listening_guarded(|port| {
+        start_moon_gated(port, dir.path(), shards, Some(&gate))
+    });
+    let mut c = ready(port);
+    for i in 0..1000 {
+        assert!(c.send(&["SET", &format!("k{i}"), "v"]).starts_with("+OK"));
+    }
+    std::fs::write(&gate, b"").expect("gate");
+    start_rewrite(&mut c);
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(2) {
+        let sent = Instant::now();
+        for i in 0..50 {
+            assert!(c.send(&["INCR", &format!("n{i}")]).starts_with(':'));
+        }
+        assert!(
+            sent.elapsed() < Duration::from_secs(1),
+            "50 writes took {:?} while an fsync was held",
+            sent.elapsed()
+        );
+    }
+    assert!(
+        rewrite_running(&mut c),
+        "fixture: the gate holds the rewrite"
+    );
+    std::fs::remove_file(&gate).expect("ungate");
+    while rewrite_running(&mut c) {
+        assert!(begun.elapsed() < Duration::from_secs(60), "rewrite hangs");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "spawns real servers"]
+fn a_slow_disk_does_not_stall_writes_at_a_rewrite_s1() {
+    writes_go_on_while_the_disk_is_slow(1);
+}
+
+#[test]
+#[ignore = "spawns real servers"]
+fn a_slow_disk_does_not_stall_writes_at_a_rewrite_s4() {
+    writes_go_on_while_the_disk_is_slow(4);
 }

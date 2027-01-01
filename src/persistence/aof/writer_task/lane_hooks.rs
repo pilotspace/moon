@@ -113,7 +113,7 @@ pub(super) fn fold_stream<'a>(
     FoldStream {
         lane,
         overflow,
-        always: fsync == FsyncPolicy::Always,
+        policy: fsync,
     }
 }
 

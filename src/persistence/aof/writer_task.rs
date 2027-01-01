@@ -638,7 +638,10 @@ pub async fn aof_writer_task(
                         // (guard disarms with accounting on panic-unwind).
                         let _arm_guard = overflow.arm_scoped();
                         last_db.set_torn(write_error); // moon#1314
-                        if !write_error {
+                        if !write_error
+                            && !lane_hooks::fold_stream(&lane, &overflow, fsync)
+                                .defers_sync(&last_db)
+                        {
                             if let Err(e) = file.flush().and_then(|_| file.sync_data()) {
                                 error!("AOF pre-rewrite sync failed (seq {}): {}", manifest.seq, e);
                             }
@@ -933,11 +936,9 @@ pub async fn aof_writer_task(
                                 // torn-write latch resets (mirrors monoio TopLevel).
                                 // task #35: fresh file — replay starts at db 0. On
                                 // Err the old file is untouched, so last_db stays
-                                // whatever it already was.
-                                Ok(()) => {
-                                    write_error = false;
-                                    last_db.reset();
-                                }
+                                // whatever it already was. `write_error` follows it
+                                // below.
+                                Ok(()) => last_db.reset(),
                                 Err(e) => error!("AOF rewrite failed: {}", e),
                             }
                             // The in-progress flag is released only after the
@@ -1014,7 +1015,11 @@ pub async fn aof_writer_task(
                             // per-shard).
                             if !write_error {
                                 let _ = writer.flush().await;
-                                let _ = writer.get_ref().sync_data().await;
+                                if !lane_hooks::fold_stream(&lane, &overflow, fsync)
+                                    .defers_sync(&last_db)
+                                {
+                                    let _ = writer.get_ref().sync_data().await;
+                                }
                             }
                             let mut sf = writer.into_inner().into_std().await;
                             // #455: on success the fold hands back the handle of
