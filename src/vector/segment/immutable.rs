@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 use crate::vector::aligned_buffer::AlignedBuffer;
 use crate::vector::hnsw::graph::HnswGraph;
 use crate::vector::hnsw::prepared::PreparedTqQuery;
-use crate::vector::hnsw::search::{SearchScratch, hnsw_search_filtered_prepared};
+use crate::vector::hnsw::search::{GraphFilter, SearchScratch, hnsw_search_filtered_prepared};
 #[allow(unused_imports)]
 use crate::vector::hnsw::search_sq::hnsw_search_f32;
 use crate::vector::segment::key_index::KeyHashIndex;
@@ -781,7 +781,7 @@ impl ImmutableSegment {
             ef_search,
             ef_search,
             scratch,
-            allow_bitmap,
+            allow_bitmap.map(|bm| GraphFilter::by_mvcc_row(bm, &self.mvcc)),
             &self.sub_centroid_signs,
             self.sub_sign_bytes_per_vec,
             exact_f16,

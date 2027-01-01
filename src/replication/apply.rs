@@ -404,6 +404,7 @@ pub(crate) fn apply_local(
         if cmd.len() > 3 && cmd[..3].eq_ignore_ascii_case(b"FT.") {
             crate::shard::index_sync::before_ft_command(s, db_idx);
             let resp = apply_ft(s, cmd, args, db_idx);
+            crate::shard::index_backfill::first_slice(s);
             warn_on_error(cmd, &resp);
             return true;
         }
@@ -620,9 +621,8 @@ fn apply_ws_drop(
 
 /// Apply a replicated FT.* index-definition command (FT.CREATE / FT.DROPINDEX
 /// / FT.CONFIG SET) through the same handlers the master's connection layer
-/// uses. Deliberately NO keyspace backfill on live FT.CREATE — master parity:
-/// FT.CREATE never indexes pre-existing keys outside restart recovery (and,
-/// on a replica, the snapshot-load path below).
+/// uses. A live FT.CREATE indexes the documents already here in the background,
+/// as on the master (`shard::index_backfill`).
 fn apply_ft(
     s: &mut crate::shard::slice::ShardSlice,
     cmd: &[u8],
@@ -1232,7 +1232,7 @@ pub(crate) fn load_snapshot(
 /// install the master's definitions, then backfill them from the just-loaded
 /// keyspace. Backfill here is "restart semantics" — the same matching-hash
 /// rescan restart recovery performs (`event_loop.rs`, "Auto-reindex existing
-/// HASH keys"); live FT.CREATE apply deliberately does NOT backfill.
+/// HASH keys"), done at once rather than in the background.
 fn install_snapshot_index_defs(
     s: &mut crate::shard::slice::ShardSlice,
     vec_defs: Option<&[u8]>,

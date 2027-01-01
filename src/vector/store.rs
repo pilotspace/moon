@@ -45,6 +45,10 @@ pub struct VectorFieldMeta {
     pub quantization: QuantizationConfig,
     /// Build mode for this field.
     pub build_mode: BuildMode,
+    /// `FT.CREATE` declared the field `FLAT`. The same engine serves it; this is
+    /// what FT.INFO reports, so a client comparing the schema it asked for with
+    /// the one it finds sees the same algorithm.
+    pub flat: bool,
 }
 
 /// Field type variants for mixed-schema indexes (TEXT + VECTOR).
@@ -1971,6 +1975,7 @@ impl VectorStore {
                 metric: meta.metric,
                 quantization: meta.quantization,
                 build_mode: meta.build_mode,
+                flat: false,
             }];
         }
         let collection_id = self.next_collection_id;
@@ -2114,6 +2119,7 @@ impl VectorStore {
                 metric: meta.metric,
                 quantization: meta.quantization,
                 build_mode: meta.build_mode,
+                flat: false,
             }];
         }
 
@@ -5028,6 +5034,7 @@ mod bg_compact_tests {
                 metric: DistanceMetric::L2,
                 quantization: QuantizationConfig::TurboQuant4,
                 build_mode: crate::vector::turbo_quant::collection::BuildMode::Light,
+                flat: false,
             },
             VectorFieldMeta {
                 field_name: Bytes::from_static(b"vec2"),
@@ -5036,6 +5043,7 @@ mod bg_compact_tests {
                 metric: DistanceMetric::L2,
                 quantization: QuantizationConfig::TurboQuant4,
                 build_mode: crate::vector::turbo_quant::collection::BuildMode::Light,
+                flat: false,
             },
         ];
         store.create_index(meta).unwrap();

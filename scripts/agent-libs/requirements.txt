@@ -1,0 +1,6 @@
+# The libraries as a user installs them today. Raise these on purpose, with a
+# green run: a new release may speak to the server differently.
+redisvl==0.35.0
+redis==8.2.1
+langchain-redis==0.3.1
+numpy==2.6.0

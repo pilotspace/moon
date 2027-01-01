@@ -164,7 +164,7 @@ def mode_bench_moon(args):
     print(f" Moon Server Mode (port {port})")
     print(f"{'=' * 65}")
 
-    r = redis_lib.Redis(port=port, decode_responses=False, socket_timeout=600)
+    r = redis_lib.Redis(port=port, decode_responses=False, protocol=2, socket_timeout=600)
 
     # Verify connectivity
     pong = r.ping()
@@ -370,7 +370,7 @@ def mode_bench_redis(args):
     )
     time.sleep(2)
 
-    r = redis_lib.Redis(port=port, decode_responses=False)
+    r = redis_lib.Redis(port=port, decode_responses=False, protocol=2)
 
     try:
         pid = int(r.info("server")["process_id"])
@@ -967,7 +967,7 @@ def _legacy_bench_redis(vectors, queries, gt, k, ef):
     )
     time.sleep(1)
 
-    r = redis_lib.Redis(port=REDIS_PORT, decode_responses=False)
+    r = redis_lib.Redis(port=REDIS_PORT, decode_responses=False, protocol=2)
     pid = int(r.info("server")["process_id"])
     rss_before = get_rss_mb(pid)
     n, d = vectors.shape

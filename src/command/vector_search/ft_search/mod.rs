@@ -31,6 +31,7 @@
 
 pub mod dispatch;
 pub mod execute;
+mod filter_grammar;
 pub mod parse;
 mod payload_filter;
 #[cfg(all(test, feature = "text-index"))]

@@ -103,6 +103,25 @@ pub fn ft_create(
                 }
             };
             pos += 1;
+        } else if matches_keyword(&args[pos], b"SCORE") {
+            // RediSearch's default document score. RedisVL and everything on
+            // top of it always send `SCORE 1.0`. 1.0 is the neutral value and
+            // is what moon's ranking already does; any other value would have
+            // to scale every relevance score, so it is refused, not ignored.
+            pos += 1;
+            let score = args
+                .get(pos)
+                .and_then(extract_bulk)
+                .and_then(|b| std::str::from_utf8(&b).ok()?.parse::<f64>().ok());
+            match score {
+                Some(1.0) => pos += 1,
+                Some(s) if (0.0..=1.0).contains(&s) => {
+                    return Frame::Error(Bytes::from_static(
+                        b"ERR SCORE other than 1.0 is not supported",
+                    ));
+                }
+                _ => return Frame::Error(Bytes::from_static(b"ERR invalid SCORE value")),
+            }
         } else {
             break;
         }
@@ -130,6 +149,8 @@ pub fn ft_create(
     let mut first_merge_mode = crate::vector::segment::compaction::MergeMode::GraphUnion;
     let mut first_keep_raw: bool = false;
 
+    #[cfg_attr(not(feature = "text-index"), allow(unused_mut, unused_variables))]
+    let mut field_order: Vec<Bytes> = Vec::new();
     // Loop: parse one or more field definitions until args exhausted
     while pos < args.len() {
         let field_name = match extract_bulk(&args[pos]) {
@@ -137,6 +158,7 @@ pub fn ft_create(
             None => return Frame::Error(Bytes::from_static(b"ERR invalid field name")),
         };
         pos += 1;
+        field_order.push(field_name.clone());
 
         // Check for SPARSE field type
         if pos < args.len() && matches_keyword(&args[pos], b"SPARSE") {
@@ -337,6 +359,7 @@ pub fn ft_create(
                     metric: parsed.metric,
                     quantization: parsed.quantization,
                     build_mode: parsed.build_mode,
+                    flat: parsed.flat,
                 });
 
                 if vector_fields.len() > MAX_VECTOR_FIELDS {
@@ -387,12 +410,15 @@ pub fn ft_create(
                 bm25_config,
             );
             text_index.db_index = db_index;
+            text_index.field_order = field_order;
+            let created = index_name.clone();
             if let Err(e) = text_store.create_index(index_name, text_index) {
                 let mut buf = Vec::with_capacity(4 + e.len());
                 buf.extend_from_slice(b"ERR ");
                 buf.extend_from_slice(e.as_bytes());
                 return Frame::Error(Bytes::from(buf));
             }
+            crate::shard::index_backfill::request(&created, db_index);
             return Frame::SimpleString(Bytes::from_static(b"OK"));
         }
         #[cfg(not(feature = "text-index"))]
@@ -462,6 +488,7 @@ pub fn ft_create(
 
     // Build IndexMeta from the first (default) field for backward compatibility
     let default_field = &vector_fields[0];
+    let first_is_flat = default_field.flat;
     let meta = IndexMeta {
         name: index_name,
         dimension: default_field.dimension,
@@ -480,7 +507,12 @@ pub fn ft_create(
         merge_mode: first_merge_mode,
         keep_raw: first_keep_raw,
         db_index,
-        rerank_mult: create_defaults.rerank_mult,
+        // FLAT promises an exact search: re-score as deep as the knob goes.
+        rerank_mult: if first_is_flat {
+            FLAT_RERANK_MULT
+        } else {
+            create_defaults.rerank_mult
+        },
         exact_beam: create_defaults.exact_beam,
     };
 
@@ -519,12 +551,14 @@ pub fn ft_create(
                     bm25_config,
                 );
                 text_index.db_index = db_index;
+                text_index.field_order = field_order;
                 if let Err(e) = text_store.create_index(index_name_clone.clone(), text_index) {
                     // Log but don't fail — vector index already created
                     tracing::warn!("Failed to create text index: {}", e);
                 }
             }
             crate::vector::metrics::increment_indexes();
+            crate::shard::index_backfill::request(&index_name_clone, db_index);
             Frame::SimpleString(Bytes::from_static(b"OK"))
         }
         Err(msg) => {
@@ -536,8 +570,17 @@ pub fn ft_create(
     }
 }
 
+/// How many vectors a `FLAT` field holds in the linear-scan segment before its
+/// first graph build, unless FT.CREATE says otherwise (`COMPACT_THRESHOLD`).
+const FLAT_COMPACT_THRESHOLD: u32 = 10_000;
+
+/// `RERANK_MULT` of a `FLAT` field: the largest FT.CONFIG accepts.
+const FLAT_RERANK_MULT: u32 = 64;
+
 /// Parsed VECTOR field parameters from HNSW num_params [key value ...].
 struct ParsedVectorField {
+    /// Declared `FLAT` rather than `HNSW`.
+    flat: bool,
     dimension: Option<u32>,
     metric: DistanceMetric,
     hnsw_m: u32,
@@ -555,9 +598,13 @@ struct ParsedVectorField {
 /// Parse VECTOR field params: HNSW num_params [TYPE FLOAT32] [DIM n] [DISTANCE_METRIC ...]
 /// Advances `pos` past all consumed args. Returns parsed params or error Frame.
 fn parse_vector_field_params(args: &[Frame], pos: &mut usize) -> Result<ParsedVectorField, Frame> {
-    if *pos >= args.len() || !matches_keyword(&args[*pos], b"HNSW") {
+    // FLAT is accepted and served by the same engine: the mutable segment is a
+    // linear scan, and a FLAT field stays in it up to `FLAT_COMPACT_THRESHOLD`
+    // vectors before the first graph is built.
+    let flat = *pos < args.len() && matches_keyword(&args[*pos], b"FLAT");
+    if *pos >= args.len() || !(flat || matches_keyword(&args[*pos], b"HNSW")) {
         return Err(Frame::Error(Bytes::from_static(
-            b"ERR expected HNSW algorithm",
+            b"ERR expected HNSW or FLAT algorithm",
         )));
     }
     *pos += 1;
@@ -590,7 +637,7 @@ fn parse_vector_field_params(args: &[Frame], pos: &mut usize) -> Result<ParsedVe
     let mut hnsw_m: u32 = 16;
     let mut hnsw_ef_construction: u32 = 200;
     let mut hnsw_ef_runtime: u32 = 0;
-    let mut compact_threshold: u32 = 0;
+    let mut compact_threshold: u32 = if flat { FLAT_COMPACT_THRESHOLD } else { 0 };
     let mut quantization = QuantizationConfig::TurboQuant4;
     let mut quantization_explicit = false;
     let mut build_mode = crate::vector::turbo_quant::collection::BuildMode::Light;
@@ -799,6 +846,7 @@ fn parse_vector_field_params(args: &[Frame], pos: &mut usize) -> Result<ParsedVe
     }
 
     Ok(ParsedVectorField {
+        flat,
         dimension,
         metric,
         hnsw_m,
@@ -889,18 +937,18 @@ mod tests {
     /// distinguishable to a client.
     #[test]
     fn a_wrong_algorithm_keyword_keeps_its_own_message() {
-        let args = vec![bulk(b"FLAT"), bulk(b"6")];
+        let args = vec![bulk(b"SVS-VAMANA"), bulk(b"6")];
         let mut pos = 0usize;
         let Err(err) = parse_vector_field_params(&args, &mut pos) else {
-            panic!("FLAT is not implemented");
+            panic!("SVS-VAMANA is not implemented");
         };
-        assert_eq!(err_text(&err), "ERR expected HNSW algorithm");
+        assert_eq!(err_text(&err), "ERR expected HNSW or FLAT algorithm");
 
         let empty: Vec<Frame> = vec![];
         let mut pos = 0usize;
         let Err(err) = parse_vector_field_params(&empty, &mut pos) else {
             panic!("an empty argument list must not parse");
         };
-        assert_eq!(err_text(&err), "ERR expected HNSW algorithm");
+        assert_eq!(err_text(&err), "ERR expected HNSW or FLAT algorithm");
     }
 }

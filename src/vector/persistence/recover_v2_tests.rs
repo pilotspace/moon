@@ -24,6 +24,7 @@ fn make_meta(name: &str, dim: u32, prefix: &str) -> IndexMeta {
             metric: DistanceMetric::L2,
             quantization: QuantizationConfig::Sq8,
             build_mode: crate::vector::turbo_quant::collection::BuildMode::Light,
+            flat: false,
         }],
         schema_fields: Vec::new(),
         merge_mode: crate::vector::store::MergeMode::default(),

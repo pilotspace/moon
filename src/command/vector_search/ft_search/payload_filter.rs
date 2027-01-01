@@ -25,6 +25,12 @@ pub(super) fn evaluate_filter(
     text_store: Option<&TextStore>,
     db_index: u8,
 ) -> RoaringBitmap {
+    // `Not` complements against every id a document can have. The live count is
+    // not that bound: compaction advances the mutable base past it, and the
+    // newest documents then fell out of every negated filter.
+    let snap = idx.segments.load();
+    let next_id = snap.mutable.global_id_base() + snap.mutable.len() as u32;
+    let total_vectors = total_vectors.max(next_id);
     if idx.payload_index.schema().is_none() {
         let _ = (text_store, db_index);
         return idx.payload_index.evaluate_bitmap(filter, total_vectors);

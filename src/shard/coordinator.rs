@@ -165,7 +165,7 @@ pub async fn coordinate_multi_key(
 /// documents exactly like the remote legs do. `cmd_dispatch` also captures the
 /// BGSAVE pre-images of every key it writes (moon#558/#1217), which is why
 /// local legs go through here rather than calling a command body directly.
-fn run_local(
+pub(crate) fn run_local(
     shard_databases: &Arc<ShardDatabases>,
     db_index: usize,
     cached_clock: &CachedClock,

@@ -8,6 +8,7 @@ use bytes::Bytes;
 
 use crate::protocol::Frame;
 use crate::server::conn::core::{ConnectionContext, ConnectionState};
+use crate::server::conn::ft_reply;
 use crate::server::conn::shared::resolve_ft_search_as_of_lsn;
 use crate::workspace::strip_workspace_prefix_from_response;
 
@@ -158,7 +159,23 @@ pub(super) async fn try_handle_ft_command(
     // that would otherwise live inline in every connection future. The alloc
     // happens only when an FT.* command actually executes — never on the
     // name-mismatch fast path above — and is noise next to the search itself.
-    Box::pin(ft_command_inner(cmd, cmd_args, frame, conn, ctx, responses)).await
+    Box::pin(async move {
+        let plan = match ft_reply::plan(cmd, cmd_args, conn.protocol_version) {
+            Ok(plan) => plan,
+            Err(err_frame) => {
+                responses.push(err_frame);
+                return true;
+            }
+        };
+        let args = plan.engine_args().unwrap_or(cmd_args);
+        let handled = ft_command_inner(cmd, args, frame, conn, ctx, responses).await;
+        crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
+        if handled && let Some(reply) = responses.pop() {
+            responses.push(ft_reply::finish(plan, reply, conn, ctx).await);
+        }
+        handled
+    })
+    .await
 }
 
 async fn ft_command_inner(
