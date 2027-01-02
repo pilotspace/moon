@@ -23,7 +23,7 @@ use crate::storage::tiered::kv_spill::{SpillEntry, build_kv_spill_batch, write_k
 
 /// A database whose `kvs` live ONLY in spill file `file_id` (listed in a
 /// manifest), indexed by the production rebuild — a cold-only key.
-fn cold_db(shard_dir: &Path, file_id: u64, kvs: &[(&str, &str)]) -> Database {
+pub(crate) fn cold_db(shard_dir: &Path, file_id: u64, kvs: &[(&str, &str)]) -> Database {
     let entries: Vec<SpillEntry> = kvs
         .iter()
         .map(|(k, v)| SpillEntry {
@@ -34,7 +34,12 @@ fn cold_db(shard_dir: &Path, file_id: u64, kvs: &[(&str, &str)]) -> Database {
             ttl_ms: None,
         })
         .collect();
-    let batch = build_kv_spill_batch(&entries, file_id).expect("build batch");
+    cold_db_of(shard_dir, file_id, &entries)
+}
+
+/// [`cold_db`] of ready-made spill entries, of any type.
+pub(crate) fn cold_db_of(shard_dir: &Path, file_id: u64, entries: &[SpillEntry]) -> Database {
+    let batch = build_kv_spill_batch(entries, file_id).expect("build batch");
     let byte_size = write_kv_spill_batch(shard_dir, file_id, &batch).expect("write batch");
     let mut manifest =
         ShardManifest::create(&shard_dir.join("shard-0.manifest")).expect("create manifest");
@@ -63,11 +68,11 @@ fn cold_db(shard_dir: &Path, file_id: u64, kvs: &[(&str, &str)]) -> Database {
         .find(|(d, _)| *d == 0)
         .map(|(_, ci)| ci);
     assert!(
-        kvs.iter().all(|(k, _)| !db.is_hot(k.as_bytes())
+        entries.iter().all(|e| !db.is_hot(&e.key)
             && db
                 .cold_index
                 .as_ref()
-                .and_then(|ci| ci.lookup(k.as_bytes()))
+                .and_then(|ci| ci.lookup(&e.key))
                 .is_some()),
         "fixture: every key is cold-only"
     );
@@ -76,7 +81,7 @@ fn cold_db(shard_dir: &Path, file_id: u64, kvs: &[(&str, &str)]) -> Database {
 
 /// A database whose `key` is IN FLIGHT: its hot copy is gone, its payload is
 /// queued for a spill that has not completed (the async spill path).
-fn in_flight_db(key: &'static [u8], value: &'static [u8]) -> Database {
+pub(crate) fn in_flight_db(key: &'static [u8], value: &'static [u8]) -> Database {
     let mut db = Database::new();
     db.spill_inflight_mark(
         Bytes::from_static(key),
@@ -91,13 +96,13 @@ fn in_flight_db(key: &'static [u8], value: &'static [u8]) -> Database {
     db
 }
 
-fn string_of(db: &mut Database, key: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn string_of(db: &mut Database, key: &[u8]) -> Option<Vec<u8>> {
     db.get(key)
         .and_then(|e| e.value.as_bytes_owned())
         .map(|b| b.to_vec())
 }
 
-fn is_ioerr(frame: &Frame) -> bool {
+pub(crate) fn is_ioerr(frame: &Frame) -> bool {
     matches!(frame, Frame::Error(e) if e.starts_with(b"IOERR"))
 }
 

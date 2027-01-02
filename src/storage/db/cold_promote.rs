@@ -111,6 +111,23 @@ impl Database {
         self.promote_cold_outcome(key, now_ms, location, outcome)
     }
 
+    /// Bring a spilled `key` into hot RAM for a writer that opens with its own
+    /// raw `self.data` lookup and would otherwise take the key for missing.
+    ///
+    /// The per-field hash writers and [`Self::set_expiry`] answered "no such
+    /// key" for a key `EXISTS` reports, and changed nothing. Free while this
+    /// database has nothing spilled, else one probe for a hot key. An
+    /// unreadable cold key stays cold and raises the cold fault, which turns
+    /// the reply into `-IOERR`.
+    #[inline]
+    pub(crate) fn bring_spilled_hot(&mut self, key: &[u8]) {
+        if self.cold_index.as_ref().is_some_and(|ci| ci.len() > 0)
+            || !self.spill_inflight_is_empty()
+        {
+            self.promote_cold_if_present(key, self.cached_now_ms);
+        }
+    }
+
     /// Pull `key` back into hot RAM from the IN-FLIGHT spill plane, if it is
     /// there and not TTL-expired. Returns `true` if the key is hot after this
     /// call because of it.

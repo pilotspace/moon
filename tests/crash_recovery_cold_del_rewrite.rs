@@ -800,6 +800,122 @@ fn moved_and_copied_cold_keys_keep_their_values_across_crash() {
     run_move_copy_scenario("move-norw", Stop::Kill9, false);
 }
 
+// ── RENAME / RENAMENX ────────────────────────────────────────────────────────
+
+/// The new name of a probe: `{probe:i}:r` hashes to the shard of `probe:i`.
+fn renamed_key(i: usize) -> String {
+    format!("{{{}}}:r", probe_key(i))
+}
+
+/// A cold source used to panic the shard (`exists` counts a cold key, `remove`
+/// returns only a hot one). By `i % 4`: 0 is RENAMEd and carries a TTL, 1 is
+/// RENAMENXed, 2 is RENAMEd onto a destination that was spilled too, 3 is left
+/// alone (the live neighbour). The old name must be gone and the new one hold
+/// the value — live, and after an optional BGREWRITEAOF and a kill -9.
+fn run_rename_scenario(suffix: &str, rewrite: bool) {
+    const TTL_MS: u64 = 3_600_000;
+    let port = common::reserve_port();
+    let dir = unique_dir(suffix);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    let stop = Stop::Kill9;
+    let mut server = start_moon_with(port, &dir, stop.sweep_secs(), "yes", FSYNC_ALWAYS);
+    wait_for_port(port);
+    let val = probe_value();
+    for i in 0..PROBE_COUNT {
+        match i % 4 {
+            0 => {
+                let px = TTL_MS.to_string();
+                redis_cmd(port, &["SET", &probe_key(i), &val, "PX", &px]);
+            }
+            2 => {
+                redis_set(port, &probe_key(i), &val);
+                redis_set(port, &renamed_key(i), &overwrite_value());
+            }
+            _ => redis_set(port, &probe_key(i), &val),
+        }
+    }
+    write_filler(port);
+    std::thread::sleep(Duration::from_secs(SETTLE_AFTER_FILLER));
+    let heap_files = count_heap_files(&dir);
+    assert!(heap_files > 0, "precondition failed: nothing was spilled");
+
+    let mut refused = Vec::new();
+    for i in (0..PROBE_COUNT).filter(|i| i % 4 != 3) {
+        let (cmd, want) = if i % 4 == 1 {
+            ("RENAMENX", "1")
+        } else {
+            ("RENAME", "OK")
+        };
+        let reply = redis_cmd(port, &[cmd, &probe_key(i), &renamed_key(i)]);
+        if reply != want {
+            refused.push(format!("{cmd} {}: {reply:?}", probe_key(i)));
+        }
+    }
+    let check = |phase: &str| -> Vec<String> {
+        let mut wrong = Vec::new();
+        for i in 0..PROBE_COUNT {
+            let old = redis_get(port, &probe_key(i));
+            let new = redis_get(port, &renamed_key(i));
+            let (want_old, want_new) = if i % 4 == 3 {
+                (Some(val.as_str()), None)
+            } else {
+                (None, Some(val.as_str()))
+            };
+            let ttl: i64 = redis_cmd(port, &["PTTL", &renamed_key(i)])
+                .parse()
+                .expect("PTTL reply");
+            let ttl_ok = match i % 4 {
+                0 => ttl > 0 && ttl <= TTL_MS as i64,
+                3 => ttl == -2,
+                _ => ttl == -1,
+            };
+            if (old.as_deref(), new.as_deref()) != (want_old, want_new) || !ttl_ok {
+                wrong.push(format!(
+                    "{phase} {}: old name {}, new name {}, its value right {}, PTTL {ttl}",
+                    probe_key(i),
+                    old.is_some(),
+                    new.is_some(),
+                    new.as_deref() == want_new
+                ));
+            }
+        }
+        wrong
+    };
+    let mut wrong = check("live");
+    if rewrite {
+        rewrite_and_wait(port, &dir);
+    }
+    std::thread::sleep(Duration::from_secs(SETTLE_SPILLS));
+    let mut server2 = stop_and_restart(port, &dir, &mut server, stop);
+    wrong.extend(check("recovered"));
+    server2.kill_now();
+    finish(&dir, &wrong);
+    assert!(
+        wrong.is_empty() && refused.is_empty(),
+        "RENAME of cold probes: {} refused (first: {:?}), {} probe states wrong (live + after \
+         {}restart; heap files at the rename: {heap_files}); first: {:?}",
+        refused.len(),
+        refused.first(),
+        wrong.len(),
+        if rewrite { "BGREWRITEAOF + " } else { "" },
+        wrong.first()
+    );
+}
+
+/// RENAME / RENAMENX of spilled keys, then BGREWRITEAOF + kill -9.
+#[test]
+#[ignore]
+fn renamed_cold_keys_keep_their_values_across_rewrite_and_crash() {
+    run_rename_scenario("rename-rw", true);
+}
+
+/// The same without a rewrite (the RENAME records replay).
+#[test]
+#[ignore]
+fn renamed_cold_keys_keep_their_values_across_crash() {
+    run_rename_scenario("rename-norw", false);
+}
+
 // ── moon#1236 ────────────────────────────────────────────────────────────────
 
 /// The even probes are overwritten hot WITH a TTL while cold (their old

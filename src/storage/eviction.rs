@@ -1548,7 +1548,7 @@ fn expiring_too_soon_to_spill(entry: &crate::storage::Entry, now_ms: u64) -> boo
 /// caller must retain the hot value and skip the victim — the pre-W2
 /// `unwrap_or_default()` at every call site durably spilled an EMPTY value
 /// body and evicted the key (silent data loss on reload).
-fn build_spill_payload(
+pub(crate) fn build_spill_payload(
     entry: &crate::storage::Entry,
 ) -> Option<(ValueType, Bytes, u8, Option<u64>)> {
     let val_ref = entry.as_redis_value();

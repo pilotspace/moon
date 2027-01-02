@@ -3,13 +3,44 @@
 use bytes::Bytes;
 
 use crate::protocol::Frame;
-use crate::storage::compact_value::RedisValueRef;
+use crate::storage::compact_value::{CompactValue, RedisValueRef};
 use crate::storage::entry::RedisValue;
 
 use crate::storage::db::{
     Database, FieldState, HashTtlCond, WrongType, hash_field_cost, hash_ttl_field_cost,
     hash_ttl_sidecar_box_cost, promote_to_hash_with_ttl,
 };
+
+/// The state of `field` in a hash value, wherever the value came from: a hot
+/// entry, or a spilled one decoded for a read that cannot promote it.
+pub(crate) fn hash_value_field_state(value: &CompactValue, field: &[u8]) -> FieldState {
+    match value.as_redis_value() {
+        RedisValueRef::Hash(map) => {
+            if map.contains_key(field) {
+                FieldState::NoTtl
+            } else {
+                FieldState::Missing
+            }
+        }
+        RedisValueRef::HashListpack(lp) => {
+            if lp.find_pair_index(field).is_some() {
+                FieldState::NoTtl
+            } else {
+                FieldState::Missing
+            }
+        }
+        RedisValueRef::HashWithTtl { fields, ttls, .. } => {
+            if !fields.contains_key(field) {
+                FieldState::Missing
+            } else if let Some(&ms) = ttls.get(field) {
+                FieldState::Ttl(ms)
+            } else {
+                FieldState::NoTtl
+            }
+        }
+        _ => FieldState::Missing,
+    }
+}
 
 impl Database {
     // -- HEXPIRE family (phase 195 / issue #106) ------------------------------
@@ -33,6 +64,7 @@ impl Database {
         ts_ms: u64,
         cond: HashTtlCond,
     ) -> Result<i64, WrongType> {
+        self.bring_spilled_hot(key);
         // 1. Key existence + type check.
         let Some(entry) = self.data.get_mut(key) else {
             return Ok(0);
@@ -189,37 +221,13 @@ impl Database {
     }
 
     /// Tri-state field-existence + TTL state lookup used by HTTL / HEXPIRETIME
-    /// and the HEXPIRE conditional gates.
+    /// and the HEXPIRE conditional gates. HOT entries only: a caller settles a
+    /// spilled key first (see [`hash_value_field_state`]).
     pub fn hash_field_state(&self, key: &[u8], field: &[u8], _now_ms: u64) -> FieldState {
         let Some(entry) = self.data.get(key) else {
             return FieldState::Missing;
         };
-        match entry.value.as_redis_value() {
-            RedisValueRef::Hash(map) => {
-                if map.contains_key(field) {
-                    FieldState::NoTtl
-                } else {
-                    FieldState::Missing
-                }
-            }
-            RedisValueRef::HashListpack(lp) => {
-                if lp.find_pair_index(field).is_some() {
-                    FieldState::NoTtl
-                } else {
-                    FieldState::Missing
-                }
-            }
-            RedisValueRef::HashWithTtl { fields, ttls, .. } => {
-                if !fields.contains_key(field) {
-                    FieldState::Missing
-                } else if let Some(&ms) = ttls.get(field) {
-                    FieldState::Ttl(ms)
-                } else {
-                    FieldState::NoTtl
-                }
-            }
-            _ => FieldState::Missing,
-        }
+        hash_value_field_state(&entry.value, field)
     }
 
     /// Remove the TTL from a field. Returns `true` if the field had a TTL
@@ -227,6 +235,7 @@ impl Database {
     /// Downgrades `HashWithTtl` back to plain `Hash` when the last TTL is
     /// removed.
     pub fn hash_persist_field(&mut self, key: &[u8], field: &[u8]) -> bool {
+        self.bring_spilled_hot(key);
         let Some(entry) = self.data.get_mut(key) else {
             return false;
         };
@@ -388,6 +397,7 @@ impl Database {
     where
         F: AsRef<[u8]>,
     {
+        self.bring_spilled_hot(key);
         let Some(entry) = self.data.get_mut(key) else {
             return Ok((0, false));
         };
@@ -512,6 +522,7 @@ impl Database {
         key: &[u8],
         field: &[u8],
     ) -> Result<Option<Bytes>, WrongType> {
+        self.bring_spilled_hot(key);
         let Some(entry) = self.data.get_mut(key) else {
             return Ok(None);
         };
@@ -622,10 +633,10 @@ impl Database {
                 _ => false,
             });
         if should_delete {
-            // Through `remove_hot` (moon#541): keeps the expiry index in
-            // lock-step and credits the (now empty) entry shell's memory,
-            // which the raw `data.remove` here never did.
-            self.remove_hot(key);
+            // `remove`, as `HDEL` does, not `remove_hot`: a hash that came
+            // back from disk can still have its old copy indexed there, and
+            // leaving that copy behind brought every deleted field back.
+            self.remove(key);
         }
     }
 }

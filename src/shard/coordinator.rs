@@ -445,8 +445,8 @@ pub(crate) async fn execute_txn_on_owner(
 ///   (`must_wait_for_pending_remote`) defers whenever the batch has ANY
 ///   pending remote work, so no write of this connection is in flight when
 ///   this runs and the read cannot overtake one. No `is_hot` gate either:
-///   the owner arm calls the very same `get_version`, which never consults
-///   the cold tier, so both paths answer identically for a spilled key.
+///   the owner arm calls the very same `get_version`, which reads only
+///   in-RAM indexes, so both paths answer identically for a spilled key.
 /// - **Declined owners**: every `ReadVersions` is sent before any reply is
 ///   awaited, so m owners cost one round trip of latency, not m in series.
 ///

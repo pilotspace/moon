@@ -1192,6 +1192,9 @@ pub fn hgetdel(db: &mut Database, args: &[Frame]) -> Frame {
         Err(e) => return e,
     };
 
+    // A spilled hash comes back first, or every field would read as missing.
+    db.bring_spilled_hot(parsed.key);
+
     // Upfront WRONGTYPE check: attempt to read the hash before any mutation.
     // Avoids partially processing fields before surfacing the type error.
     {
@@ -1547,6 +1550,9 @@ pub fn hpersist(db: &mut Database, args: &[Frame]) -> Frame {
         Ok(p) => p,
         Err(e) => return e,
     };
+
+    // A spilled hash comes back first, or every field would read as missing.
+    db.bring_spilled_hot(parsed.key);
 
     // WRONGTYPE probe: borrow as read-only to check the key type before
     // any mutation.  `get_hash_ref_if_alive` returns:

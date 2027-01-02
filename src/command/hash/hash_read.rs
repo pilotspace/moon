@@ -862,7 +862,19 @@ pub fn hrandfield_readonly(db: &Database, args: &[Frame], now_ms: u64) -> Frame 
 
 use super::hash_write::parse_key_and_fields;
 use crate::protocol::FrameVec;
-use crate::storage::db::FieldState;
+use crate::storage::compact_value::CompactValue;
+use crate::storage::db::{FieldState, hash_value_field_state};
+
+/// One field's reply code.
+fn field_ttl_code(state: FieldState, now_ms: u64, map_ttl: &impl Fn(u64, u64) -> i64) -> i64 {
+    match state {
+        FieldState::Missing => -2,
+        FieldState::NoTtl => -1,
+        // already-expired-but-not-reaped: saturating_sub → 0 for remaining,
+        // verbatim abs_ms for absolute-time commands (past timestamp is correct).
+        FieldState::Ttl(abs_ms) => map_ttl(abs_ms, now_ms),
+    }
+}
 
 /// Core driver for HEXPIRETIME / HPEXPIRETIME / HTTL / HPTTL.
 ///
@@ -883,6 +895,32 @@ fn do_hexpiretime_read(
 
     let now_ms = db.now_ms();
 
+    // A key that only the cold tier holds: decode it once for the whole
+    // command. This path has a shared borrow and cannot promote it.
+    if !db.is_hot(parsed.key) {
+        let value = db
+            .get_cold_value(parsed.key, now_ms)
+            .map(CompactValue::from_redis_value);
+        if let Some(v) = &value
+            && !v.is_hash()
+        {
+            return Frame::Error(Bytes::from_static(
+                b"WRONGTYPE Operation against a key holding the wrong kind of value",
+            ));
+        }
+        let codes: Vec<Frame> = parsed
+            .fields
+            .iter()
+            .map(|field| {
+                let state = value
+                    .as_ref()
+                    .map_or(FieldState::Missing, |v| hash_value_field_state(v, field));
+                Frame::Integer(field_ttl_code(state, now_ms, &map_ttl))
+            })
+            .collect();
+        return Frame::Array(FrameVec::from_vec(codes));
+    }
+
     // WRONGTYPE probe — one immutable DashTable lookup.
     // Ok(None)  → key missing; valid — all fields return -2 below.
     // Ok(Some) → hash variant; proceed.
@@ -895,14 +933,7 @@ fn do_hexpiretime_read(
     let mut codes: Vec<Frame> = Vec::with_capacity(parsed.fields.len());
     for field in &parsed.fields {
         let state = db.hash_field_state(parsed.key, field, now_ms);
-        let code: i64 = match state {
-            FieldState::Missing => -2,
-            FieldState::NoTtl => -1,
-            // already-expired-but-not-reaped: saturating_sub → 0 for remaining,
-            // verbatim abs_ms for absolute-time commands (past timestamp is correct).
-            FieldState::Ttl(abs_ms) => map_ttl(abs_ms, now_ms),
-        };
-        codes.push(Frame::Integer(code));
+        codes.push(Frame::Integer(field_ttl_code(state, now_ms, &map_ttl)));
     }
 
     Frame::Array(FrameVec::from_vec(codes))

@@ -736,7 +736,11 @@ impl Database {
     ///
     /// Performs lazy expiry check first. Returns `false` if the key does not
     /// exist (or has already expired). Pass 0 to remove expiry.
+    ///
+    /// A spilled key is brought back first: its deadline lives in its spill
+    /// slot, which only a rewrite of the value can change.
     pub fn set_expiry(&mut self, key: &[u8], expires_at_ms: u64) -> bool {
+        self.bring_spilled_hot(key);
         let now_ms = self.cached_now_ms;
         if Self::check_expired(&self.data, key, now_ms) {
             // moon#541 rides moon#542: HIDE the expired key and queue it for
@@ -840,9 +844,37 @@ impl Database {
         self.birth_counter
     }
 
-    /// Get the version of a key. Returns 0 if not found. No expiry check (WATCH needs raw version).
+    /// Get the version of a key. Returns 0 if not found. No expiry check of a
+    /// hot entry (WATCH needs its raw version).
+    ///
+    /// A spilled key has no entry to carry a version, but it is not missing:
+    /// answering 0 for it let `EXEC` run after another client had deleted the
+    /// key it watched. Its token is drawn from where its value is stored, with
+    /// the top bit set: never 0 and never an entry's 24-bit version. Anything
+    /// that moves the key (a write, a delete, a read that brings it back into
+    /// memory) changes the token, so a watcher aborts at worst once too often.
     pub fn get_version(&self, key: &[u8]) -> u32 {
-        self.data.get(key).map(|e| e.version()).unwrap_or(0)
+        match self.data.get(key) {
+            Some(entry) => entry.version(),
+            None => self.spilled_version(key),
+        }
+    }
+
+    fn spilled_version(&self, key: &[u8]) -> u32 {
+        let now_ms = self.cached_now_ms;
+        let place = if self.spill_inflight_alive(key, now_ms) {
+            self.spill_inflight_req_id(key).unwrap_or(0)
+        } else {
+            match self.cold_location_visible(key) {
+                Some(loc) if loc.ttl_ms.is_none_or(|ttl| now_ms <= ttl) => {
+                    (loc.file_id << 24) ^ (u64::from(loc.page_idx) << 12) ^ u64::from(loc.slot_idx)
+                }
+                _ => return 0,
+            }
+        };
+        // Fibonacci hashing: the high half mixes every input bit.
+        let mixed = (place.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
+        mixed | (1 << 31)
     }
 
     /// Increment version of a key if it exists — the BY-KEY form, which
