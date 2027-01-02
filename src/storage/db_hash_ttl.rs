@@ -64,10 +64,22 @@ impl Database {
         now_ms: u64,
         max_fields: usize,
     ) -> ReapOutcome {
+        self.reap_expired_fields_into(key, now_ms, max_fields, &mut SmallVec::new())
+    }
+
+    /// [`Self::reap_expired_fields_one_hash_at`], leaving the names of the
+    /// fields it took in `to_remove` for the caller to log.
+    pub(crate) fn reap_expired_fields_into(
+        &mut self,
+        key: &[u8],
+        now_ms: u64,
+        max_fields: usize,
+        to_remove: &mut SmallVec<[Bytes; 8]>,
+    ) -> ReapOutcome {
         // --- Pass 1: immutable scan to collect expired field names ----------
         // We clone the field names so we can drop the immutable borrow before
         // the mutable pass.
-        let to_remove: SmallVec<[Bytes; 8]> = match self.data().get(key) {
+        *to_remove = match self.data().get(key) {
             Some(entry) => match entry.value.as_redis_value() {
                 RedisValueRef::HashWithTtl { ttls, .. } => ttls
                     .iter()
@@ -127,7 +139,7 @@ impl Database {
                 ttls,
                 min_expiry_ms,
             } => {
-                for f in &to_remove {
+                for f in to_remove.iter() {
                     if let Some(v) = fields.remove(f.as_ref()) {
                         credit += crate::storage::db::hash_field_cost(f.as_ref(), &v);
                     }

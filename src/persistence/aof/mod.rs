@@ -943,6 +943,11 @@ pub fn serialize_effect_for_log(frame: &Frame, reply: &Frame) -> EffectLog {
     use crate::replication::effect_rewrite::{Propagation, rewrite_effect_for_propagation};
     let now_ms = crate::storage::entry::current_time_ms();
     let mut out = EffectLog::new();
+    if let Frame::Array(args) = frame
+        && let Some(Frame::BulkString(cmd)) = args.first()
+    {
+        out.extend(crate::replication::expired_field::take_record(cmd));
+    }
     match rewrite_effect_for_propagation(frame, reply, now_ms) {
         Propagation::Skip => {}
         Propagation::Rewritten(effect) => out.push(serialize_command(&effect)),

@@ -183,12 +183,24 @@ thread_local! {
 /// `run_active_expiry` uses this to emit a dual-plane `DEL` record for every
 /// key the sweep actually deletes, so an attached replica and the AOF replay
 /// both observe the master's own expiry decision instead of racing their own
-/// independent TTL sweeps. Hash-field TTL reaps (sweep 2) deliberately do
-/// NOT fire `on_removed` in Wave A — see the RFC's accepted-gap note
-/// (replicas run the identical reaper against the identical TTLs, a bounded
-/// divergence documented in CHANGELOG rather than wired up here).
+/// independent TTL sweeps. The hash-field sweep (sweep 2) fires it for a hash
+/// whose last field expired; fields taken from a hash that stays go only to
+/// the sink of [`expire_cycle_direct_scaled`].
 pub fn expire_cycle_direct(db: &mut Database, on_removed: &mut dyn FnMut(&[u8])) {
-    expire_cycle_direct_scaled(db, on_removed, 1);
+    expire_cycle_direct_scaled(db, &mut whole_keys(on_removed), 1);
+}
+
+/// What a sweep removed: the key, and the hash fields it took from it. No
+/// fields: the key itself is gone.
+pub type ExpirySink<'a> = dyn FnMut(&[u8], &[bytes::Bytes]) + 'a;
+
+/// A sink that hears of whole keys only.
+fn whole_keys<'a>(on_removed: &'a mut dyn FnMut(&[u8])) -> impl FnMut(&[u8], &[bytes::Bytes]) + 'a {
+    move |key, fields| {
+        if fields.is_empty() {
+            on_removed(key);
+        }
+    }
 }
 
 /// [`expire_cycle_direct`] with its per-cycle budget multiplied by
@@ -204,7 +216,7 @@ pub fn expire_cycle_direct(db: &mut Database, on_removed: &mut dyn FnMut(&[u8]))
 /// duty-capped fast slices ([`expire_cycle_direct_budget`]).
 pub fn expire_cycle_direct_scaled(
     db: &mut Database,
-    on_removed: &mut dyn FnMut(&[u8]),
+    on_removed: &mut ExpirySink<'_>,
     budget_scale: u32,
 ) -> bool {
     let budget_scale = budget_scale.max(1);
@@ -221,7 +233,7 @@ pub fn expire_cycle_direct_scaled(
 /// Returns whether due work is left (see [`expire_cycle_direct_scaled`]).
 pub fn expire_cycle_direct_budget(
     db: &mut Database,
-    on_removed: &mut dyn FnMut(&[u8]),
+    on_removed: &mut ExpirySink<'_>,
     budget: Duration,
     hash_key_cap: u32,
 ) -> bool {
@@ -298,7 +310,7 @@ fn nothing_due(db: &Database) -> bool {
 /// A key that re-verifies as expired is deleted through the same
 /// `on_removed` sink the probabilistic sweep uses, so it gets the identical
 /// keyspace-notification + dual-plane DEL treatment.
-fn drain_lazy_expired(db: &mut Database, on_removed: &mut dyn FnMut(&[u8])) {
+fn drain_lazy_expired(db: &mut Database, on_removed: &mut ExpirySink<'_>) {
     if !db.has_pending_lazy_expired() {
         return;
     }
@@ -314,7 +326,7 @@ fn drain_lazy_expired(db: &mut Database, on_removed: &mut dyn FnMut(&[u8])) {
             db.remove_lazily(key.as_bytes());
             // moon#1286: a lazily-discovered expiry is an expired key too.
             crate::admin::metrics_setup::record_expired_key();
-            on_removed(key.as_bytes());
+            on_removed(key.as_bytes(), &[]);
             // moon#1013: a lazily-expired key is as gone as a swept one.
             crate::tracking::invalidation::invalidate_server_removed(key.as_bytes());
         }
@@ -363,7 +375,7 @@ fn drain_lazy_expired(db: &mut Database, on_removed: &mut dyn FnMut(&[u8])) {
 fn expire_cycle(db: &mut Database, on_removed: &mut dyn FnMut(&[u8])) {
     let _held = expire_cycle_budget(
         db,
-        on_removed,
+        &mut whole_keys(on_removed),
         Duration::from_millis(1),
         HASH_SWEEP_MAX_KEYS_PER_TICK,
     );
@@ -374,7 +386,7 @@ fn expire_cycle(db: &mut Database, on_removed: &mut dyn FnMut(&[u8])) {
 /// both × its catch-up scale; the fast cycle passes its slice).
 fn expire_cycle_budget(
     db: &mut Database,
-    on_removed: &mut dyn FnMut(&[u8]),
+    on_removed: &mut ExpirySink<'_>,
     budget: Duration,
     hash_key_cap: u32,
 ) -> bool {
@@ -404,7 +416,7 @@ fn expire_cycle_budget(
                 // whole-key removal (not hash-field expiry). A per-thread
                 // striped bump: no shared cache line on the shard tick.
                 crate::admin::metrics_setup::record_expired_key();
-                on_removed(key.as_bytes());
+                on_removed(key.as_bytes(), &[]);
                 // moon#1013: tell CLIENT TRACKING caches the key is gone. One
                 // relaxed load per key when nobody tracks.
                 crate::tracking::invalidation::invalidate_server_removed(key.as_bytes());
@@ -456,6 +468,7 @@ fn expire_cycle_budget(
     // The reap's `get_mut` and the `remove` of an emptied hash are muted.
     let _quiet = crate::admin::metrics_setup::mute_keyspace_changes();
     let mut held_hash = false;
+    let mut reaped = smallvec::SmallVec::new();
     while let Some((ts, key)) = db.peek_due_hash_expiry(hash_now_ms) {
         // moon#1299: the head is a hash an open TXN holds. Its pair stays at
         // the head, so the sweep stops here for this tick; a deferred field
@@ -464,13 +477,23 @@ fn expire_cycle_budget(
             held_hash = true;
             break;
         }
-        let outcome = db.reap_expired_fields_one_hash_at(
+        let outcome = db.reap_expired_fields_into(
             key.as_bytes(),
             hash_now_ms,
             HASH_SWEEP_MAX_FIELDS_PER_KEY,
+            &mut reaped,
         );
         if outcome == ReapOutcome::KeyDeleted {
             db.remove(key.as_bytes());
+            // A whole key is gone, so it is logged like one. Unlogged, a replay
+            // still found the hash and refused the `SET ... NX` or `LPUSH` that
+            // had taken its place, losing an acknowledged write; a replica,
+            // which does not sweep, kept the empty hash.
+            on_removed(key.as_bytes(), &[]);
+        } else if outcome != ReapOutcome::NoOp {
+            // A replica does not judge a field by its own clock, so it keeps
+            // one until it is told (redis's `HDEL` for an expired field).
+            on_removed(key.as_bytes(), &reaped);
         }
         // moon#1013: any reaped field changes the hash a tracking client may
         // have cached. redis 8.6.1 invalidates the key on a field expiry even
@@ -542,7 +565,7 @@ mod tests {
         );
         assert!(db.get(b"exp1013:lazy").is_none(), "lazy read hides it");
         assert_eq!(db.pending_lazy_expired_len(), 1, "queued for the drain");
-        drain_lazy_expired(&mut db, &mut |_| {});
+        drain_lazy_expired(&mut db, &mut |_, _| {});
         assert_eq!(
             tracker.invalidated_keys(),
             vec![Bytes::from_static(b"exp1013:lazy")]

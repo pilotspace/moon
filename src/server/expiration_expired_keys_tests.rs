@@ -50,9 +50,9 @@ fn the_lazy_drain_counts_every_key_once() {
         assert!(db.get(key.as_bytes()).is_none());
     }
     assert_eq!(counted() - before, 0, "a read only hides; the drain counts");
-    drain_lazy_expired(&mut db, &mut |_| {});
+    drain_lazy_expired(&mut db, &mut |_, _| {});
     assert_eq!(counted() - before, 10);
-    drain_lazy_expired(&mut db, &mut |_| {});
+    drain_lazy_expired(&mut db, &mut |_, _| {});
     assert_eq!(
         counted() - before,
         10,
@@ -71,7 +71,7 @@ fn a_key_rewritten_before_the_drain_is_counted_once_by_the_write() {
     assert!(db.get(b"rew1286").is_none());
     db.set(b"rew1286", Entry::new_string(Bytes::from_static(b"live")));
     assert_eq!(counted() - before, 1, "the overwrite reaped it");
-    drain_lazy_expired(&mut db, &mut |_| {});
+    drain_lazy_expired(&mut db, &mut |_, _| {});
     assert_eq!(counted() - before, 1, "the drain skips the fresh value");
     assert!(db.exists(b"rew1286"));
 }

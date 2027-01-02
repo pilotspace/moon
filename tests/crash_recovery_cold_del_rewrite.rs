@@ -834,6 +834,15 @@ fn run_rename_scenario(suffix: &str, rewrite: bool) {
             _ => redis_set(port, &probe_key(i), &val),
         }
     }
+    // -1 without a deadline, -2 for the keys that are not renamed.
+    let deadlines: Vec<String> = (0..PROBE_COUNT)
+        .map(|i| match i % 4 {
+            3 => "-2".to_owned(),
+            _ => redis_cmd(port, &["PEXPIRETIME", &probe_key(i)]),
+        })
+        .collect();
+    let set = deadlines[0].parse::<i64>();
+    assert!(set.is_ok_and(|t| t > 0), "precondition: {}", deadlines[0]);
     write_filler(port);
     std::thread::sleep(Duration::from_secs(SETTLE_AFTER_FILLER));
     let heap_files = count_heap_files(&dir);
@@ -853,7 +862,7 @@ fn run_rename_scenario(suffix: &str, rewrite: bool) {
     }
     let check = |phase: &str| -> Vec<String> {
         let mut wrong = Vec::new();
-        for i in 0..PROBE_COUNT {
+        for (i, set) in deadlines.iter().enumerate() {
             let old = redis_get(port, &probe_key(i));
             let new = redis_get(port, &renamed_key(i));
             let (want_old, want_new) = if i % 4 == 3 {
@@ -861,17 +870,10 @@ fn run_rename_scenario(suffix: &str, rewrite: bool) {
             } else {
                 (None, Some(val.as_str()))
             };
-            let ttl: i64 = redis_cmd(port, &["PTTL", &renamed_key(i)])
-                .parse()
-                .expect("PTTL reply");
-            let ttl_ok = match i % 4 {
-                0 => ttl > 0 && ttl <= TTL_MS as i64,
-                3 => ttl == -2,
-                _ => ttl == -1,
-            };
-            if (old.as_deref(), new.as_deref()) != (want_old, want_new) || !ttl_ok {
+            let deadline = redis_cmd(port, &["PEXPIRETIME", &renamed_key(i)]);
+            if (old.as_deref(), new.as_deref()) != (want_old, want_new) || deadline != *set {
                 wrong.push(format!(
-                    "{phase} {}: old name {}, new name {}, its value right {}, PTTL {ttl}",
+                    "{phase} {}: old name {}, new name {}, its value right {}, deadline {deadline} (was {set})",
                     probe_key(i),
                     old.is_some(),
                     new.is_some(),

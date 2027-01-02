@@ -957,7 +957,7 @@ mod tests {
             let mut reaped = Vec::new();
             let left = crate::server::expiration::expire_cycle_direct_scaled(
                 &mut db,
-                &mut |k| reaped.push(k.to_vec()),
+                &mut |k, _| reaped.push(k.to_vec()),
                 1,
             );
             assert_eq!(reaped, vec![b"free".to_vec()]);

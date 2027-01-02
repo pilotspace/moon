@@ -397,6 +397,16 @@ pub fn pinned_replay_clock_ms() -> Option<u64> {
     PINNED_MS.with(|c| Some(c.get()).filter(|&ms| ms != 0))
 }
 
+/// Whether this thread replays records whose own write time is unknown: a log
+/// older than `MOON.TS`, or a segment an older binary appended. The clock is
+/// then the newest time they can have, so "expired" can be wrong for a record
+/// written while the deadline was still ahead.
+#[inline]
+pub fn replaying_unstamped_records() -> bool {
+    PIN_DEPTH.with(Cell::get) != 0
+        && (LOG_TS_MS.with(Cell::get) == 0 || SEGMENT_MS.with(Cell::get) != 0)
+}
+
 /// Test access to the foreign-segment registry.
 #[cfg(test)]
 pub(crate) mod tests_support {

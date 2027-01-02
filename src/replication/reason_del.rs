@@ -80,6 +80,15 @@ pub(crate) fn serialize_del(key: &[u8]) -> Bytes {
     serialize_command(&frame)
 }
 
+/// Serialize `HDEL <key> <fields>`: hash fields whose deadline passed.
+pub(crate) fn serialize_hdel(key: &[u8], fields: &[Bytes]) -> Bytes {
+    let mut args = Vec::with_capacity(2 + fields.len());
+    args.push(Frame::BulkString(Bytes::from_static(b"HDEL")));
+    args.push(Frame::BulkString(Bytes::copy_from_slice(key)));
+    args.extend(fields.iter().cloned().map(Frame::BulkString));
+    serialize_command(&Frame::Array(crate::protocol::FrameVec::from_vec(args)))
+}
+
 /// Shard-event-loop-context DEL emission (active expiry, background
 /// eviction tick). See module docs.
 ///
@@ -110,6 +119,37 @@ pub(crate) fn record_reason_del(
     wal_kv_log: bool,
     aof_budget: &mut std::time::Duration,
 ) {
+    record_expiry(
+        key,
+        &[],
+        db,
+        wal_writer,
+        repl_backlog,
+        replica_txs,
+        repl_state,
+        shard_id,
+        aof_pool,
+        wal_kv_log,
+        aof_budget,
+    );
+}
+
+/// [`record_reason_del`] for the expiry sweep: with `fields`, only those left
+/// the hash at `key`, and the record is an `HDEL` of them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_expiry(
+    key: &[u8],
+    fields: &[Bytes],
+    db: usize,
+    wal_writer: &mut Option<crate::persistence::wal_v3::segment::WalWriterV3>,
+    repl_backlog: &crate::replication::backlog::SharedBacklog,
+    replica_txs: &mut Vec<crate::shard::dispatch::ReplicaFanout>,
+    repl_state: &Option<crate::replication::state::OffsetHandle>,
+    shard_id: usize,
+    aof_pool: Option<&std::sync::Arc<AofWriterPool>>,
+    wal_kv_log: bool,
+    aof_budget: &mut std::time::Duration,
+) {
     // Task #34 review (defect 2): hoist the exact same no-work gate
     // `wal_append_and_fanout` checks internally to BEFORE `serialize_del`
     // allocates the RESP record. Previously every background-tick removal
@@ -127,7 +167,11 @@ pub(crate) fn record_reason_del(
     ) {
         return;
     }
-    let serialized = serialize_del(key);
+    let serialized = if fields.is_empty() {
+        serialize_del(key)
+    } else {
+        serialize_hdel(key, fields)
+    };
     // #452.4: reason-DELs get the escalated backpressure bound — a dropped
     // record here means restart replay RESURRECTS a key clients were told is
     // gone (strictly worse than a lost client write, which at least matches
