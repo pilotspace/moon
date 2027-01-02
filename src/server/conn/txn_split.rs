@@ -11,8 +11,8 @@
 //! Client libraries wrap plain batches of writes in MULTI, and those need no
 //! more than this. A body that does is still refused: one with WATCH, whose
 //! check has to hold for every write; one with a script or a graph command;
-//! and one with a command that belongs to no single shard. Keys that share a
-//! `{tag}` always run as one transaction.
+//! and one with a command that does not, or may not, belong to a single shard.
+//! Keys that share a `{tag}` always run as one transaction.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +20,7 @@ use bytes::Bytes;
 
 use super::shared::{TxnLocality, analyze_txn_locality};
 use super::util::extract_command;
+use crate::acl::keyspec::{KeyPositions, command_key_positions};
 use crate::protocol::Frame;
 
 /// Resolved once at startup from `--multi-exec-cross-shard`.
@@ -56,7 +57,15 @@ pub(crate) fn split(queue: &[Frame], watching: bool, num_shards: usize) -> Optio
     }
     let mut parts: Vec<Option<Part>> = (0..num_shards).map(|_| None).collect();
     for (slot, frame) in queue.iter().enumerate() {
-        let (cmd, _) = extract_command(frame)?;
+        let (cmd, args) = extract_command(frame)?;
+        // `SORT ... GET p_*` also reads keys only its data names. They may be
+        // on other shards, where the part would read them as missing.
+        if matches!(
+            command_key_positions(cmd, args),
+            KeyPositions::AtPlusComputed(_)
+        ) {
+            return None;
+        }
         let graph = cmd
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"GRAPH."));
@@ -181,6 +190,7 @@ mod tests {
             command(&["SELECT", "1"]),
             command(&["EVAL", "return 1", "1", &a]),
             command(&["GRAPH.QUERY", &a, "MATCH (n) RETURN n"]),
+            command(&["SORT", &a, "BY", "nosort", "GET", "d_*", "STORE", &a]),
         ] {
             let body = [set_a.clone(), set_b.clone(), extra];
             assert!(split(&body, false, 4).is_none(), "{:?}", body[2]);

@@ -110,6 +110,9 @@ All `JSON.*` commands work, with both path syntaxes (`$.a[*]`, filters, slices, 
 
 - `JSON.GET` with several paths answers them in the order they were asked for.
 - A path that names one value twice (`$[0,0]`) selects it once. Redis repeats it.
+- `<` and `>` in a path filter match no booleans. Redis orders false before true.
+- `JSON.RESP` shows a number as the document has it (`3.0`, `1e20`). Redis shows `3` and `1e+20`.
+- `JSON.NUMMULTBY` and `JSON.NUMINCRBY` change nothing when one of the results is too large. Redis keeps the changes before it.
 - Removing a field keeps the order of the others. Redis moves the last field into its place.
 - A write that would nest a document deeper than 127 levels is an error. Redis answers nil for `JSON.SET` and `JSON.MERGE`.
 - `JSON.MSET` that answers an error stores nothing when its keys share a shard.
@@ -117,13 +120,14 @@ All `JSON.*` commands work, with both path syntaxes (`$.a[*]`, filters, slices, 
 - `COPY` of a document to a key on another shard is refused; give the keys a common `{tag}`.
 - `JSON.NUMINCRBY` and `JSON.NUMMULTBY` with an older-style path (`..a`) answer only the last number on RESP3, as on RESP2. There Redis answers every match, with null for what is not a number.
 - `FT.AGGREGATE ... GROUPBY` shows the grouped value plainly in `DIALECT 3` (`9`, where Redis shows `[9]`).
+- `HIGHLIGHT` does not tag a word that holds an escaped punctuation character (`hello\-world`). The document is still found.
 - A numeric field of a JSON index does not hold an array of several numbers.
 
 ## Transactions over several shards
 
 With `--shards` above 1, the keys of a `MULTI` can live on different shards. Moon then runs the commands shard by shard. No other client sees half of one shard's part, but it can see that part before the next has run. A crash can keep some commands and lose others; within a shard it loses only the last ones. Give the keys a common `{tag}` when the transaction must be atomic as a whole.
 
-`EXEC` still answers `CROSSSLOT` and runs nothing when such a transaction uses `WATCH`, a script, a graph command, a command without a key, or one command whose own keys are on several shards. `--multi-exec-cross-shard refuse` makes it answer that for every transaction over several shards.
+`EXEC` still answers `CROSSSLOT` and runs nothing when such a transaction uses `WATCH`, a script, a graph command, a command without a key, `SORT` with a `BY` or `GET` pattern, or one command whose own keys are on several shards. `--multi-exec-cross-shard refuse` makes it answer that for every transaction over several shards.
 
 ---
 
