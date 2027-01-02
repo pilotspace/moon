@@ -157,3 +157,42 @@ pub(crate) fn claim_session(
         )
     })
 }
+
+/// [`claim_session`] on the shard that owns `session_key`, from any shard.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn claim_session_on_owner(
+    db_index: u8,
+    session_key: bytes::Bytes,
+    keys: Vec<bytes::Bytes>,
+    limit: usize,
+    my_shard: usize,
+    num_shards: usize,
+    dispatch_tx: &std::rc::Rc<
+        std::cell::RefCell<Vec<ringbuf::HeapProd<crate::shard::dispatch::ShardMessage>>>,
+    >,
+    spsc_notifiers: &[std::sync::Arc<channel::Notify>],
+    clock: &crate::storage::entry::CachedClock,
+) -> Result<Vec<bool>, Frame> {
+    let db_index = usize::from(db_index);
+    let owner = crate::shard::dispatch::key_to_shard(&session_key, num_shards);
+    if owner == my_shard {
+        return Ok(claim_session(db_index, &session_key, &keys, limit, clock));
+    }
+    let (reply_tx, reply_rx) = channel::oneshot();
+    let msg = crate::shard::dispatch::ShardMessage::SessionClaim(Box::new(
+        crate::shard::dispatch::SessionClaimPayload {
+            db_index,
+            session_key,
+            keys,
+            limit,
+            reply_tx,
+        },
+    ));
+    let _ = crate::shard::coordinator::spsc_send(dispatch_tx, my_shard, owner, msg, spsc_notifiers)
+        .await;
+    reply_rx.recv().await.map_err(|_| {
+        Frame::Error(bytes::Bytes::from_static(
+            b"ERR shard reply channel closed during vector search session",
+        ))
+    })
+}

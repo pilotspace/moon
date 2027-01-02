@@ -445,7 +445,7 @@ pub fn execute_hybrid_search_local(
                         b"ERR invalid sparse query blob (must be pairs of u32+f32 LE)",
                     ));
                 }
-                store.search(&pairs, k_per_stream)
+                store.search(&pairs, k_per_stream, as_of_lsn, |_| true)
             }
             None => {
                 // D-16: user asked for SPARSE but index lacks that sparse field.
@@ -636,7 +636,7 @@ pub(super) fn run_dense_knn(
 
 /// Build the FT.SEARCH response for a hybrid query.
 ///
-/// Shape (same convention as two-way hybrid build_hybrid_response):
+/// Shape (same convention as `sparse_query::build_reply`):
 /// ```text
 /// [ total, key1, [__rrf_score, "0.033"], key2, [...], ..., bm25_hits, N1, dense_hits, N2, sparse_hits, N3 ]
 /// ```
@@ -701,8 +701,13 @@ pub(super) fn resolve_hybrid_doc_key(
             return k.clone();
         }
     }
-    // Fall back to text index's doc_id → key map (BM25-only docs).
-    if let Some(k) = text_index.doc_id_to_key.get(&r.id.0) {
+    // No dense vector: the text index has every document of the index. By key
+    // hash, because `r.id` is a text doc id for a BM25 hit only.
+    if let Some(k) = text_index
+        .key_hash_to_doc_id
+        .get(&r.key_hash)
+        .and_then(|doc_id| text_index.doc_id_to_key.get(doc_id))
+    {
         return k.clone();
     }
     // Final fallback: vec:<id>.

@@ -159,9 +159,11 @@ pub async fn handle_psync_inline_single_shard(
                         if pairs.is_empty() {
                             None
                         } else {
-                            Some(crate::vector::index_persist::serialize_index_metas_v5(
-                                &pairs,
-                            ))
+                            Some(
+                                crate::vector::index_persist::serialize_index_metas_for_replica(
+                                    &pairs,
+                                ),
+                            )
                         }
                     };
                     let text_defs = {

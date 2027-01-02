@@ -38,11 +38,13 @@ pub mod remote_subscriber_map;
 pub mod scatter_aggregate;
 #[cfg(feature = "text-index")]
 pub mod scatter_hybrid;
+pub(crate) mod scatter_sparse;
 /// MA1: write-stall on immutable segment backlog.
 pub mod segment_stall;
 pub mod self_msg;
 pub mod shared_databases;
 pub mod slice;
+pub(crate) mod sparse_hooks;
 /// O3 adaptive busy-poll governor — the spin it gates exists only in the
 /// vendored monoio legacy driver, so the module is monoio-only.
 #[cfg(feature = "runtime-monoio")]

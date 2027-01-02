@@ -89,9 +89,13 @@
 //!   ... (same as v5 fields) ...
 //!   [payload_field_count: u16]                                ← NEW in v6
 //!   Per field:
-//!     [kind: u8 (1 TEXT, 2 TAG, 3 NUMERIC)] [name_len: u16] [name]
+//!     [kind: u8 (1 TEXT, 2 TAG, 3 NUMERIC, 4 SPARSE)] [name_len: u16] [name]
 //!     TEXT only: [weight: f64 LE] [flags: u8 (1 nostem, 2 sortable, 4 noindex)]
+//!     SPARSE only: [max_dim: u32 LE]
 //! ```
+//!
+//! A SPARSE field also makes the writer pick v6, in either mode: no older
+//! format can carry it. A server that does not know kind 4 refuses the file.
 
 use std::io::{self, Read};
 use std::path::Path;
@@ -120,6 +124,7 @@ const VERSION_V6: u8 = 6;
 const PAYLOAD_KIND_TEXT: u8 = 1;
 const PAYLOAD_KIND_TAG: u8 = 2;
 const PAYLOAD_KIND_NUMERIC: u8 = 3;
+const PAYLOAD_KIND_SPARSE: u8 = 4;
 
 /// Default compaction weight used when reading v1/v2 sidecars without a stored weight.
 const DEFAULT_WEIGHT_ON_LOAD: f32 = 1.0;
@@ -160,6 +165,23 @@ pub fn serialize_index_metas(metas: &[&IndexMeta]) -> Vec<u8> {
     )
 }
 
+fn declares_sparse(pairs: &[(&IndexMeta, f32)]) -> bool {
+    pairs
+        .iter()
+        .flat_map(|(m, _)| &m.schema_fields)
+        .any(|f| matches!(f, FieldType::Sparse { .. }))
+}
+
+/// What a replica receives: v5, or v6 when a SPARSE field needs it.
+pub fn serialize_index_metas_for_replica(pairs: &[(&IndexMeta, f32)]) -> Vec<u8> {
+    let version = if declares_sparse(pairs) {
+        VERSION_V6
+    } else {
+        VERSION_V5
+    };
+    serialize_index_metas_versioned(pairs, version)
+}
+
 /// The version the sidecar writer emits (moon#1227 review F5): v6 only when
 /// schema-aware payload indexing is on (`declared_mode`) AND some index
 /// declared a TEXT / TAG / NUMERIC field — the one thing v5 cannot carry.
@@ -171,7 +193,7 @@ fn sidecar_write_version(pairs: &[(&IndexMeta, f32)], declared_mode: bool) -> u8
             .iter()
             .any(|f| !matches!(f, FieldType::Vector(_)))
     };
-    if declared_mode && pairs.iter().any(|(m, _)| declares_payload(m)) {
+    if declares_sparse(pairs) || (declared_mode && pairs.iter().any(|(m, _)| declares_payload(m))) {
         VERSION_V6
     } else {
         VERSION_V5
@@ -280,11 +302,15 @@ fn write_payload_schema(buf: &mut Vec<u8>, schema: &[FieldType]) {
             FieldType::Text { field_name, .. } => (PAYLOAD_KIND_TEXT, field_name),
             FieldType::Tag { field_name } => (PAYLOAD_KIND_TAG, field_name),
             FieldType::Numeric { field_name } => (PAYLOAD_KIND_NUMERIC, field_name),
+            FieldType::Sparse { field_name, .. } => (PAYLOAD_KIND_SPARSE, field_name),
             FieldType::Vector(_) => continue,
         };
         buf.push(kind);
         buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
         buf.extend_from_slice(name);
+        if let FieldType::Sparse { max_dim, .. } = f {
+            buf.extend_from_slice(&max_dim.to_le_bytes());
+        }
         if let FieldType::Text {
             weight,
             nostem,
@@ -322,6 +348,10 @@ fn read_payload_schema(data: &[u8], cursor: &mut usize) -> io::Result<Vec<FieldT
             }
             PAYLOAD_KIND_TAG => FieldType::Tag { field_name },
             PAYLOAD_KIND_NUMERIC => FieldType::Numeric { field_name },
+            PAYLOAD_KIND_SPARSE => FieldType::Sparse {
+                field_name,
+                max_dim: read_u32(data, cursor)?,
+            },
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -925,8 +955,37 @@ mod tests {
                 } => format!("text {field_name:?} {weight} {nostem} {sortable} {noindex}"),
                 FieldType::Tag { field_name } => format!("tag {field_name:?}"),
                 FieldType::Numeric { field_name } => format!("numeric {field_name:?}"),
+                FieldType::Sparse {
+                    field_name,
+                    max_dim,
+                } => format!("sparse {field_name:?} {max_dim}"),
             })
             .collect()
+    }
+
+    /// A SPARSE field survives the sidecar and reaches a replica, whatever the
+    /// payload mode; an index without one is still written as v5.
+    #[test]
+    fn a_sparse_field_is_persisted_in_either_mode() {
+        let plain = payload_schema_meta();
+        let mut meta = plain.clone();
+        meta.schema_fields.push(FieldType::Sparse {
+            field_name: Bytes::from_static(b"splade"),
+            max_dim: 30522,
+        });
+        for data in [
+            serialize_index_metas_for_mode(&[(&meta, 1.0)], false),
+            serialize_index_metas_for_mode(&[(&meta, 1.0)], true),
+            serialize_index_metas_for_replica(&[(&plain, 1.0), (&meta, 1.0)]),
+        ] {
+            let back = deserialize_index_metas(&data).unwrap();
+            let last = back.last().unwrap();
+            assert_eq!(describe(&last.schema_fields), describe(&meta.schema_fields));
+        }
+        assert_eq!(
+            serialize_index_metas_for_replica(&[(&plain, 1.0)])[4],
+            VERSION_V5
+        );
     }
 
     /// moon#1194: v6 persists the declared payload schema. Red before the

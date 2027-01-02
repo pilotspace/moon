@@ -322,6 +322,7 @@ pub(crate) fn drain_spsc_shared(
                         | ShardMessage::PipelineBatchSlotted { .. }
                         | ShardMessage::VectorSearch(_)
                         | ShardMessage::SessionClaim(_)
+                        | ShardMessage::SparseSearch(_)
                         | ShardMessage::VectorCommand { .. }
                         | ShardMessage::DocFreq(_)
                         | ShardMessage::TextSearch(_) => {
@@ -1968,6 +1969,14 @@ pub(crate) fn handle_shard_message_shared(
                 }
             }
         }
+        ShardMessage::SparseSearch(payload) => {
+            let leg = crate::shard::scatter_sparse::run_leg_here(
+                &payload.query,
+                payload.as_of_lsn,
+                payload.db_index,
+            );
+            let _ = payload.reply_tx.send(leg);
+        }
         ShardMessage::SessionClaim(payload) => {
             let _ = payload
                 .reply_tx
@@ -3003,9 +3012,9 @@ pub(crate) fn handle_shard_message_shared(
                 // path); contents stay in sync via the live stream + backfill.
                 let pairs = s.vector_store.collect_index_metas_with_weights();
                 if !pairs.is_empty() {
-                    vector_defs = Some(crate::vector::index_persist::serialize_index_metas_v5(
-                        &pairs,
-                    ));
+                    vector_defs = Some(
+                        crate::vector::index_persist::serialize_index_metas_for_replica(&pairs),
+                    );
                 }
                 let metas = s.text_store.collect_index_metas();
                 if !metas.is_empty() {
@@ -3444,6 +3453,7 @@ pub fn auto_hdel_fields(
         let Some(idx) = vector_store.get_index_mut(&idx_name) else {
             continue;
         };
+        payload_changed |= crate::shard::sparse_hooks::remove_fields(idx, key_hash, &fields);
         let removed_vector_field = fields.iter().any(|field| {
             idx.meta.source_field.as_ref() == field.as_ref()
                 || idx
@@ -3647,6 +3657,7 @@ fn auto_index_hset_inner(
     // Whichever consumer reaches a value first analyzes it; the other reads.
     let mut analysis = crate::text::analyzer::AnalysisCache::new();
     let mut first_vector = false;
+    let mut sparse_changed = false;
 
     for idx_name in matching_names {
         let idx = match vector_store.get_index_mut(&idx_name) {
@@ -3713,6 +3724,9 @@ fn auto_index_hset_inner(
             }
             any_vector_inserted = true;
         }
+
+        sparse_changed |=
+            crate::shard::sparse_hooks::index_fields(idx, key, args, key_hash, insert_lsn, whole);
 
         // Record ONE `(index_name, key_hash)` per index per HSET call — not
         // per vector field — so multi-vector-field indexes don't produce
@@ -3792,7 +3806,7 @@ fn auto_index_hset_inner(
     // Bump version tokens AFTER successful writes (monotonicity-on-success
     // contract). Vector and text bumps are independent — each engine's
     // downstream consumer checks its own token.
-    if !inserted.is_empty() {
+    if !inserted.is_empty() || sparse_changed {
         vector_store.bump_version();
     }
     if any_text_indexed {

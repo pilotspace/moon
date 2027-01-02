@@ -11,10 +11,11 @@
 //! - `execute.rs` — local execution (`search_local`, `search_local_filtered`,
 //!   `search_local_raw`, `SearchRawResult`, `apply_range_filter`,
 //!   `parse_sparse_query_blob`).
-//! - `response.rs` — Frame builders (`build_search_response`, `build_hybrid_response`,
+//! - `response.rs` — Frame builders (`build_search_response`,
 //!   `build_combined_response`), cross-shard `merge_search_results`,
 //!   `parse_ft_search_args`, `extract_score_from_fields`,
 //!   `extract_seeds_from_response`.
+//! - `sparse_query.rs` — everything with a SPARSE clause, at any shard count.
 //! - `dispatch.rs` — top-level `ft_search()` entry and `ft_search_with_graph()`
 //!   orchestration (routing between hybrid / sparse / dense paths, session +
 //!   range handling).
@@ -37,6 +38,7 @@ mod payload_filter;
 #[cfg(all(test, feature = "text-index"))]
 mod payload_schema_tests;
 pub mod response;
+pub mod sparse_query;
 
 // Re-export to preserve the public API path `crate::command::vector_search::ft_search::X`.
 // The glob re-exports pull in all `pub` and `pub(crate)` items at their original
@@ -45,3 +47,4 @@ pub use dispatch::*;
 pub use execute::*;
 pub use parse::*;
 pub use response::*;
+pub(crate) use sparse_query::*;

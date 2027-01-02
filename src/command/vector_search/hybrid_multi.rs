@@ -146,7 +146,7 @@ pub fn execute_hybrid_search_local_raw_streams(
                         b"ERR invalid sparse query blob (must be pairs of u32+f32 LE)",
                     ));
                 }
-                store.search(&pairs, k_per_stream)
+                store.search(&pairs, k_per_stream, as_of_lsn, |_| true)
             }
             None => {
                 return Frame::Error(Bytes::from_static(b"ERR sparse field not defined in index"));
@@ -336,9 +336,11 @@ mod tests {
         text_index
             .doc_id_to_key
             .insert(1, Bytes::from_static(b"doc:one"));
+        text_index.key_hash_to_doc_id.insert(0xAA, 1);
         text_index
             .doc_id_to_key
             .insert(2, Bytes::from_static(b"doc:two"));
+        text_index.key_hash_to_doc_id.insert(0xBB, 2);
 
         let frame = encode_shard_hybrid_partial(&bm25, &dense, &sparse, &text_index, &vec_map);
         let decoded = decode_shard_hybrid_partial(&frame).expect("decode");

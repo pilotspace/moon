@@ -50,7 +50,7 @@ impl PayloadSchema {
                 FieldType::Tag { field_name } => s.tags.push(field_name.clone()),
                 FieldType::Numeric { field_name } => s.numerics.push(field_name.clone()),
                 FieldType::Text { field_name, .. } => s.texts.push(field_name.clone()),
-                FieldType::Vector(_) => {}
+                FieldType::Vector(_) | FieldType::Sparse { .. } => {}
             }
         }
         (!(s.tags.is_empty() && s.numerics.is_empty() && s.texts.is_empty())).then_some(s)

@@ -259,6 +259,8 @@ fn seed(c: &mut Conn, index: &str, metric: &str) {
         dim.as_bytes(),
         b"DISTANCE_METRIC",
         metric.as_bytes(),
+        b"sparse",
+        b"SPARSE",
     ]);
     assert_eq!(
         created,
@@ -466,11 +468,8 @@ fn range_filter_keeps_the_near_results_for_every_metric() {
 /// keeps every fused result under the correct (higher-is-better) comparison and
 /// drops every one of them under the reversed one. Two documents in, two out.
 ///
-/// Only the hybrid site is covered. The sparse-ONLY site cannot be reached from
-/// a live server at all: `SparseStore::insert` has no production caller — HSET
-/// never populates a sparse store — so `sparse_stores` is always empty and that
-/// branch always filters an empty list. Worth knowing, but a separate problem
-/// from #748.
+/// The sparse side contributes no results here; `tests/ft_sparse_search.rs`
+/// covers it.
 #[test]
 fn hybrid_range_keeps_the_high_scoring_documents() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -495,7 +494,7 @@ fn hybrid_range_keeps_the_high_scoring_documents() {
         b"hidx",
         b"*=>[KNN 2 @vec $q]",
         b"SPARSE",
-        b"@vec",
+        b"@sparse",
         b"$sq",
         b"PARAMS",
         b"4",
