@@ -100,6 +100,7 @@ fn move_core_uncounted(src: &mut Database, dst: &mut Database, key: &[u8]) -> Fr
 
     // Move: insert into dst, TTL is carried inside the Entry value
     dst.set(key, entry);
+    dst.journal_value_arrived(key);
     // moon#1086: the key left `src`, where a parked XREADGROUP may wait on it.
     crate::blocking::wakeup::note_unsignalled_removal();
     Frame::Integer(1)
@@ -161,6 +162,7 @@ pub fn copy_core(
     }
 
     dst.set(dst_key, entry);
+    dst.journal_value_arrived(dst_key);
     Frame::Integer(1)
 }
 

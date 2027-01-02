@@ -35,7 +35,11 @@
 //! it was (moon#1243).
 //!
 //! The hooks, and why each exists:
-//! - `HSET` → [`auto_index_hset_public`]: index the hash's vector/text fields.
+//! - `HSET`, `HMSET` and an `HSETNX` that wrote → [`auto_index_hset_public`]:
+//!   index the vector/text fields the command names.
+//! - `HINCRBY`, `HINCRBYFLOAT`, `RENAME`, `COPY`, `MOVE` and every hash write
+//!   inside a script have no hook here: the write is recorded in the database,
+//!   and `after_local_write` indexes it (see `storage::db::index_journal`).
 //! - `DEL`/`UNLINK` → [`auto_delete_documents`] (tombstone the documents, and
 //!   record the delete in the recovery ledger text-only indexes read) and
 //!   [`auto_drop_mq_streams`] (tombstone durable queues so WAL replay does not
@@ -93,9 +97,24 @@ pub(crate) fn hook_kind(cmd: &[u8]) -> HookKind {
         6 if cmd.eq_ignore_ascii_case(b"UNLINK") => HookKind::Delete,
         7 if cmd.eq_ignore_ascii_case(b"FLUSHDB") => HookKind::FlushDb,
         7 if cmd.eq_ignore_ascii_case(b"RESTORE") => HookKind::Restore,
+        5 if cmd.eq_ignore_ascii_case(b"HMSET") => HookKind::Hset,
+        6 if cmd.eq_ignore_ascii_case(b"HSETNX") => HookKind::Hset,
         8 if cmd.eq_ignore_ascii_case(b"FLUSHALL") => HookKind::FlushAll,
         _ => HookKind::None,
     }
+}
+
+/// Whether `cmd` wrote the `field value` pairs its arguments name after the
+/// key, so the indexes can take them from there. `HSETNX` answering 0 wrote
+/// nothing.
+#[inline]
+pub(crate) fn wrote_named_fields(cmd: &[u8], reply: &Frame) -> bool {
+    hook_kind(cmd) == HookKind::Hset
+        && match reply {
+            Frame::Error(_) => false,
+            Frame::Integer(0) => cmd.len() != b"HSETNX".len(),
+            _ => true,
+        }
 }
 
 /// Whether `reply` proves a `DEL`/`UNLINK` removed nothing, so there is
@@ -135,7 +154,9 @@ pub(crate) fn run_post_write_hooks(
     match kind {
         HookKind::None => {}
         HookKind::Hset => {
-            if let Some(Frame::BulkString(key)) = args.first() {
+            if wrote_named_fields(cmd, reply)
+                && let Some(Frame::BulkString(key)) = args.first()
+            {
                 // The `(index, key_hash)` list is for transactional callers
                 // (Plan 166-02); these paths are not txn-aware.
                 let _ = crate::shard::spsc_handler::auto_index_hset_public(
@@ -304,6 +325,39 @@ pub(crate) fn hash_as_hset_args(db: &crate::storage::Database, key: &[u8]) -> Op
     Some(args)
 }
 
+/// `key f1 v1 …` for those of `fields` the live hash under `key` holds, and
+/// `key f …` for those it does not. `None` when `key` holds no live hash.
+pub(crate) fn named_fields_as_args(
+    db: &crate::storage::Database,
+    key: &[u8],
+    fields: &[&[u8]],
+) -> Option<(Vec<Frame>, Vec<Frame>)> {
+    use crate::storage::compact_value::RedisValueRef;
+    let now_ms = db.now_ms();
+    let value = db.peek_if_alive(key, now_ms)?.value.as_redis_value();
+    let bulk = |b: &[u8]| Frame::BulkString(bytes::Bytes::copy_from_slice(b));
+    let (mut held, mut absent) = (vec![bulk(key)], vec![bulk(key)]);
+    for &field in fields {
+        let found = match &value {
+            RedisValueRef::Hash(map) => map.get(field).cloned(),
+            RedisValueRef::HashWithTtl { fields, ttls, .. } => fields
+                .get(field)
+                .filter(|_| ttls.get(field).is_none_or(|&deadline| now_ms < deadline))
+                .cloned(),
+            RedisValueRef::HashListpack(lp) => lp
+                .iter_pairs()
+                .find(|(f, _)| f.as_bytes() == field)
+                .map(|(_, v)| bytes::Bytes::copy_from_slice(&v.as_bytes())),
+            _ => return None,
+        };
+        match found {
+            Some(v) => held.extend([bulk(field), Frame::BulkString(v)]),
+            None => absent.push(bulk(field)),
+        }
+    }
+    Some((held, absent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,10 +368,25 @@ mod tests {
         assert_eq!(hook_kind(b"del"), HookKind::Delete);
         assert_eq!(hook_kind(b"UnLink"), HookKind::Delete);
         assert_eq!(hook_kind(b"hset"), HookKind::Hset);
+        assert_eq!(hook_kind(b"HMSET"), HookKind::Hset);
+        assert_eq!(hook_kind(b"hsetnx"), HookKind::Hset);
         assert_eq!(hook_kind(b"HDEL"), HookKind::Hdel);
         assert_eq!(hook_kind(b"flushdb"), HookKind::FlushDb);
         assert_eq!(hook_kind(b"FLUSHALL"), HookKind::FlushAll);
         assert_eq!(hook_kind(b"restore"), HookKind::Restore);
+    }
+
+    #[test]
+    fn only_a_write_that_happened_is_indexed_from_its_arguments() {
+        for cmd in [&b"HSET"[..], b"hmset", b"HSETNX"] {
+            assert!(wrote_named_fields(cmd, &Frame::Integer(1)));
+            let err = Frame::Error(bytes::Bytes::from_static(b"ERR"));
+            assert!(!wrote_named_fields(cmd, &err));
+        }
+        // HSET answers how many fields are NEW; 0 still wrote.
+        assert!(wrote_named_fields(b"HSET", &Frame::Integer(0)));
+        assert!(!wrote_named_fields(b"hsetnx", &Frame::Integer(0)));
+        assert!(!wrote_named_fields(b"HINCRBY", &Frame::Integer(1)));
     }
 
     #[test]
@@ -339,9 +408,7 @@ mod tests {
             b"HGET",
             b"INCR",
             b"MSET",
-            b"HMSET",
             b"SUNION",
-            b"HSETNX",
             b"RPUSHX",
             b"HINCRBY",
             b"LINSERT",

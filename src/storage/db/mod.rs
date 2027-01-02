@@ -46,7 +46,9 @@ mod ws1_tests;
 
 pub use cold_replay_gate::*;
 pub(crate) use incr::IncrOutcome;
-pub(crate) use index_journal::{arm_index_journal, index_journal_armed, take_recorded_here};
+pub(crate) use index_journal::{
+    Written, arm_index_journal, index_journal_armed, take_recorded_here,
+};
 pub(crate) use kv_ops::{ExpiredRemoval, KeyDeletion};
 pub use lazy_free::{
     LAZY_FREE_THRESHOLD, LAZY_FREE_TICK_BUDGET, lazy_free_pending_anywhere,

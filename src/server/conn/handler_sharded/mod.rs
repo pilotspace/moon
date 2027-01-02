@@ -2836,9 +2836,7 @@ async fn handle_connection_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                             // Auto-index vectors on successful HSET (local write path)
                             // Placed AFTER drop(guard) to avoid DB→vector_store lock order
                             // inversion with the shard event loop (vector_store→DB).
-                            if !matches!(response, Frame::Error(_))
-                                && (cmd.eq_ignore_ascii_case(b"HSET") || cmd.eq_ignore_ascii_case(b"HMSET"))
-                            {
+                            if crate::shard::write_hooks::wrote_named_fields(cmd, &response) {
                                 if let Some(key) = cmd_args.first().and_then(|f| extract_bytes(f)) {
                                     // Phase 166 (Plan 02): if inside an active TXN, tag each
                                     // inserted mutable-HNSW entry with the txn_id so that

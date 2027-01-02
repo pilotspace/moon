@@ -316,6 +316,12 @@ pub fn make_redis_call_fn(
                 }
             }
 
+            // A script's hash writes run none of the index hooks a
+            // connection's do: record them for the indexes' owner.
+            if cmd_is_write && !matches!(frame, Frame::Error(_)) {
+                db.journal_script_write(&cmd_bytes, &frames[1..]);
+            }
+
             // moon#685: a flush issued from Lua has to reach as far as the
             // same flush issued on the connection — `FLUSHDB` the selected
             // database on every shard, `FLUSHALL` every database on every

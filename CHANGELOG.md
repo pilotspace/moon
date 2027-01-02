@@ -862,7 +862,10 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   - `HSET` of the vector alone also lost the `TAG`, `NUMERIC` and `TEXT` values that `<prefilter>=>[KNN …]` reads.
   - A field removed by `HDEL`, `HGETDEL` or a field TTL now leaves the indexes. It stayed searchable, as text, tag, number and KNN prefilter.
   - A vector written in a later command than the document's other fields, or written again after `HDEL`, is now found through a KNN prefilter on those fields.
-  - Not covered: `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` do not update the indexes.
+- **Every command that changes a hash now changes its search document**, run directly, in `MULTI`, from a script or on a replica.
+  - `HSETNX`, `HINCRBY` and `HINCRBYFLOAT` did not update the indexes: the old value stayed searchable and the new one was not found. `HMSET` had the same gap on the default runtime, and in `MULTI` on both.
+  - `RENAME`, `RENAMENX`, `COPY` and `MOVE` left the destination out of the indexes until a restart.
+  - `HSET`, `HMSET`, `HDEL` and `RESTORE` inside a Lua script or function did not reach the indexes at all.
 - **A KNN prefilter or `FILTER` on a vector field other than the index's first one matched the wrong documents.** It compared that field's vector numbers with the first field's. It now matches by document. A filter that few documents pass is slower on such a field, because the search widens until it has found them.
 - **KNN `FT.SEARCH` answers the same at every shard count** (moon#1239). At `--shards > 1` the scatter ignored `LIMIT`, searched the default vector field whatever `@field` named, ignored `RANGE` and `SESSION`, and folded a shard's error (unknown index, unknown field, wrong dimension) into an empty or partial page. All of them now answer the bytes `--shards 1` answers.
   - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
