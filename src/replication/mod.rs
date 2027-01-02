@@ -3,6 +3,7 @@ pub mod apply;
 pub mod backlog;
 pub mod effect_rewrite;
 pub mod expire_rewrite;
+pub(crate) mod expired_field;
 #[cfg(feature = "graph")]
 pub mod graph_sync;
 pub mod handshake;

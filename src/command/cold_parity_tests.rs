@@ -292,7 +292,6 @@ fn spilled(seed: Seed, plane: Plane, dir: &std::path::Path) -> Database {
 /// order of an unordered collection, random choices, a clock tick.
 fn comparable(line: &str, frame: Frame) -> String {
     const UNORDERED: &[&str] = &[
-        "HGETALL",
         "HKEYS",
         "HVALS",
         "HSCAN",
@@ -330,6 +329,14 @@ fn comparable(line: &str, frame: Frame) -> String {
                 other => format!("{other:?} "),
             })
             .collect(),
+        // Sorted by pair, so that a value under the wrong field is seen.
+        ("HGETALL", f) => {
+            let mut leaves = Vec::new();
+            flatten(&f, &mut leaves);
+            let mut pairs: Vec<String> = leaves.chunks(2).map(|p| p.join("=")).collect();
+            pairs.sort();
+            pairs.join(" ")
+        }
         (_, f) if UNORDERED.contains(&name) => {
             let mut leaves = Vec::new();
             flatten(&f, &mut leaves);
@@ -352,8 +359,9 @@ fn flatten(frame: &Frame, out: &mut Vec<String>) {
 }
 
 /// What a command left behind: under each key its value, which hash fields
-/// have a deadline and its stream groups, then the keys' own deadlines.
-fn state(db: &mut Database) -> (String, [u64; 3]) {
+/// have a deadline and its stream groups, then the deadlines themselves, of
+/// the keys and of their hash fields.
+fn state(db: &mut Database) -> (String, Vec<u64>) {
     const KEYS: [&str; 3] = ["K", "L", "T"];
     let values = KEYS
         .map(|k| {
@@ -365,14 +373,25 @@ fn state(db: &mut Database) -> (String, [u64; 3]) {
             format!("{k}: {value:?} fields {fields} groups {groups}")
         })
         .join("\n  ");
-    (
-        values,
-        KEYS.map(|k| db.get(k.as_bytes()).map_or(0, |e| e.expires_at_ms())),
-    )
+    let mut deadlines = Vec::new();
+    for k in KEYS {
+        deadlines.push(db.get(k.as_bytes()).map_or(0, |e| e.expires_at_ms()));
+        let fields = run(db, &format!("HPEXPIRETIME {k} FIELDS 3 f g h"));
+        for i in 0..3 {
+            deadlines.push(match &fields {
+                Frame::Array(items) => match items.get(i) {
+                    Some(Frame::Integer(n)) => u64::try_from(*n).unwrap_or(0),
+                    _ => 0,
+                },
+                _ => 0,
+            });
+        }
+    }
+    (values, deadlines)
 }
 
 /// Equal values, and deadlines set within the same few seconds.
-fn same_state(a: &(String, [u64; 3]), b: &(String, [u64; 3])) -> bool {
+fn same_state(a: &(String, Vec<u64>), b: &(String, Vec<u64>)) -> bool {
     a.0 == b.0
         && a.1
             .iter()
@@ -538,5 +557,68 @@ fn emptying_a_hash_drops_its_old_disk_copy() {
             "",
             "{line}"
         );
+    }
+}
+
+/// A field whose deadline passed while its hash was on disk is missing for a
+/// write too: the spill file still holds it.
+#[test]
+fn a_field_that_expired_on_disk_is_missing_for_a_write() {
+    const SEEDS: [Seed; 2] = [
+        &["HSET K f 1 g 2", "HPEXPIRE K 1000 FIELDS 1 f"],
+        &["HSET K f 1", "HPEXPIRE K 1000 FIELDS 1 f"],
+    ];
+    const CASES: &[(&str, Option<Frame>)] = &[
+        ("HPERSIST K FIELDS 1 f", Some(Frame::Integer(-2))),
+        ("HPEXPIRE K 50000 FIELDS 1 f", Some(Frame::Integer(0))),
+        ("HPEXPIRE K 0 FIELDS 1 f", Some(Frame::Integer(0))),
+        ("HGETDEL K FIELDS 1 f", Some(Frame::Null)),
+        ("HGETEX K PERSIST FIELDS 1 f", Some(Frame::Null)),
+        ("HINCRBY K f 9", None),
+        ("HINCRBYFLOAT K f 1.5", None),
+        ("HSETNX K f 9", None),
+    ];
+    for plane in [Plane::OnDisk, Plane::InFlight] {
+        for seed in SEEDS {
+            for (line, want) in CASES {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let mut hot = seeded(seed);
+                let mut cold = spilled(seed, plane, dir.path());
+                for db in [&mut hot, &mut cold] {
+                    let now = db.now_ms();
+                    db.set_cached_now_ms_for_test(now + 2_000);
+                }
+                let got = run(&mut cold, line);
+                if let Some(want) = want {
+                    let want = Frame::Array(vec![want.clone()].into());
+                    assert_eq!(got, want, "{line}, {plane:?}");
+                }
+                assert_eq!(got, run(&mut hot, line), "{line}, {plane:?}");
+                let (a, b) = (state(&mut hot), state(&mut cold));
+                assert!(same_state(&a, &b), "{line}, {plane:?}\n{a:?}\n{b:?}");
+            }
+        }
+    }
+}
+
+/// After a failed disk read nothing is changed: the reply is an error, and an
+/// errored write is not logged.
+#[test]
+fn a_command_on_several_fields_stops_at_a_failed_read() {
+    use crate::storage::tiered::cold_read::ColdReadFaultReason;
+    for line in [
+        "HPEXPIRE K 50000 FIELDS 2 f g",
+        "HPERSIST K FIELDS 2 f g",
+        "HGETDEL K FIELDS 2 f g",
+    ] {
+        let mut db = seeded(&["HSET K f 1 g 2", "HPEXPIRE K 90000 FIELDS 1 f"]);
+        let before = state(&mut db);
+        db.note_cold_fault(ColdReadFaultReason::FileMissing);
+        let r = run(&mut db, line);
+        assert!(
+            matches!(&r, Frame::Error(e) if e.starts_with(b"IOERR")),
+            "{line}: {r:?}"
+        );
+        assert_eq!(state(&mut db), before, "{line}");
     }
 }
