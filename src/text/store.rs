@@ -625,6 +625,17 @@ impl TextIndex {
                 h.update(&[n.sortable as u8, n.noindex as u8]);
             }
         }
+        // Only where set, so that files of older indexes stay valid.
+        if self.no_stop_words {
+            h.update(b"no-stop-words");
+        }
+        if let Some(schema) = &self.json {
+            h.update(b"json");
+            for f in &schema.fields {
+                h.update(&(f.source.len() as u32).to_le_bytes());
+                h.update(&f.source);
+            }
+        }
         h.digest()
     }
 
@@ -2624,11 +2635,6 @@ impl TextStore {
         name: &[u8],
     ) -> Option<&std::sync::Arc<crate::json::schema::JsonSchema>> {
         self.indexes.get(name)?.json.as_ref()
-    }
-
-    /// Whether any index is `ON JSON`.
-    pub fn has_json_index(&self) -> bool {
-        self.indexes.values().any(|idx| idx.json.is_some())
     }
 
     /// Remove the document of `key` from every index database `db_index` owns

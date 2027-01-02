@@ -375,9 +375,8 @@ fn multi_shard_span_survives_a_crash() {
     );
     let port = m.port;
     m.kill9();
-    let Some(m) = spawn_moon_restart(port, dir.path(), true) else {
-        return;
-    };
+    // The binary ran a moment ago: not starting again is a failure.
+    let m = spawn_moon_restart(port, dir.path(), true).expect("restart after the crash");
     let mut c = Client::connect(m.port);
     for i in 0..20 {
         let key = format!("span:{i}");

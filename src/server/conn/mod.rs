@@ -15,6 +15,8 @@ pub(crate) mod flush_save;
 mod ft_reply;
 #[cfg(feature = "text-index")]
 mod ft_rows;
+#[cfg(feature = "text-index")]
+pub(crate) use ft_rows::expire_cursors as expire_search_cursors;
 #[cfg(feature = "runtime-monoio")]
 pub mod handler_monoio;
 #[cfg(feature = "runtime-tokio")]

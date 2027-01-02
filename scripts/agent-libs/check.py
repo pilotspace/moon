@@ -562,6 +562,8 @@ def store_expiry():
         s.put(("a",), "stays", {"x": 1})
         s.put(("a",), "goes", {"x": 1}, ttl=0.02)  # minutes
         assert s.get(("a",), "stays").value == {"x": 1}
+        # Without this, a write that never happened would look expired.
+        assert s.get(("a",), "goes", refresh_ttl=False).value == {"x": 1}
         time.sleep(1.6)
         assert s.get(("a",), "goes") is None
         assert [o.key for o in s.search(("a",))] == ["stays"]

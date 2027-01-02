@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Every `JSON.*` command, with both path syntaxes and the RESP2 and RESP3 replies of Redis 8. Documents persist, tier to disk, replicate and expire like other keys.
   - `FT.CREATE ... ON JSON` indexes documents by path (`$.a AS a`), including vectors in arrays. `STOPWORDS 0` is accepted.
   - `FT.AGGREGATE` takes `LOAD`, a working `FILTER` (it was parsed and ignored), and `WITHCURSOR`; `FT.CURSOR READ` and `DEL` page through the rows.
+  - Without `PREFIX`, an `ON JSON` index covers every document, vectors included. Hash indexes keep their behaviour.
+  - A filter in a path nests at most 16 levels deep; a deeper one is an error.
   - A binary older than this one cannot read a snapshot or log that holds a JSON document.
 
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching

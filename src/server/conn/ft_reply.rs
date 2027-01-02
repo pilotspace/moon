@@ -602,19 +602,23 @@ async fn finish_search(
         Order::Engine => {}
         Order::Reversed => hits.reverse(),
         Order::Field { field, desc } => {
+            let mut shown: Vec<Frame> = Vec::new();
             let stored = if hits.iter().all(|h| h.said(field).is_some()) {
                 Vec::new()
             } else if let Some(schema) = &schema {
-                read_paths(
-                    &reach,
-                    &keys_of(&hits),
-                    &[schema.resolve(field)],
-                    plan.dialect,
-                )
-                .await?
-                .into_iter()
-                .map(|row| row.and_then(|mut r| r.pop()).unwrap_or(Frame::Null))
-                .collect()
+                // Sorted by the plain value, shown as the dialect has it.
+                let paths = [schema.resolve(field)];
+                let rows = read_paths(&reach, &keys_of(&hits), &paths, &[1, plan.dialect]).await?;
+                let (plain, as_shown) = rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut row = row.unwrap_or_default().into_iter();
+                        let mut next = || row.next().unwrap_or(Frame::Null);
+                        (next(), next())
+                    })
+                    .unzip();
+                shown = as_shown;
+                plain
             } else {
                 let arg = [Frame::BulkString(field.clone())];
                 read_each(&reach, b"HGET", &keys_of(&hits), &arg).await?
@@ -628,7 +632,7 @@ async fn finish_search(
                 .map(|(i, mut h)| {
                     let value = h.said(field).or_else(|| stored.get(i));
                     let sort_key = value.and_then(|v| SortKey::of(v, numeric));
-                    if keep && let Some(v) = stored.get(i).filter(|v| **v != Frame::Null) {
+                    if keep && let Some(v) = shown.get(i).filter(|v| **v != Frame::Null) {
                         h.said.push((field.clone(), v.clone()));
                     }
                     (sort_key, h)
@@ -674,7 +678,7 @@ async fn finish_search(
             if let Some(schema) = &schema {
                 let paths: Vec<Option<Bytes>> =
                     returned.iter().map(|r| schema.resolve(&r.field)).collect();
-                let rows = read_paths(&reach, &keys, &paths, plan.dialect).await?;
+                let rows = read_paths(&reach, &keys, &paths, &[plan.dialect]).await?;
                 for (hit, row) in hits.iter_mut().zip(rows) {
                     hit.read = row.unwrap_or_default();
                 }
@@ -717,14 +721,15 @@ fn as_shown(text: Bytes, dialect: u32) -> Bytes {
     Bytes::from([b"[", text.as_ref(), b"]"].concat())
 }
 
-/// What each document has at each of `paths`, in order, as a reply shows it:
+/// What each document has at each of `paths`, in order, as a reply of each of
+/// `dialects` shows it, one dialect after the other:
 /// `Null` for a path without a match, or a name that is none. `None` for a
 /// document that is gone.
 pub(super) async fn read_paths(
     reach: &Reach<'_>,
     keys: &[Bytes],
     paths: &[Option<Bytes>],
-    dialect: u32,
+    dialects: &[u32],
 ) -> Result<Vec<Option<Vec<Frame>>>, Frame> {
     use crate::json::schema::shown;
     use serde_json::Value;
@@ -736,7 +741,7 @@ pub(super) async fn read_paths(
             asked.push(path);
         }
     }
-    let nothing = || Some(vec![Frame::Null; paths.len()]);
+    let nothing = || Some(vec![Frame::Null; paths.len() * dialects.len()]);
     if asked.is_empty() {
         return Ok(keys.iter().map(|_| nothing()).collect());
     }
@@ -749,9 +754,11 @@ pub(super) async fn read_paths(
             };
             // One path answers its matches, several an object of them by path.
             let found = crate::json::parse(&text).unwrap_or(Value::Null);
-            let row = paths
+            let wanted = dialects
                 .iter()
-                .map(|path| {
+                .flat_map(|d| paths.iter().map(move |p| (*d, p)));
+            let row = wanted
+                .map(|(dialect, path)| {
                     let path = path.as_ref().and_then(|p| std::str::from_utf8(p).ok());
                     let matched = match (&found, path) {
                         (_, None) => None,

@@ -69,14 +69,31 @@ pub struct AggregateArgs {
     pub index_name: Bytes,
     pub query: Bytes,
     pub pipeline: Vec<AggregateStep>,
-    /// `WITHCURSOR`: rows per read.
-    pub cursor: Option<usize>,
+    pub cursor: Option<CursorArgs>,
     /// How JSON values are shown (`json::schema::shown`).
     pub dialect: u32,
 }
 
-/// Rows per cursor read when the client names no `COUNT`.
-const CURSOR_COUNT: usize = 1000;
+/// `WITHCURSOR [COUNT n] [MAXIDLE ms]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorArgs {
+    /// Rows per read.
+    pub count: usize,
+    /// How long an unread cursor is kept.
+    pub max_idle: std::time::Duration,
+}
+
+impl Default for CursorArgs {
+    fn default() -> Self {
+        Self {
+            count: 1000,
+            max_idle: MAX_IDLE,
+        }
+    }
+}
+
+/// RediSearch's longest `MAXIDLE`, and its default.
+const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Parse the raw RESP args for FT.AGGREGATE.
 ///
@@ -126,11 +143,10 @@ pub fn parse_aggregate_args(args: &[Frame]) -> Result<AggregateArgs, Frame> {
         } else if matches_keyword(&args[i], b"LOAD") {
             i = parse_load(args, i + 1, &mut pipeline)?;
         } else if matches_keyword(&args[i], b"WITHCURSOR") {
-            cursor = Some(CURSOR_COUNT);
+            let mut asked = CursorArgs::default();
             i += 1;
             loop {
                 let count = args.get(i).is_some_and(|a| matches_keyword(a, b"COUNT"));
-                // Cursors here all live as long as RediSearch's longest.
                 if !count && !args.get(i).is_some_and(|a| matches_keyword(a, b"MAXIDLE")) {
                     break;
                 }
@@ -138,10 +154,13 @@ pub fn parse_aggregate_args(args: &[Frame]) -> Result<AggregateArgs, Frame> {
                     Frame::Error(Bytes::from_static(b"ERR Bad arguments for WITHCURSOR"))
                 })?;
                 if count {
-                    cursor = Some(n as usize);
+                    asked.count = n as usize;
+                } else {
+                    asked.max_idle = MAX_IDLE.min(std::time::Duration::from_millis(n.into()));
                 }
                 i += 2;
             }
+            cursor = Some(asked);
         } else if matches_keyword(&args[i], b"DIALECT") {
             dialect = number(i + 1)
                 .filter(|n| (1..=4).contains(n))

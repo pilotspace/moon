@@ -12,13 +12,13 @@
 //! out of it.
 
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::command::vector_search::ft_aggregate::{
-    AggregateArgs, KEY_COLUMN, build_aggregate_response, columns, parse_aggregate_args,
+    AggregateArgs, CursorArgs, KEY_COLUMN, build_aggregate_response, columns, parse_aggregate_args,
 };
 use crate::command::vector_search::{extract_bulk, is_text_query, matches_keyword, parse_usize};
 use crate::json::schema::JsonSchema;
@@ -31,12 +31,13 @@ use crate::text::aggregate::{
 };
 use crate::workspace::workspace_key;
 
-/// How long an unread cursor is kept: RediSearch's longest `MAXIDLE`.
-const MAX_IDLE: Duration = Duration::from_secs(300);
 /// Most open cursors. A client that abandons them must not grow the process.
 const MAX_CURSORS: usize = 1024;
 /// Most documents read at once.
 const CHUNK: usize = 1000;
+/// Marks the column that holds how `DIALECT 3` shows another one. The pipeline
+/// compares plain values; no field a client names starts with this byte.
+const SHOWN: u8 = 0;
 
 fn err(msg: &'static [u8]) -> Frame {
     Frame::Error(Bytes::from_static(msg))
@@ -67,7 +68,7 @@ pub(super) struct Rows {
 pub(super) struct RowsPlan {
     pub(super) engine_args: Vec<Frame>,
     rows: Rows,
-    cursor: Option<usize>,
+    cursor: Option<CursorArgs>,
     resp3: bool,
 }
 
@@ -164,15 +165,17 @@ pub(super) async fn finish(
         ..
     } = plan;
     rows.keys = keys.into();
-    let page = rows.next(cursor.unwrap_or(usize::MAX), conn, ctx).await?;
+    let page = rows
+        .next(cursor.map_or(usize::MAX, |c| c.count), conn, ctx)
+        .await?;
     let reply = page_reply(&page, resp3);
-    let Some(count) = cursor else {
+    let Some(args) = cursor else {
         return Ok(reply);
     };
     let id = if rows.is_done() {
         0
     } else {
-        open(Cursor { rows, count })?
+        open(Cursor { rows, args })?
     };
     Ok(with_cursor(reply, id))
 }
@@ -230,6 +233,13 @@ fn as_map(reply: Frame) -> Frame {
 }
 
 impl Rows {
+    /// The forms to read a JSON value in: plain to compute with, and from
+    /// `DIALECT 3` on also as it is shown.
+    fn dialects(&self) -> &[u32] {
+        const BOTH: [u32; 2] = [1, 3];
+        &BOTH[..1 + usize::from(self.dialect >= 3)]
+    }
+
     fn is_done(&self) -> bool {
         self.ready.is_empty() && (self.keys.is_empty() || self.left == 0)
     }
@@ -273,6 +283,9 @@ impl Rows {
             }
         }
         for row in &mut out {
+            if self.dialect >= 3 {
+                show(row);
+            }
             row.retain(|(_, value)| !matches!(value, AggregateValue::Null));
         }
         Ok(out)
@@ -300,7 +313,7 @@ impl Rows {
             _ if read.is_empty() => vec![Some(Vec::new()); keys.len()],
             Some(schema) => {
                 let paths: Vec<_> = read.iter().map(|f| schema.resolve(&f.source)).collect();
-                read_paths(&reach, &stored, &paths, self.dialect).await?
+                read_paths(&reach, &stored, &paths, self.dialects()).await?
             }
             None => {
                 let names: Vec<Frame> = read
@@ -342,15 +355,13 @@ impl Rows {
             }
         }
         // `HMGET` answers a missing hash with nulls, like one without the
-        // fields: ask about those rows.
+        // fields, and a row of keys read nothing at all: ask about those.
         let blank: Vec<usize> = values
             .iter()
             .zip(&all)
             .enumerate()
             .filter(|(_, (v, all))| {
-                (!read.is_empty() || self.everything)
-                    && all.is_empty()
-                    && v.iter().flatten().all(|v| matches!(v, Frame::Null))
+                all.is_empty() && v.iter().flatten().all(|v| matches!(v, Frame::Null))
             })
             .map(|(i, _)| i)
             .collect();
@@ -384,28 +395,58 @@ impl Rows {
                     };
                     row.push((column.name.clone(), v));
                 }
+                for (column, v) in read.iter().zip(values) {
+                    let name = [&[SHOWN], column.name.as_ref()].concat();
+                    row.push((Bytes::from(name), value(v)));
+                }
                 Some(row)
             })
             .collect())
     }
 }
 
+/// Replace each column by how it is shown, where the two differ.
+fn show(row: &mut AggregateRow) {
+    let shown: Vec<(Bytes, AggregateValue)> = row
+        .iter()
+        .filter(|(name, _)| name.first() == Some(&SHOWN))
+        .cloned()
+        .collect();
+    row.retain(|(name, _)| name.first() != Some(&SHOWN));
+    for (name, value) in shown {
+        if let Some((_, plain)) = row.iter_mut().find(|(n, _)| n == &name[1..]) {
+            *plain = value;
+        }
+    }
+}
+
 struct Cursor {
     rows: Rows,
-    /// Rows per read.
-    count: usize,
+    args: CursorArgs,
 }
 
 /// Every open cursor and when it was last read. Touched by cursor commands
 /// only, and never held across an `.await`.
 static CURSORS: Mutex<Option<HashMap<i64, (Instant, Cursor)>>> = Mutex::new(None);
 
+fn is_live((read_at, cursor): &(Instant, Cursor)) -> bool {
+    read_at.elapsed() < cursor.args.max_idle
+}
+
+/// Free the cursors nobody read in time. Called once a second by one shard.
+pub(crate) fn expire_cursors() {
+    let mut guard = CURSORS.lock();
+    if let Some(cursors) = guard.as_mut().filter(|c| !c.is_empty()) {
+        cursors.retain(|_, entry| is_live(entry));
+    }
+}
+
 /// Keep `cursor` and name it.
 fn open(cursor: Cursor) -> Result<i64, Frame> {
     let mut guard = CURSORS.lock();
     let cursors = guard.get_or_insert_default();
     if cursors.len() >= MAX_CURSORS {
-        cursors.retain(|_, (read_at, _)| read_at.elapsed() < MAX_IDLE);
+        cursors.retain(|_, entry| is_live(entry));
         if cursors.len() >= MAX_CURSORS {
             return Err(err(b"ERR too many open cursors"));
         }
@@ -428,8 +469,8 @@ fn take(id: i64, index: &[u8], db_index: usize) -> Option<Cursor> {
     if cursor.rows.index != index || cursor.rows.db_index != db_index {
         return None;
     }
-    let (read_at, cursor) = cursors.remove(&id)?;
-    (read_at.elapsed() < MAX_IDLE).then_some(cursor)
+    let entry = cursors.remove(&id)?;
+    is_live(&entry).then_some(entry.1)
 }
 
 /// `FT.CURSOR READ index id [COUNT n]` and `FT.CURSOR DEL index id`.
@@ -491,7 +532,7 @@ async fn read_or_delete(
     }
     let page = cursor
         .rows
-        .next(count.unwrap_or(cursor.count), conn, ctx)
+        .next(count.unwrap_or(cursor.args.count), conn, ctx)
         .await?;
     let id = if cursor.rows.is_done() {
         0

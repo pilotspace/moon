@@ -12,7 +12,8 @@ use serde_json::Value;
 const MAX_PATH_BYTES: usize = 4096;
 /// Most `..` in one path, each of which walks the whole document.
 const MAX_DESCENTS: usize = 8;
-/// Deepest nesting of parentheses in a filter.
+/// Deepest nesting in a filter, of parentheses and of filters in its operands.
+/// The parser recurses: without a limit a path could exhaust a shard's stack.
 const MAX_FILTER_DEPTH: usize = 16;
 
 /// One way down from a value to a part of it.
@@ -150,10 +151,6 @@ impl Path {
             let mut next = Vec::new();
             for node in &nodes {
                 segment.selector.apply(node, &mut next);
-            }
-            if segment.selector.may_repeat() {
-                let mut seen = std::collections::HashSet::new();
-                next.retain(|n| seen.insert(std::ptr::from_ref(n.value)));
             }
             nodes = next;
         }
@@ -330,15 +327,6 @@ fn position(i: i64, len: usize) -> Option<usize> {
 }
 
 impl Selector {
-    /// Whether one value can be selected in more than one way.
-    fn may_repeat(&self) -> bool {
-        match self {
-            Self::Keys(keys) => keys.len() > 1,
-            Self::Indexes(list) => list.len() > 1,
-            _ => false,
-        }
-    }
-
     fn apply<'a>(&self, node: &Node<'a>, out: &mut Vec<Node<'a>>) {
         let mut push = |value: &'a Value, step: Step| {
             let mut steps = Vec::with_capacity(node.steps.len() + 1);
@@ -348,15 +336,21 @@ impl Selector {
         };
         match (self, node.value) {
             (Self::Keys(keys), Value::Object(map)) => {
+                let mut seen = std::collections::HashSet::new();
                 for key in keys {
-                    if let Some(v) = map.get(key) {
+                    if (keys.len() == 1 || seen.insert(key))
+                        && let Some(v) = map.get(key)
+                    {
                         push(v, Step::Key(key.clone()));
                     }
                 }
             }
             (Self::Indexes(list), Value::Array(items)) => {
+                // A list can name one element twice, also as `0` and `-3`.
+                let mut seen = std::collections::HashSet::new();
                 for &i in list {
                     if let Some(i) = position(i, items.len())
+                        && (list.len() == 1 || seen.insert(i))
                         && let Some(v) = items.get(i)
                     {
                         push(v, Step::Index(i));
@@ -543,7 +537,7 @@ impl Parser<'_> {
         let descend = self.eat("..");
         let dotted = descend || self.eat(".");
         let selector = if self.peek() == Some(b'[') {
-            self.bracket()?
+            self.bracket(0)?
         } else if !dotted {
             return self.fail();
         } else if self.eat("*") {
@@ -554,7 +548,8 @@ impl Parser<'_> {
         Ok(Segment { descend, selector })
     }
 
-    fn bracket(&mut self) -> Result<Selector, PathError> {
+    /// `depth`: how many filters and parentheses are open around it.
+    fn bracket(&mut self, depth: usize) -> Result<Selector, PathError> {
         self.expect("[")?;
         self.spaces();
         let selector = match self.peek() {
@@ -565,7 +560,7 @@ impl Parser<'_> {
             Some(b'?') => {
                 self.at += 1;
                 self.spaces();
-                Selector::Filter(self.any_of(0)?)
+                Selector::Filter(self.any_of(depth)?)
             }
             Some(b'"' | b'\'') => {
                 let mut keys = vec![self.quoted()?];
@@ -690,7 +685,7 @@ impl Parser<'_> {
             self.spaces();
             return Ok(inner);
         }
-        let left = self.operand()?;
+        let left = self.operand(depth)?;
         self.spaces();
         let cmp = [
             ("==", Cmp::Eq),
@@ -705,7 +700,7 @@ impl Parser<'_> {
         let filter = match (cmp, left) {
             (Some(cmp), left) => {
                 self.spaces();
-                Filter::Compare(left, cmp, self.operand()?)
+                Filter::Compare(left, cmp, self.operand(depth)?)
             }
             (None, Operand::Here(steps)) => Filter::Exists(steps),
             (None, Operand::Literal(_)) => return self.fail(),
@@ -714,7 +709,7 @@ impl Parser<'_> {
         Ok(filter)
     }
 
-    fn operand(&mut self) -> Result<Operand, PathError> {
+    fn operand(&mut self, depth: usize) -> Result<Operand, PathError> {
         match self.peek() {
             Some(b'@') => {
                 self.at += 1;
@@ -724,7 +719,7 @@ impl Parser<'_> {
                         self.at += 1;
                         steps.push(PathStep::Key(self.name()?));
                     } else if self.peek() == Some(b'[') {
-                        match self.bracket()? {
+                        match self.bracket(depth + 1)? {
                             Selector::Keys(mut k) if k.len() == 1 => {
                                 steps.extend(k.pop().map(PathStep::Key));
                             }
@@ -849,7 +844,17 @@ mod tests {
             assert!(Path::parse(bad).is_err(), "{bad}");
         }
         assert!(Path::parse(&"$.a".repeat(5000)).is_err());
-        assert!(Path::parse(&format!("$[?{}@", "(".repeat(100))).is_err());
+        // Anything a filter can nest stops at the depth limit, long before the
+        // stack does.
+        for open in ["(", "@[?", "(@[?", "@[?(", "1==@[?", "@.a[?"] {
+            for n in [100, MAX_PATH_BYTES / open.len() - 1] {
+                let path = format!("$[?{}@", open.repeat(n));
+                assert!(Path::parse(&path).is_err(), "{open} x{n}");
+            }
+        }
+        let deepest = |n| format!("$[?{}@{}]", "(".repeat(n), ")".repeat(n));
+        assert!(Path::parse(&deepest(MAX_FILTER_DEPTH)).is_ok());
+        assert!(Path::parse(&deepest(MAX_FILTER_DEPTH + 1)).is_err());
     }
 
     #[test]

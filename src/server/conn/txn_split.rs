@@ -3,9 +3,10 @@
 //! No shard can run such a body whole, so EXEC either refuses it or, by
 //! default, runs it in parts: the commands of each shard form one body, in
 //! queue order, and go through the same EXEC path as any other transaction.
-//! Each part is atomic on its shard and logged there as one unit. The
-//! transaction as a whole is not: another client can see one part before the
-//! next has run, and a crash can keep some parts and lose others.
+//! No other client sees half of a part. The transaction as a whole is
+//! not atomic: another client can see one part before the next has run, and a
+//! crash can keep some commands and lose others. Within a shard it loses only
+//! the last ones, because they are logged one by one.
 //!
 //! Client libraries wrap plain batches of writes in MULTI, and those need no
 //! more than this. A body that does is still refused: one with WATCH, whose

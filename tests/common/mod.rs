@@ -240,6 +240,35 @@ pub fn unique_test_dir(prefix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()))
 }
 
+/// Whether the disk tier under `dir` comes to hold a key that has `part` in its
+/// name. Eviction picks keys by sample and writes them in the background.
+#[allow(dead_code)] // not every suite evicts
+pub fn reaches_disk(dir: &std::path::Path, part: &str) -> bool {
+    (0..100).any(|_| {
+        is_on_disk(dir, part) || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            false
+        }
+    })
+}
+
+/// Whether a data file says so now. That some file exists proves nothing: a
+/// lock file is there from the start.
+#[allow(dead_code)]
+fn is_on_disk(dir: &std::path::Path, key: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            return is_on_disk(&path, key);
+        }
+        path.extension().is_some_and(|x| x == "mpf")
+            && std::fs::read(&path).is_ok_and(|b| b.windows(key.len()).any(|w| w == key.as_bytes()))
+    })
+}
+
 /// stderr sink for a spawned `moon`, landing in the test's own `--dir`.
 ///
 /// `spawn_listening`'s give-up panic instructs the reader to open "the server

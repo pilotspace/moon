@@ -274,6 +274,10 @@ pub fn apply_shape(shape: Resp3Shape, response: Frame, proto: u8) -> Frame {
     // commands that reach it with a null array are real: BZPOPMIN/BZPOPMAX
     // carry a shape and answer `NullArray` on timeout (moon#482).
     if matches!(&response, Frame::Error(_) | Frame::Null | Frame::NullArray) {
+        // `JSON.TYPE` of a missing key or path is a list holding null.
+        if shape == Resp3Shape::Wrapped && !matches!(response, Frame::Error(_)) {
+            return Frame::Array(vec![Frame::Null].into());
+        }
         return response;
     }
 
@@ -1110,6 +1114,18 @@ mod tests {
                 Frame::Array(framevec![Frame::Double(13.36), Frame::Double(38.11)]),
             ])])
         );
+    }
+
+    #[test]
+    fn json_type_of_nothing_is_a_list_of_null() {
+        for nothing in [Frame::Null, Frame::NullArray] {
+            assert_eq!(
+                apply_shape(Resp3Shape::Wrapped, nothing, 3),
+                Frame::Array(vec![Frame::Null].into())
+            );
+        }
+        let error = Frame::Error(Bytes::from_static(b"ERR"));
+        assert_eq!(apply_shape(Resp3Shape::Wrapped, error.clone(), 3), error);
     }
 
     #[test]

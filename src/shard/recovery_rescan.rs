@@ -184,6 +184,9 @@ pub(crate) enum Resolved {
 fn resolve_key(db: &Database, key: &[u8], now_ms: u64) -> Resolved {
     let found = |d: Option<Document>| d.map_or(Resolved::Absent, Resolved::Document);
     if let Some(entry) = db.data().get(key) {
+        if entry.is_expired_at(now_ms) {
+            return Resolved::Absent;
+        }
         return found(Document::of(key, entry.as_redis_value(), now_ms));
     }
     // Mid-spill: left hot RAM, not yet in the cold index.

@@ -12,8 +12,9 @@ use super::path::Path;
 use crate::protocol::Frame;
 
 /// The separator of a TAG field declared without one. A JSON string is then
-/// one tag, whatever it holds; several tags are an array.
-pub const NO_SEPARATOR: u8 = 0;
+/// one tag, whatever it holds; several tags are an array. No JSON string holds
+/// this byte: it never occurs in UTF-8.
+pub const NO_SEPARATOR: u8 = 0xFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
@@ -92,6 +93,9 @@ impl JsonSchema {
         };
         if !legacy {
             return Some(source);
+        }
+        if source.as_ref() == b"." {
+            return Some(Bytes::from_static(b"$"));
         }
         let root: &[u8] = match source.first() {
             Some(b'.' | b'[') => b"$",
@@ -210,11 +214,14 @@ mod tests {
     #[test]
     fn values_become_fields_or_refuse_the_document() {
         use FieldKind::{Numeric, Tag, Text, Vector};
-        let plain = Tag { separator: 0 };
+        let plain = Tag {
+            separator: NO_SEPARATOR,
+        };
         let some = |b: &[u8]| Some(Some(b.to_vec()));
         for (kind, doc, want) in [
             (plain, json!({"a": "x,y"}), some(b"x,y")),
-            (plain, json!({"a": ["x,y", null, "z"]}), some(b"x,y\0z")),
+            (plain, json!({"a": "x\0y"}), some(b"x\0y")),
+            (plain, json!({"a": ["x,y", null, "z"]}), some(b"x,y\xFFz")),
             (
                 Tag { separator: b',' },
                 json!({"a": ["x", "z"]}),
@@ -270,12 +277,14 @@ mod tests {
                 field("f", "$.a.b", FieldKind::Numeric),
                 field("old", "a.b", FieldKind::Numeric),
                 field("dot", ".a", FieldKind::Numeric),
+                field("root", ".", FieldKind::Numeric),
             ],
         };
         for (name, want) in [
             ("f", Some("$.a.b")),
             ("old", Some("$.a.b")),
             ("dot", Some("$.a")),
+            ("root", Some("$")),
             ("$.c", Some("$.c")),
             ("$.c[", None),
             ("c", None),

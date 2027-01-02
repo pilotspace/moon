@@ -127,6 +127,16 @@ mod tests {
             vec![word("green", 0), word("users.u-1.mem", 1), word("tea", 2)]
         );
         assert_eq!(words(r"users\.u"), vec![word("users.u", 0)]);
+        // What is one word without an escape stays one beside an escape.
+        for (text, one) in [
+            (r"don't\-stop", "don't-stop"),
+            (r"stop\-don’t", "stop-don’t"),
+            (r"v\-3.5", "v-3.5"),
+            (r"a.b\-c", "a.b-c"),
+        ] {
+            assert_eq!(words(text), vec![word(one, 0)], "{text}");
+        }
+        assert_eq!(words(r"a\-b. cat"), vec![word("a-b", 0), word("cat", 1)]);
         assert_eq!(words(r"\-\-"), vec![word("--", 0)]);
         assert_eq!(words(r"one\\two"), vec![word(r"one\two", 0)]);
         // A backslash before anything else separates, also at the end.

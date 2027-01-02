@@ -102,9 +102,11 @@ fn survives_a_crash_and_a_log_rewrite() {
         guard.kill_now();
         let (mut guard, mut c, _) = spawn(&dir, shards, &AOF);
         verify(&mut c, "after a crash");
-        c.send(&["BGREWRITEAOF"]);
-        wait_for(&mut c, "persistence", "aof_rewrite_in_progress:0");
+        let reply = c.send(&["BGREWRITEAOF"]);
+        assert!(reply.starts_with('+'), "{reply}");
         std::thread::sleep(Duration::from_millis(500));
+        wait_for(&mut c, "persistence", "aof_rewrite_in_progress:0");
+        wait_for(&mut c, "persistence", "aof_last_bgrewrite_status:ok");
         guard.kill_now();
         let (_guard, mut c, _) = spawn(&dir, shards, &AOF);
         verify(&mut c, "after a rewrite");
@@ -160,8 +162,10 @@ fn survives_eviction_to_disk() {
             c.pipeline(&cmds);
         }
         std::thread::sleep(Duration::from_millis(500));
-        let files = std::fs::read_dir(&off).expect("offload dir").count();
-        assert!(files > 0, "nothing was evicted to disk");
+        assert!(
+            common::reaches_disk(&off, "doc:"),
+            "no document was evicted to disk"
+        );
         verify(&mut c, "evicted");
         // Changing an evicted document brings it back whole.
         assert_eq!(c.send(&["JSON.SET", "doc:1", "$.n", "1.5"]), "+OK\r\n");

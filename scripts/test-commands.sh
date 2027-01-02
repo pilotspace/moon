@@ -1298,6 +1298,7 @@ if should_run "key"; then
     assert_moon "JSON.GET" '{"a":7.0,"s":"hi there","l":[],"o":{"x":false},"m":{"z":1}}' JSON.GET k:json
     assert_moon "JSON.MSET \$" OK JSON.MSET k:j1 '$' '{"v":1}' k:j2 '$' '{"v":2}'
     assert_moon "JSON.MGET k:none" $'[1]\n\n[2]' JSON.MGET k:j1 k:none k:j2 '$.v'
+    assert_moon_contains "JSON.DEBUG HELP" "MEMORY" JSON.DEBUG HELP
     assert_moon "TYPE of a JSON key" ReJSON-RL TYPE k:json
     assert_moon "GET of a JSON key" 'WRONGTYPE Operation against a key holding the wrong kind of value' GET k:json
     assert_moon "JSON.GET of a string" 'Existing key has wrong Redis type' JSON.GET k:str0 '$'

@@ -327,6 +327,16 @@ fn segment_escaped(text: &str) -> (String, Vec<Span>) {
             out.push(c);
             continue;
         }
+        // `don't`, `a.b` and `3.5` are one word without any escape.
+        if let Some(c) = next.filter(|c| matches!(c, '\'' | '’' | '.')) {
+            let sides = (out[run..].chars().next_back(), chars.peek());
+            if matches!(sides, (Some(a), Some(b))
+                if (a.is_alphabetic() && b.is_alphabetic()) || (a.is_numeric() && b.is_numeric()))
+            {
+                out.push(c);
+                continue;
+            }
+        }
         // The run ends here.
         if escaped {
             push_words(&out[pending..run], pending, &mut pos, &mut spans);

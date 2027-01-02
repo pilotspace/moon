@@ -54,6 +54,21 @@ fn spawn_with(
     (guard, c, port)
 }
 
+/// A server started over the data of a crashed one. It answers before its last
+/// shard has the index back, and until then a search covers the other shards.
+fn restart(dir: &std::path::Path, shards: usize, index: &str) -> (common::ServerGuard, Conn) {
+    let (guard, mut c, _) = spawn(dir, shards);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let info = c.send(&["FT.INFO", index]);
+        if !info.starts_with('-') && !info.contains("shards_missing_index") {
+            return (guard, c);
+        }
+        assert!(Instant::now() < deadline, "still loading: {info}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Send a command written as one line; no argument may hold a space.
 fn send(c: &mut Conn, line: &str) -> String {
     c.send(&line.split_whitespace().collect::<Vec<_>>())
@@ -183,7 +198,7 @@ fn documents_are_indexed_and_survive_a_crash() {
         change(&mut c);
         verify(&mut c, &format!("{shards} shards, live"));
         guard.kill_now();
-        let (_guard, mut c, _) = spawn(&dir, shards);
+        let (_guard, mut c) = restart(&dir, shards, "idx");
         verify(&mut c, &format!("{shards} shards, after a crash"));
         // And the restored index still follows writes.
         c.send(&["JSON.SET", "j:3", "$.meta.kind", "\"late\""]);
@@ -266,6 +281,7 @@ fn a_cursor_reads_every_row_once() {
         );
         // Connections are spread over the shards, so read on through others.
         let mut keys: Vec<String> = Vec::new();
+        let mut ended = false;
         for _ in 0..20 {
             keys.extend(
                 reply
@@ -280,6 +296,7 @@ fn a_cursor_reads_every_row_once() {
                 .expect("cursor")
                 .to_owned();
             if cursor == "0" {
+                ended = true;
                 break;
             }
             reply = send(
@@ -287,13 +304,172 @@ fn a_cursor_reads_every_row_once() {
                 &format!("FT.CURSOR READ idx {cursor}"),
             );
         }
+        assert!(ended, "the cursor never ended");
         assert_eq!(keys.len(), DOCS, "{keys:?}");
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), DOCS, "a row came twice");
         let gone = send(&mut c, "FT.CURSOR READ idx 77");
         assert!(gone.starts_with("-Cursor not found"), "{gone}");
+
+        // A cursor ends when nobody reads it for MAXIDLE, and a page of keys
+        // leaves out a document deleted since the page before.
+        let open = |c: &mut Conn, rest: &str| {
+            let line =
+                format!("FT.AGGREGATE idx @tags:{{t0|t1}} LOAD 1 @__key WITHCURSOR COUNT 1 {rest}");
+            let reply = send(c, &line);
+            reply
+                .trim_end()
+                .rsplit("\r\n:")
+                .next()
+                .expect("id")
+                .to_owned()
+        };
+        let id = open(&mut c, "MAXIDLE 50");
+        std::thread::sleep(Duration::from_millis(200));
+        let late = send(&mut c, &format!("FT.CURSOR READ idx {id}"));
+        assert!(late.starts_with("-Cursor not found"), "{late}");
+        let id = open(&mut c, "");
+        send(&mut c, "DEL j:0");
+        send(&mut c, "DEL j:1");
+        let rest = send(&mut c, &format!("FT.CURSOR READ idx {id}"));
+        assert!(!rest.contains("j:"), "{rest}");
     }
+}
+
+/// A hostile path is an error wherever a path is taken, never a crash.
+#[test]
+fn a_deeply_nested_path_is_refused_everywhere() {
+    let dir = common::unique_test_dir("ft_json_deep");
+    let (_guard, mut c, _) = spawn(&dir, 1);
+    create(&mut c);
+    fill(&mut c, 0..1);
+    for open in ["[?@", "[?(@", "[?1==@"] {
+        let path = format!("${}", open.repeat(4000 / open.len()));
+        for cmd in [
+            &["JSON.GET", "j:0", &path][..],
+            &["JSON.SET", "j:0", &path, "1"],
+            &["JSON.DEL", "j:0", &path],
+            &["JSON.MGET", "j:0", "j:1", &path],
+            &[
+                "FT.CREATE",
+                "deep",
+                "ON",
+                "JSON",
+                "SCHEMA",
+                &path,
+                "AS",
+                "a",
+                "TAG",
+            ],
+            &["FT.AGGREGATE", "idx", "*", "LOAD", "1", &path],
+            &["FT.SEARCH", "idx", "*", "RETURN", "1", &path],
+        ] {
+            c.send(cmd);
+            assert_eq!(c.send(&["PING"]), "+PONG\r\n", "{cmd:?}");
+        }
+    }
+    assert_eq!(found(&mut c, "*"), [0]);
+}
+
+/// Numbers compare as numbers in DIALECT 3, which shows them as `[9]`.
+#[test]
+fn dialect_3_computes_with_plain_values() {
+    for shards in [1, 4] {
+        let dir = common::unique_test_dir("ft_json_d3");
+        let (_guard, mut c, _) = spawn(&dir, shards);
+        create(&mut c);
+        for i in [100, 9, 10] {
+            fill(&mut c, i..i + 1);
+        }
+        let shown = |reply: &str| -> Vec<String> {
+            let values = reply.lines().filter(|l| l.starts_with('['));
+            values.map(str::to_owned).collect()
+        };
+        let sorted = ["[9]", "[10]", "[100]"];
+        for line in [
+            "FT.SEARCH idx * SORTBY n RETURN 1 n DIALECT 3",
+            "FT.AGGREGATE idx * LOAD 1 @n SORTBY 2 @n ASC DIALECT 3",
+        ] {
+            let reply = send(&mut c, line);
+            assert_eq!(shown(&reply), sorted, "{line}: {reply}");
+        }
+        let line = "FT.AGGREGATE idx * LOAD 1 @n FILTER @n>9 SORTBY 2 @n ASC DIALECT 3";
+        let reply = send(&mut c, line);
+        assert_eq!(shown(&reply), sorted[1..], "{reply}");
+    }
+}
+
+/// An index without PREFIX covers every JSON document, also after a restart,
+/// and a vector removed from a document leaves the index.
+#[test]
+fn vectors_follow_their_documents() {
+    let knn = |c: &mut Conn, index: &str, field: &str| -> Vec<String> {
+        let query = format!("*=>[KNN 9 @{field} $q]");
+        // Two zero floats, in an argument that stays valid text.
+        let zero = "\0".repeat(8);
+        let reply = c.send(&[
+            "FT.SEARCH",
+            index,
+            &query,
+            "PARAMS",
+            "2",
+            "q",
+            &zero,
+            "NOCONTENT",
+            "DIALECT",
+            "2",
+        ]);
+        let keys = reply.lines().filter(|l| l.starts_with("d:"));
+        let mut keys: Vec<String> = keys.map(str::to_owned).collect();
+        keys.sort();
+        keys
+    };
+    for shards in [1, 4] {
+        let dir = common::unique_test_dir("ft_json_vec");
+        let (mut guard, mut c, _) = spawn(&dir, shards);
+        let vector =
+            |p: &str| format!("$.{p} AS {p} VECTOR FLAT 6 TYPE FLOAT32 DIM 2 DISTANCE_METRIC L2");
+        let line = format!(
+            "FT.CREATE all ON JSON SCHEMA {} {}",
+            vector("v"),
+            vector("w")
+        );
+        assert_eq!(send(&mut c, &line), "+OK\r\n");
+        for i in 0..4 {
+            let doc = format!(r#"{{"v":[{i},0],"w":[{i},1]}}"#);
+            c.send(&["JSON.SET", &format!("d:{i}"), "$", &doc]);
+        }
+        send(&mut c, "JSON.DEL d:1 $.w");
+        c.send(&["JSON.MSET", "d:4", "$", r#"{"v":[4,0],"w":[4,1]}"#]);
+        let check = |c: &mut Conn, ctx: &str| {
+            assert_eq!(
+                knn(c, "all", "v"),
+                ["d:0", "d:1", "d:2", "d:3", "d:4"],
+                "{ctx}"
+            );
+            assert_eq!(knn(c, "all", "w"), ["d:0", "d:2", "d:3", "d:4"], "{ctx}");
+        };
+        check(&mut c, "live");
+        guard.kill_now();
+        let (_guard, mut c) = restart(&dir, shards, "all");
+        check(&mut c, "after a crash");
+    }
+}
+
+/// One name is one index, whichever kind of fields took it first.
+#[test]
+fn a_taken_name_is_refused_whole() {
+    let dir = common::unique_test_dir("ft_json_name");
+    let (_guard, mut c, _) = spawn(&dir, 1);
+    assert_eq!(
+        send(&mut c, "FT.CREATE one ON JSON SCHEMA $.k AS k TAG"),
+        "+OK\r\n"
+    );
+    let again = send(&mut c, &format!("FT.CREATE one ON JSON SCHEMA {SCHEMA}"));
+    assert!(again.starts_with("-"), "{again}");
+    let info = send(&mut c, "FT.INFO one");
+    assert!(!info.contains("VECTOR"), "{info}");
 }
 
 /// Documents moved to disk still count, and still show their fields.
@@ -320,8 +496,10 @@ fn documents_on_disk_stay_in_every_result() {
             c.pipeline(&cmds);
         }
         std::thread::sleep(Duration::from_millis(500));
-        let files = std::fs::read_dir(off).expect("offload dir").count();
-        assert!(files > 0, "nothing was evicted to disk");
+        assert!(
+            common::reaches_disk(std::path::Path::new(off), "j:"),
+            "no document was evicted to disk"
+        );
 
         assert_eq!(found(&mut c, "@title:note"), where_(|_| true));
         let groups = send(

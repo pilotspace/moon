@@ -74,6 +74,12 @@ pub fn ft_create(
         }
     }
 
+    // An index without PREFIX covers every document. For hashes an empty list
+    // has long meant that to text fields only, and no key to vector fields.
+    if on_json && prefixes.is_empty() {
+        prefixes.push(Bytes::new());
+    }
+
     // Parse optional BM25 parameters before SCHEMA keyword
     let mut bm25_k1: f32 = 1.2;
     let mut bm25_b: f32 = 0.75;
@@ -584,6 +590,10 @@ pub fn ft_create(
     };
 
     let index_name_clone = meta.name.clone();
+    // A name taken by a text-only index: neither half may be created.
+    if text_store.get_index(&index_name_clone).is_some() {
+        return Frame::Error(Bytes::from_static(b"ERR Index already exists"));
+    }
     match store.create_index(meta) {
         Ok(()) => {
             // Wire up sparse field stores after index creation

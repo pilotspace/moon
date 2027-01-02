@@ -65,9 +65,6 @@ pub(crate) fn json_indexes(
     key: &[u8],
     db_index: u8,
 ) -> Vec<(Bytes, Arc<JsonSchema>)> {
-    if !text_store.has_json_index() {
-        return Vec::new();
-    }
     text_store
         .find_matching_index_names_for_db(key, db_index)
         .into_iter()
@@ -76,6 +73,20 @@ pub(crate) fn json_indexes(
             Some((name, schema))
         })
         .collect()
+}
+
+/// Forget the vectors of `key` in the fields after the first that `args`, the
+/// whole document, no longer has. Indexing replaces only what it is given.
+fn drop_absent_vectors(vector_store: &mut VectorStore, name: &[u8], key: &[u8], args: &[Frame]) {
+    let Some(idx) = vector_store.get_index(name) else {
+        return;
+    };
+    let absent = idx.meta.vector_fields.iter().skip(1);
+    for f in
+        absent.filter(|f| find_vector_blob(args, &f.field_name, f.dimension as usize).is_none())
+    {
+        idx.tombstone_key_in_field(&f.field_name, key);
+    }
 }
 
 /// Derive `key`'s documents in every `ON JSON` index that covers it from
@@ -102,6 +113,9 @@ pub(crate) fn index_json(
             vector_store.mark_deleted_for_key_in_index(&name, key);
         }
         if let Some(args) = fields {
+            if carries_vector {
+                drop_absent_vectors(vector_store, &name, key, &args);
+            }
             index_hash_into(vector_store, text_store, key, &args, db_index, &name);
         }
     }

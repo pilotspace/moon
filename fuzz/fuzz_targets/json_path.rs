@@ -16,7 +16,7 @@ use serde_json::Value;
 /// steps reported for it, which is how the write commands change it.
 const TOKENS: &[&str] = &[
     "$", ".", "..", "*", "a", "b", "l", "é", "['a']", "[\"b\"]", "['a','b']", "[0]", "[-1]",
-    "[0,2]", "[1:]", "[:-1]", "[::2]", "[-9223372036854775808:9223372036854775807:1]", "[?(", ")]",
+    "[0,2]", "[1:]", "[:-1]", "[::2]", "[-9223372036854775808:9223372036854775807:1]", "[?(", ")]", "@[?",
     "@", "@.a", "@.b", "$.a", "==", "!=", "<", ">=", "=~", "&&", "||", "!", "(", ")", "1", "-1.5",
     "'x'", "\"x\"", "'(a'", "true", "null", "[", "]", "'", "\\", " ", ",", ":",
 ];
@@ -72,7 +72,7 @@ fn run(text: &str) {
 
 fuzz_target!(|data: &[u8]| {
     let mut text = String::new();
-    for &b in data.iter().take(64) {
+    for &b in data.iter().take(2048) {
         text.push_str(TOKENS[b as usize % TOKENS.len()]);
     }
     run(&text);

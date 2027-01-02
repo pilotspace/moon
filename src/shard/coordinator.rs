@@ -246,6 +246,11 @@ pub(crate) fn run_local(
         crate::shard::slice::with_shard(|s| {
             crate::shard::write_hooks::run_post_write_hooks(s, cmd, args, db_index, &reply);
         });
+    } else if crate::command::metadata::is_write(cmd) {
+        // A `JSON.MSET` has no hook of its own, but recorded its keys.
+        crate::shard::slice::with_shard(|s| {
+            crate::shard::index_sync::after_local_write(s, cmd, args, db_index, &reply);
+        });
     }
     reply
 }
@@ -1828,6 +1833,11 @@ async fn coordinate_json_mget(
     let Some((path, keys)) = args.split_last().filter(|(_, keys)| !keys.is_empty()) else {
         return crate::command::helpers::err_wrong_args("JSON.MGET");
     };
+    // What the command itself answers; a key left out of the groups would
+    // read as missing.
+    if args.iter().any(|a| arg_bytes(a).is_none()) {
+        return Frame::Error(Bytes::from_static(b"ERR syntax error"));
+    }
     let mut groups = group_by_owner(b"JSON.MGET", keys, 1, num_shards);
     for group in groups.iter_mut().filter(|g| !g.is_empty()) {
         group.push(path.clone());

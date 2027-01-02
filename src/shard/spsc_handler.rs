@@ -3606,7 +3606,7 @@ fn auto_index_hset_inner(
     if let Some(only) = only {
         matching_names.retain(|n| n == only);
         text_matching.retain(|n| n == only);
-    } else if text_store.has_json_index() {
+    } else {
         // `args` are a hash's fields; an `ON JSON` index takes its own, by
         // name (`shard::index_document`).
         matching_names.retain(|n| text_store.json_schema(n).is_none());

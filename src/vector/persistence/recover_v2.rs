@@ -425,9 +425,12 @@ impl RecoveryState {
                 &text_unchanged,
                 only,
             );
+            // Fields after the first are not persisted: they always come back.
             debug_assert!(
-                inserted.is_empty(),
-                "B3 dedup rescan: stripped args must never re-encode a vector"
+                inserted.iter().all(|(name, _)| vector_store
+                    .get_index(name)
+                    .is_some_and(|idx| idx.meta.vector_fields.len() > 1)),
+                "B3 dedup rescan: stripped args must never re-encode the first vector"
             );
             for idx_name in &matching_vector {
                 if let Some(c) = self.counters.get_mut(idx_name) {
