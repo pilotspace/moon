@@ -2522,11 +2522,7 @@ impl VectorStore {
         let mut any_deleted = false;
         for idx_name in matching_names {
             any_deleted |= self.tombstone_key_in_index(&idx_name, key_hash);
-            if let Some(idx) = self.indexes.get_mut(&idx_name) {
-                for sparse in idx.sparse_stores.values_mut() {
-                    sparse.remove(key_hash);
-                }
-            }
+            any_deleted |= self.remove_sparse_for_hash(&idx_name, key_hash);
         }
         // Bump version AFTER any successful deletion mark.
         if any_deleted {
@@ -2549,11 +2545,7 @@ impl VectorStore {
         let mut any_deleted = false;
         for idx_name in matching_names {
             any_deleted |= self.tombstone_key_in_index(&idx_name, key_hash);
-            if let Some(idx) = self.indexes.get_mut(&idx_name) {
-                for sparse in idx.sparse_stores.values_mut() {
-                    sparse.remove(key_hash);
-                }
-            }
+            any_deleted |= self.remove_sparse_for_hash(&idx_name, key_hash);
         }
         if any_deleted {
             self.bump_version();
@@ -2576,6 +2568,24 @@ impl VectorStore {
         if self.tombstone_key_in_index(&name, key_hash) {
             self.bump_version();
         }
+    }
+
+    /// Forget the sparse vectors `key` has in one named index.
+    pub fn remove_sparse_for_key_in_index(&mut self, idx_name: &[u8], key: &[u8]) {
+        if self.remove_sparse_for_hash(idx_name, xxhash_rust::xxh64::xxh64(key, 0)) {
+            self.bump_version();
+        }
+    }
+
+    fn remove_sparse_for_hash(&mut self, idx_name: &[u8], key_hash: u64) -> bool {
+        let Some(idx) = self.indexes.get_mut(idx_name) else {
+            return false;
+        };
+        let mut removed = false;
+        for sparse in idx.sparse_stores.values_mut() {
+            removed |= sparse.remove(key_hash);
+        }
+        removed
     }
 
     /// Tombstone `key_hash` across every tier of one [`SegmentHolder`]'s

@@ -240,6 +240,12 @@ fn sparse_search_follows_the_hashes() {
         put(&mut c, &mut m, "d:3", doc);
         check(&mut c, &m, &format!("shards={shards} replaced"));
 
+        // A JSON document in the place of a hash is not in an index of hashes.
+        assert_eq!(c.send(&["JSON.SET", "{d:8}", "$", "{}"]), "+OK\r\n");
+        assert_eq!(c.send(&["COPY", "{d:8}", "d:8", "REPLACE"]), ":1\r\n");
+        assert!(m.remove("d:8").is_some_and(|d| d.sparse.is_some()));
+        check(&mut c, &m, &format!("shards={shards} now JSON"));
+
         common::sigkill(guard.as_mut());
         drop((c, guard));
         let (mut guard, mut c, _) = spawn(&dir, shards);

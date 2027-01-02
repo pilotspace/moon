@@ -274,6 +274,11 @@ pub(crate) fn reindex_key_from_keyspace(
         if !carries_vector {
             vector_store.mark_deleted_for_key_in_index(name, key);
         }
+        // The re-index below drops the sparse vectors a hash does not carry;
+        // a JSON document does not get there.
+        if args.is_empty() {
+            vector_store.remove_sparse_for_key_in_index(name, key);
+        }
     }
     if args.is_empty() {
         return;
