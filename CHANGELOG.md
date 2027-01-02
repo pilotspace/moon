@@ -545,6 +545,12 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **The moon#1223 restart test no longer counts evicted keys as lost**
+  (moon#1156). Under `allkeys-lru` a write may delete a key when the spill queue
+  is full, so `perf_ws15_spill_withdraw_after_fold` failed on Windows. It now
+  records which keys exist just before the stop and requires all of them after
+  the restart; the others must all be counted in `evicted_keys`. Test only.
+
 - **ACL rules know the six newest sorted-set commands.** `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX` and `ZDIFFSTORE` were in no category: a user with `+@all -@write` could still run the four that write, and a rule that named one was refused. A test now checks every registered command.
 
 - **BEHAVIOUR CHANGE: an evicting policy no longer refuses writes with `-OOM`

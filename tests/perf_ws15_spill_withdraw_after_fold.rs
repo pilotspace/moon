@@ -18,9 +18,15 @@
 //!   and LRU makes those the flood's own recent keys, which is why the flood
 //!   keys (all of them acknowledged before the rewrite was requested) are
 //!   what the test checks;
-//! - the flood stops the moment the rewrite commits and the server is stopped
-//!   right after, so a withdrawn key has no time to be re-spilled with a
-//!   marker.
+//! - the flood stops the moment the rewrite commits, and the server is stopped
+//!   as soon as the test has recorded which keys still exist.
+//!
+//! Under `allkeys-lru` a write may delete a key instead of spilling it when
+//! the spill queue is full (moon#1156), which a slow disk makes common. So the
+//! keys the restart must keep are those that exist just before the stop, and
+//! the ones already gone must all be counted in `evicted_keys`. Recording them
+//! gives an in-flight spill a moment to land, which makes this test a little
+//! less likely to catch one: see the next paragraphs for the test that does.
 //!
 //! `spill_completion_marker_withdrawn` is reported, not required: a key the
 //! fold caught in flight is lost on the unfixed server whether its spill is
@@ -110,11 +116,11 @@ fn value_of(conn: usize, j: u64) -> String {
 }
 
 fn info_field(c: &mut Conn, field: &str) -> String {
-    let info = c.send(&["INFO", "persistence"]);
+    let info = c.send(&["INFO"]);
     info.lines()
         .find_map(|l| l.strip_prefix(&format!("{field}:")))
         .map(|v| v.trim().to_string())
-        .unwrap_or_else(|| panic!("INFO persistence has no {field}"))
+        .unwrap_or_else(|| panic!("INFO has no {field}"))
 }
 
 /// Pipelined SETs of fresh keys until `stop`. Pushes every key the server
@@ -182,6 +188,27 @@ fn heap_files(dir: &std::path::Path) -> usize {
 enum Stop {
     Kill9,
     Shutdown,
+}
+
+/// Splits `keys` into those the server has and those it does not. `EXISTS`
+/// does not bring a spilled key back into memory.
+fn split_by_exists(c: &mut Conn, keys: Vec<(usize, u64)>) -> (Vec<(usize, u64)>, Vec<String>) {
+    let (mut live, mut gone) = (Vec::new(), Vec::new());
+    for chunk in keys.chunks(500) {
+        let names: Vec<String> = chunk.iter().map(|(c, j)| key_of(*c, *j)).collect();
+        let cmds: Vec<Vec<&str>> = names.iter().map(|k| vec!["EXISTS", k.as_str()]).collect();
+        let refs: Vec<&[&str]> = cmds.iter().map(|c| c.as_slice()).collect();
+        let reply = c.pipeline(&refs);
+        let mut lines = reply.split("\r\n");
+        for (key, name) in chunk.iter().zip(names) {
+            match lines.next() {
+                Some(":1") => live.push(*key),
+                Some(":0") => gone.push(name),
+                other => panic!("EXISTS {name}: {other:?}"),
+            }
+        }
+    }
+    (live, gone)
 }
 
 fn wrong_keys(c: &mut Conn, keys: &[(usize, u64)]) -> Vec<String> {
@@ -256,6 +283,13 @@ fn scenario(shards: usize, stop: Stop) {
         "ok",
         "the rewrite must commit for this test to mean anything"
     );
+    for flood in floods {
+        flood.join().expect("flood");
+    }
+    // No write is running any more, so nothing is evicted from here on.
+    let acked_before = before_rewrite.len();
+    let (live, gone) = split_by_exists(&mut c, before_rewrite);
+    let evicted = info_field(&mut c, "evicted_keys");
     let withdrawn = info_field(&mut c, "spill_completion_marker_withdrawn");
     match stop {
         Stop::Shutdown => {
@@ -271,30 +305,35 @@ fn scenario(shards: usize, stop: Stop) {
         }
         Stop::Kill9 => server.kill_now(),
     }
-    for flood in floods {
-        // A flood connection may be cut by the stop; its keys after the
-        // rewrite are not checked.
-        let _ = flood.join();
-    }
     common::wait_for_port_down(port);
 
     assert!(
-        before_rewrite.len() >= 10_000,
-        "fixture: only {} keys acknowledged before the rewrite",
-        before_rewrite.len()
+        acked_before >= 10_000,
+        "fixture: only {acked_before} keys acknowledged before the rewrite"
     );
+    let stats = format!(
+        "--shards {shards} {stop:?}: {acked_before} keys acknowledged before BGREWRITEAOF, {} of \
+         them gone before the stop; evicted_keys {evicted}; spills withdrawn under AOF \
+         backpressure {withdrawn}. Logs: {}",
+        gone.len(),
+        dir.display()
+    );
+    println!("{stats}");
+    assert!(
+        gone.len() as u64 <= evicted.parse::<u64>().expect("evicted_keys"),
+        "keys disappeared before the stop without being evicted (first: {:?}). {stats}",
+        gone.first()
+    );
+    assert!(!live.is_empty(), "fixture: nothing left to check. {stats}");
     let (_server2, port2) = spawn(&dir, shards, false);
     let mut c2 = Conn::open(port2);
-    let wrong = wrong_keys(&mut c2, &before_rewrite);
+    let wrong = wrong_keys(&mut c2, &live);
     assert!(
         wrong.is_empty(),
-        "--shards {shards} {stop:?}: {} of {} keys acknowledged before BGREWRITEAOF are missing \
-         or wrong after the restart (first: {:?}; spills withdrawn under AOF backpressure: \
-         {withdrawn}). Logs: {}",
+        "{} keys that existed before the stop are missing or wrong after the restart (first: \
+         {:?}). {stats}",
         wrong.len(),
-        before_rewrite.len(),
-        wrong.first(),
-        dir.display()
+        wrong.first()
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
