@@ -130,15 +130,14 @@ impl Database {
     /// Keys visible ONLY via the cold plane at `now_ms`: present in the
     /// in-RAM cold index, not TTL-expired (judged from the cached
     /// [`crate::storage::tiered::cold_index::ColdLocation::ttl_ms`] — no
-    /// disk I/O), and NOT shadowed by a live hot-plane entry.
+    /// disk I/O), and NOT shadowed by a hot-plane entry.
     ///
     /// Together with the hot-alive subset of [`Self::keys`] this
     /// partitions the logical keyspace with no overlap, so keyspace
     /// enumerators (SCAN / KEYS / RANDOMKEY, #364) can take the union of
     /// the two planes without any dedup pass. A key present in BOTH
     /// planes (hot shadow over a stale cold entry, e.g. after AOF replay)
-    /// is classified hot; a hot entry that is TTL-expired above a live
-    /// cold entry is classified cold.
+    /// is classified hot, and is in neither set once the hot entry expired.
     pub fn cold_only_keys(&self, now_ms: u64) -> impl Iterator<Item = &Bytes> + '_ {
         let cold = self.cold_index.as_ref().into_iter().flat_map(move |ci| {
             ci.iter()
@@ -167,7 +166,8 @@ impl Database {
 
     /// The cold-only liveness predicate shared by [`Self::cold_only_keys`]
     /// and [`Self::cold_only_keys_from`]: cold entry not TTL-expired AND not
-    /// shadowed by a live hot entry. Keeping it in one place keeps the
+    /// shadowed by a hot entry, live or expired: the copy behind it is older
+    /// (`cold_location_visible`). Keeping it in one place keeps the
     /// two-plane partition invariant (#364) from diverging between the
     /// full-walk and range-resume paths.
     #[inline]
@@ -177,14 +177,7 @@ impl Database {
         loc: &crate::storage::tiered::cold_index::ColdLocation,
         now_ms: u64,
     ) -> bool {
-        let cold_alive = loc.ttl_ms.is_none_or(|ttl| now_ms <= ttl);
-        if !cold_alive {
-            return false;
-        }
-        !self
-            .data
-            .get(key.as_ref())
-            .is_some_and(|e| !e.is_expired_at(now_ms))
+        loc.ttl_ms.is_none_or(|ttl| now_ms <= ttl) && !self.data.contains_key(key.as_ref())
     }
 
     /// Hash-ordered cold-only keys from `from_h48` in the SCAN cursor's

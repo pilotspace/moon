@@ -165,12 +165,11 @@ impl Database {
     /// Resolve a key [`Self::hot_state`] just reported as NOT `Live`. Returns
     /// `true` if the key is resident in the hot plane afterwards.
     ///
-    /// Both the expired and the absent arm attempt cold promotion, exactly as
-    /// the `drop_if_expired` + `contains_key` + `promote_cold_if_present`
-    /// sequence did: dropping an expired HOT copy is not a statement about the
-    /// cold plane, and skipping the promotion would let a write on an evicted
-    /// key silently shadow the cold copy (moon#459 / the P0 this accessor
-    /// family carries).
+    /// The absent arm attempts cold promotion: a write on an evicted key must
+    /// not silently shadow the cold copy (moon#459 / the P0 this accessor
+    /// family carries). The expired arm must not: a copy still on disk behind a
+    /// hot entry is older than that entry (see `cold_location_visible`).
+    /// Promoting it brought back the value a `SET ... PX` had replaced.
     ///
     /// The return value replaces the second `contains_key`:
     /// `promote_cold_if_present`'s documented contract is "`true` iff `key` is
@@ -206,11 +205,17 @@ impl Database {
             // still go through `remove_hot` so the expiry index stays in
             // lock-step (moon#541).
             self.remove_hot(key);
+            // Not in a replay: a later `MOON.SPILLED` may name that slot, and
+            // the fresh hot value this returns to hides it meanwhile.
+            if !crate::persistence::replay::scope::replaying() {
+                self.remove_cold_only(key);
+            }
             // moon#1286: redis's `lookupKeyWrite` -> `expireIfNeeded` counts
             // this reap; a replica applying its master's stream does not.
             if !crate::replication::apply::applying_master_stream() {
                 crate::admin::metrics_setup::record_expired_key();
             }
+            return false;
         }
         // Precondition established above; see this function's doc comment.
         self.promote_cold_known_absent(key, now_ms)

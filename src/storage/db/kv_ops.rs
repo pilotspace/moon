@@ -481,7 +481,12 @@ impl Database {
         let had_cold = self.remove_cold_only(key);
         let hot = self.remove_hot_costed(key);
         let hot_alive = hot.as_ref().is_some_and(|(e, _)| !e.is_expired_at(now_ms));
-        let live = hot_alive || (had_cold && cold_alive) || inflight_alive;
+        // A copy on disk behind a hot entry is stale: an expired hot entry is
+        // an absent key, whatever it replaced.
+        let live = match &hot {
+            Some(_) => hot_alive,
+            None => (had_cold && cold_alive) || inflight_alive,
+        };
         // moon#1232: only a LIVE key's removal is a change. An absent key is
         // none, and an expired one is expiry's reap, which redis does not
         // count either (`expireIfNeeded` runs before DEL looks).
@@ -521,7 +526,8 @@ impl Database {
         let inflight_alive = self.spill_inflight_alive(key, now_ms);
         let had_cold = self.remove_cold_only(key);
         let hot = self.remove_hot_lazily_capturing(key, Some(slot));
-        if hot == Some(false) || (had_cold && cold_alive) || inflight_alive {
+        // As `remove_counting_cold`: behind a hot entry the copy is stale.
+        if hot == Some(false) || (hot.is_none() && ((had_cold && cold_alive) || inflight_alive)) {
             // moon#1232: as `remove_counting_cold` — only a live key counts.
             crate::admin::metrics_setup::record_keyspace_change();
             KeyDeletion::Live
@@ -658,7 +664,7 @@ impl Database {
     /// without this a DEL issued during the spill window was undone when the
     /// spill landed — and committed to the manifest, so it survived restart.
     #[inline]
-    fn remove_cold_only(&mut self, key: &[u8]) -> bool {
+    pub(super) fn remove_cold_only(&mut self, key: &[u8]) -> bool {
         self.forget_tiered_deadline(key);
         let in_flight = self.spill_inflight_forget(key);
         let removed = self.cold_index.as_mut().is_some_and(|ci| ci.remove(key));
@@ -721,10 +727,10 @@ impl Database {
             Some(entry) => {
                 if entry.is_expired_at(now_ms) {
                     // moon#542: hide + defer to the emitting drain (see
-                    // `get`). Cold fallback preserved: an expired hot entry
-                    // never shadows a still-alive cold copy.
+                    // `get`). A copy on disk behind it is older, not a
+                    // fallback.
                     self.note_lazy_expired(key);
-                    self.cold_contains_alive(key, now_ms)
+                    false
                 } else {
                     true
                 }
@@ -905,9 +911,9 @@ impl Database {
         match self.data.get(key) {
             None => self.cold_contains_alive(key, now_ms),
             Some(entry) if entry.is_expired_at(now_ms) => {
-                // Same as `exists`: hide + defer, never shadow a live cold copy.
+                // Same as `exists`.
                 self.note_lazy_expired(key);
-                self.cold_contains_alive(key, now_ms)
+                false
             }
             Some(entry) => {
                 entry.note_access(touch_tracking(), self.cached_now);
