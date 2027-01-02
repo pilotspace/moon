@@ -314,7 +314,9 @@ fn comparable(line: &str, frame: Frame) -> String {
         ("DUMP", Frame::BulkString(b)) => format!("{} bytes", b.len()),
         ("RANDOMKEY", Frame::BulkString(_)) => "a key".to_owned(),
         // The clock moves between the two runs; `state` compares deadlines.
-        ("TTL" | "PTTL", Frame::Integer(n)) if n > 0 => "a deadline".to_owned(),
+        ("TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME", Frame::Integer(n)) if n > 0 => {
+            "a deadline".to_owned()
+        }
         // Groups live in a hash map.
         ("XINFO", Frame::Array(items)) => {
             let mut groups: Vec<String> = items.iter().map(|f| format!("{f:?}")).collect();
