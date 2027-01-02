@@ -561,6 +561,11 @@ fn hincrby_field(db: &mut Database, args: &[Frame]) -> Frame {
     if db.drop_expired_hash_field(key, &field) {
         return hincrby_field(db, args);
     }
+    // The disk read failed: a second one below must not let the write through,
+    // since a change made under an error reply is not logged.
+    if db.cold_fault_pending() {
+        return Database::cold_fault_error();
+    }
     let map = match db.get_or_create_hash(key) {
         Ok(m) => m,
         Err(e) => return e,
@@ -719,6 +724,11 @@ fn hincrbyfloat_field(db: &mut Database, args: &[Frame]) -> Frame {
     if db.drop_expired_hash_field(key, &field) {
         return hincrbyfloat_field(db, args);
     }
+    // The disk read failed: a second one below must not let the write through,
+    // since a change made under an error reply is not logged.
+    if db.cold_fault_pending() {
+        return Database::cold_fault_error();
+    }
     let map = match db.get_or_create_hash(key) {
         Ok(m) => m,
         Err(e) => return e,
@@ -843,6 +853,11 @@ fn hsetnx_field(db: &mut Database, args: &[Frame]) -> Frame {
     // With none left the whole hash went: start over, on a compact one.
     if db.drop_expired_hash_field(key, &field) {
         return hsetnx_field(db, args);
+    }
+    // The disk read failed: a second one below must not let the write through,
+    // since a change made under an error reply is not logged.
+    if db.cold_fault_pending() {
+        return Database::cold_fault_error();
     }
     let map = match db.get_or_create_hash(key) {
         Ok(m) => m,

@@ -652,12 +652,15 @@ fn a_field_that_expired_on_disk_is_missing_for_a_write() {
 /// After a failed disk read nothing is changed: the reply is an error, and an
 /// errored write is not logged.
 #[test]
-fn a_command_on_several_fields_stops_at_a_failed_read() {
+fn a_hash_write_stops_at_a_failed_read() {
     use crate::storage::tiered::cold_read::ColdReadFaultReason;
     for line in [
         "HPEXPIRE K 50000 FIELDS 2 f g",
         "HPERSIST K FIELDS 2 f g",
         "HGETDEL K FIELDS 2 f g",
+        "HINCRBY K f 1",
+        "HINCRBYFLOAT K f 1.5",
+        "HSETNX K new 1",
     ] {
         let mut db = seeded(&["HSET K f 1 g 2", "HPEXPIRE K 90000 FIELDS 1 f"]);
         let before = state(&mut db);
