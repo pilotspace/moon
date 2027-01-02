@@ -403,6 +403,17 @@ pub fn hmset(db: &mut Database, args: &[Frame]) -> Frame {
 /// returns the fields sub-map for HashWithTtl, so the increment lands there
 /// without touching the ttls sidecar.
 pub fn hincrby(db: &mut Database, args: &[Frame]) -> Frame {
+    let reply = hincrby_field(db, args);
+    if let (false, [Frame::BulkString(key), Frame::BulkString(field), ..]) =
+        (matches!(reply, Frame::Error(_)), args)
+    {
+        // The command does not name the new value, so no hook can index it.
+        db.journal_field_written(key, field);
+    }
+    reply
+}
+
+fn hincrby_field(db: &mut Database, args: &[Frame]) -> Frame {
     if args.len() != 3 {
         return err_wrong_args("HINCRBY");
     }
@@ -594,6 +605,17 @@ pub fn hincrby(db: &mut Database, args: &[Frame]) -> Frame {
 /// Returns the new value as a bulk string.
 /// The TTL on the field (if any) is preserved — same reasoning as HINCRBY.
 pub fn hincrbyfloat(db: &mut Database, args: &[Frame]) -> Frame {
+    let reply = hincrbyfloat_field(db, args);
+    if let (false, [Frame::BulkString(key), Frame::BulkString(field), ..]) =
+        (matches!(reply, Frame::Error(_)), args)
+    {
+        // The command does not name the new value, so no hook can index it.
+        db.journal_field_written(key, field);
+    }
+    reply
+}
+
+fn hincrbyfloat_field(db: &mut Database, args: &[Frame]) -> Frame {
     if args.len() != 3 {
         return err_wrong_args("HINCRBYFLOAT");
     }

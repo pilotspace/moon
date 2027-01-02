@@ -3729,7 +3729,9 @@ async fn handle_connection_body<
                         // &mut s.vector_store + &mut s.text_store are separate
                         // from s.databases[sel_db] already borrowed above as `db`.
                         // Re-borrow db after dispatch since `db` was moved into dispatch.
-                        let hset_inserts = if !is_error && cmd.eq_ignore_ascii_case(b"HSET") {
+                        let wrote_fields =
+                            crate::shard::write_hooks::wrote_named_fields(cmd, reply);
+                        let hset_inserts = if wrote_fields {
                             if let Some(key) = cmd_args.first().and_then(|f| extract_bytes(f)) {
                                 crate::shard::spsc_handler::auto_index_hset_public(
                                     &mut s.vector_store,

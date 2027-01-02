@@ -853,8 +853,8 @@ pub(crate) fn execute_transaction_sharded(
             });
         }
 
-        // Auto-index: if HSET succeeded, check for vector index match
-        if cmd.eq_ignore_ascii_case(b"HSET") && !matches!(response, Frame::Error(_)) {
+        // Auto-index: if HSET/HMSET/HSETNX wrote, check for vector index match
+        if crate::shard::write_hooks::wrote_named_fields(cmd, &response) {
             if let Some(Frame::BulkString(key_bytes)) = cmd_args.first() {
                 crate::shard::slice::with_shard(|s| {
                     // Plan 166-01 return value is not consumed here — this is a

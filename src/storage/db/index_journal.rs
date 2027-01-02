@@ -25,6 +25,10 @@
 //! deadline has passed since the last time it was asked; the deadline index is
 //! ordered, so that is a range read, not a scan.
 //!
+//! Writes are recorded too, when no hook can index them from the command: an
+//! `HINCRBY` does not name the new value, a `RENAME` does not name any value,
+//! and a write inside a script runs no hook at all. See [`Written`].
+//!
 //! Nothing is recorded until [`arm_index_journal`] is called, which a shard
 //! does when it restores an index or serves its first `FT.*` command.
 
@@ -34,6 +38,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Database, expiry_index};
+use crate::protocol::Frame;
 use crate::storage::compact_key::CompactKey;
 use crate::storage::entry::Entry;
 
@@ -41,7 +46,7 @@ use crate::storage::entry::Entry;
 static ARMED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// This thread recorded a removal since [`take_recorded_here`]. Lets the
+    /// This thread recorded something since [`take_recorded_here`]. Lets the
     /// write path skip the database lock when there is nothing to do.
     static RECORDED_HERE: Cell<bool> = const { Cell::new(false) };
 }
@@ -60,17 +65,28 @@ pub(crate) fn index_journal_armed() -> bool {
     ARMED.load(Ordering::Relaxed)
 }
 
-/// Whether this thread recorded a removal since the last call.
+/// Whether this thread recorded something since the last call.
 #[inline]
 pub(crate) fn take_recorded_here() -> bool {
     RECORDED_HERE.with(|c| c.replace(false))
 }
 
-/// One database's pending index removals. See the module docs.
+/// A write the indexes still have to follow. Like a removal it is a hint: the
+/// reader indexes what the key holds by then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Written {
+    pub(crate) key: CompactKey,
+    /// The one field written or deleted; `None` when the whole value arrived.
+    pub(crate) field: Option<CompactKey>,
+}
+
+/// One database's pending index work. See the module docs.
 #[derive(Default)]
 pub(super) struct IndexJournal {
     /// Keys whose hash left the table, oldest first.
     removed: Vec<CompactKey>,
+    /// Writes no index hook covers, oldest first.
+    written: Vec<Written>,
     /// Hot deadlines up to and including this one were already handed out.
     due_through_ms: u64,
     /// `(deadline, key)` of hashes moved to the cold tier with a TTL. They
@@ -128,6 +144,71 @@ impl Database {
     pub(crate) fn journal_json_written(&mut self, key: &[u8]) {
         if index_journal_armed() {
             self.journal_key(key);
+        }
+    }
+
+    /// `field` of the hash under `key` was written or deleted by a command
+    /// whose callers cannot index it from its arguments.
+    #[inline]
+    pub(crate) fn journal_field_written(&mut self, key: &[u8], field: &[u8]) {
+        if index_journal_armed() {
+            self.journal_written(key, Some(field));
+        }
+    }
+
+    /// A whole value arrived under `key` from somewhere else (`RENAME`,
+    /// `COPY`, `MOVE`), so the command does not say what it holds.
+    #[inline]
+    pub(crate) fn journal_value_arrived(&mut self, key: &[u8]) {
+        if index_journal_armed() && self.data.get(key).is_some_and(|e| e.value.is_indexable()) {
+            self.journal_written(key, None);
+        }
+    }
+
+    /// Record what a hash command run by a script changed: scripts run none of
+    /// the hooks a connection's write does. `cmd` succeeded.
+    #[inline]
+    pub(crate) fn journal_script_write(&mut self, cmd: &[u8], args: &[Frame]) {
+        if index_journal_armed() {
+            self.journal_script_hash_write(cmd, args);
+        }
+    }
+
+    #[cold]
+    fn journal_script_hash_write(&mut self, cmd: &[u8], args: &[Frame]) {
+        let Some((Frame::BulkString(key), rest)) = args.split_first() else {
+            return;
+        };
+        let step = if cmd.eq_ignore_ascii_case(b"HDEL") {
+            1
+        } else if [&b"HSET"[..], b"HMSET", b"HSETNX"]
+            .iter()
+            .any(|c| cmd.eq_ignore_ascii_case(c))
+        {
+            2
+        } else {
+            if cmd.eq_ignore_ascii_case(b"RESTORE") {
+                self.journal_value_arrived(key);
+            }
+            return;
+        };
+        for field in rest.iter().step_by(step) {
+            if let Frame::BulkString(field) = field {
+                self.journal_written(key, Some(field));
+            }
+        }
+    }
+
+    fn journal_written(&mut self, key: &[u8], field: Option<&[u8]>) {
+        RECORDED_HERE.with(|c| c.set(true));
+        let repeated = self.index_journal.written.last().is_some_and(|w| {
+            w.key.as_bytes() == key && w.field.as_ref().map(CompactKey::as_bytes) == field
+        });
+        if !repeated {
+            self.index_journal.written.push(Written {
+                key: CompactKey::from(key),
+                field: field.map(CompactKey::from),
+            });
         }
     }
 
@@ -189,12 +270,17 @@ impl Database {
     /// Withdraw every record of `key`: the caller rebuilds its documents.
     pub(crate) fn forget_index_removal(&mut self, key: &[u8]) {
         self.index_journal.removed.retain(|k| k.as_bytes() != key);
+        self.index_journal
+            .written
+            .retain(|w| w.key.as_bytes() != key);
     }
 
-    /// Whether [`Self::take_index_removals`] would hand out anything.
-    pub(crate) fn has_index_removals(&self, now_ms: u64) -> bool {
+    /// Whether [`Self::take_index_removals`] or [`Self::take_index_writes`]
+    /// would hand out anything.
+    pub(crate) fn has_index_work(&self, now_ms: u64) -> bool {
         let j = &self.index_journal;
         !j.removed.is_empty()
+            || !j.written.is_empty()
             || j.tiered_deadlines.first().is_some_and(|d| d.0 < now_ms)
             || self.due_for_index(now_ms).next().is_some()
             || self
@@ -219,6 +305,16 @@ impl Database {
             keys.extend(swept.iter().map(|k| CompactKey::from(k.as_ref())));
         }
         keys
+    }
+
+    /// Hand out the recorded writes, oldest first.
+    pub(crate) fn take_index_writes(&mut self) -> Vec<Written> {
+        std::mem::take(&mut self.index_journal.written)
+    }
+
+    /// Put back writes a bounded caller did not get to.
+    pub(crate) fn restore_index_writes(&mut self, writes: impl Iterator<Item = Written>) {
+        self.index_journal.written.extend(writes);
     }
 
     /// Put back keys a bounded caller did not get to.
@@ -285,7 +381,7 @@ mod tests {
         db.set_string(b"s", Bytes::from_static(b"x"));
         let _ = take_recorded_here();
         db.remove(b"s");
-        assert!(!db.has_index_removals(now), "a string has no document");
+        assert!(!db.has_index_work(now), "a string has no document");
         assert!(!take_recorded_here());
 
         db.remove(b"h1");
@@ -293,9 +389,39 @@ mod tests {
         db.remove_lazily(b"h3");
         db.set_string(b"h4", Bytes::from_static(b"now a string"));
         assert!(take_recorded_here());
-        assert!(db.has_index_removals(now));
+        assert!(db.has_index_work(now));
         assert_eq!(taken(&mut db, now), [b"h1", b"h2", b"h3", b"h4"]);
-        assert!(!db.has_index_removals(now), "handed out once");
+        assert!(!db.has_index_work(now), "handed out once");
+    }
+
+    #[test]
+    fn a_scripts_hash_writes_are_recorded_by_field() {
+        arm_index_journal();
+        let now = current_time_ms();
+        let mut db = Database::new();
+        let args = |parts: &[&'static str]| -> Vec<Frame> {
+            let bulk = |p: &&'static str| Frame::BulkString(Bytes::from_static(p.as_bytes()));
+            parts.iter().map(bulk).collect()
+        };
+        db.journal_script_write(b"hset", &args(&["h", "a", "1", "b", "2"]));
+        db.journal_script_write(b"HDEL", &args(&["h", "b", "c"]));
+        db.journal_script_write(b"SET", &args(&["h", "x"]));
+        assert!(db.has_index_work(now));
+        let fields: Vec<Vec<u8>> = db
+            .take_index_writes()
+            .iter()
+            .map(|w| w.field.as_ref().unwrap().as_bytes().to_vec())
+            .collect();
+        // `b` twice in a row is one record.
+        assert_eq!(fields, [b"a", b"b", b"c"]);
+
+        // A value no index covers is not worth a record.
+        db.set_string(b"s", Bytes::from_static(b"x"));
+        db.journal_value_arrived(b"s");
+        assert!(!db.has_index_work(now));
+        hash(&mut db, b"h");
+        db.journal_value_arrived(b"h");
+        assert_eq!(db.take_index_writes().len(), 1);
     }
 
     #[test]
@@ -307,16 +433,16 @@ mod tests {
             hash(&mut db, k);
             assert!(db.set_expiry(k, ttl));
         }
-        assert!(!db.has_index_removals(now + 49));
+        assert!(!db.has_index_work(now + 49));
         assert_eq!(taken(&mut db, now + 60), [b"a", b"b"]);
-        assert!(!db.has_index_removals(now + 60));
+        assert!(!db.has_index_work(now + 60));
         // A deadline indexed at or below the mark lowers it, so the key is
         // still handed out (and `b`, above it, again: records are hints).
         hash(&mut db, b"late");
         assert!(db.set_expiry(b"late", now + 55));
         assert_eq!(taken(&mut db, now + 60), [&b"late"[..], b"b"]);
         // The clock stepping back is not a panic and hands out nothing.
-        assert!(!db.has_index_removals(now));
+        assert!(!db.has_index_work(now));
     }
 
     #[test]
@@ -327,7 +453,7 @@ mod tests {
         hash(&mut db, b"k");
         db.remove(b"k");
         db.journal_tiered(b"k", Some(now + 10));
-        assert!(!db.has_index_removals(now + 10));
+        assert!(!db.has_index_work(now + 10));
         assert_eq!(taken(&mut db, now + 11), [b"k"]);
     }
 
@@ -349,10 +475,10 @@ mod tests {
                 ttl_ms: Some(now + 10),
             },
         );
-        assert!(!db.has_index_removals(now));
+        assert!(!db.has_index_work(now));
         db.remove(b"k");
         assert_eq!(taken(&mut db, now), [b"k"]);
-        assert!(!db.has_index_removals(now + 11), "no watch left");
+        assert!(!db.has_index_work(now + 11), "no watch left");
     }
 
     #[test]
@@ -380,10 +506,10 @@ mod tests {
         assert_eq!(db.index_journal.tiered_deadlines.len(), 1);
         assert!(db.promote_inflight_if_present(b"k", now));
         assert!(db.index_journal.tiered_deadlines.is_empty());
-        assert!(!db.has_index_removals(now), "a promotion removes nothing");
+        assert!(!db.has_index_work(now), "a promotion removes nothing");
         db.remove(b"k");
         assert_eq!(taken(&mut db, now), [b"k"]);
-        assert!(!db.has_index_removals(now + 60_001), "no watch left");
+        assert!(!db.has_index_work(now + 60_001), "no watch left");
     }
 
     #[test]
@@ -404,6 +530,6 @@ mod tests {
         assert_eq!(taken(&mut db, now), [b"k"]);
         // A plain new key replaces nothing.
         db.set_string(b"new", Bytes::from_static(b"x"));
-        assert!(!db.has_index_removals(now));
+        assert!(!db.has_index_work(now));
     }
 }

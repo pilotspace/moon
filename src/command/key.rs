@@ -1045,6 +1045,7 @@ pub fn rename(db: &mut Database, args: &[Frame]) -> Frame {
     // Remove source, set as destination (preserves entire Entry including TTL)
     let entry = db.remove(src).unwrap();
     db.set(dst, entry);
+    db.journal_value_arrived(dst);
 
     // TWO events, not one: a consumer tracking key lifetimes needs to see the
     // source disappear and the destination appear, and the halves carry
@@ -1100,6 +1101,7 @@ pub fn renamenx(db: &mut Database, args: &[Frame]) -> Frame {
 
     let entry = db.remove(src).unwrap();
     db.set(dst, entry);
+    db.journal_value_arrived(dst);
 
     Frame::Integer(1)
 }

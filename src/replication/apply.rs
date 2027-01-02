@@ -506,7 +506,7 @@ pub(crate) fn apply_local(
         // `auto_delete_documents` docs).
         crate::shard::index_sync::after_local_write(s, cmd, args, db_idx, &resp);
         if !matches!(resp, Frame::Error(_)) {
-            apply_index_parity_hooks(s, cmd, args, db_idx as u8);
+            apply_index_parity_hooks(s, cmd, args, db_idx as u8, &resp);
             wake = ReplicaWake::Written(db_idx);
         }
         warn_on_error(cmd, &resp);
@@ -880,9 +880,10 @@ fn apply_index_parity_hooks(
     cmd: &[u8],
     args: &[Frame],
     db_index: u8,
+    reply: &Frame,
 ) {
     use crate::shard::spsc_handler as hooks;
-    if cmd.eq_ignore_ascii_case(b"HSET") {
+    if crate::shard::write_hooks::wrote_named_fields(cmd, reply) {
         if let Some(key) = args
             .first()
             .and_then(crate::server::connection::extract_bytes)

@@ -102,6 +102,7 @@ pub fn copy(db: &mut Database, args: &[Frame]) -> Frame {
     let entry = db.get(src).cloned();
     if let Some(cloned) = entry {
         db.set(dst, cloned);
+        db.journal_value_arrived(dst);
         Frame::Integer(1)
     } else {
         // Source expired between exists() and get() — race with lazy expiry

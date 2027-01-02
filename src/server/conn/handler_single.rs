@@ -1649,9 +1649,9 @@ pub async fn handle_connection(
                                         let mut fallback_ts = crate::text::store::TextStore::new();
                                         for (i, cmd_frame) in conn.command_queue.iter().enumerate() {
                                             if let Some((c, a)) = extract_command(cmd_frame) {
-                                                if c.eq_ignore_ascii_case(b"HSET")
-                                                    && i < txn_results.len()
-                                                    && !matches!(txn_results[i], Frame::Error(_))
+                                                if txn_results.get(i).is_some_and(|reply| {
+                                                    crate::shard::write_hooks::wrote_named_fields(c, reply)
+                                                })
                                                 {
                                                     if let Some(Frame::BulkString(key_bytes)) = a.first() {
                                                         let mut store = vs.lock();
@@ -2998,9 +2998,6 @@ pub async fn handle_connection(
                                     // No DB clause or same-db: fall through to dispatch() → key_extra::copy
                                 }
 
-                                // HSET auto-indexing: after dispatch, check for vector index match
-                                let is_hset = d_cmd.eq_ignore_ascii_case(b"HSET");
-
                                 let mut probe = crate::admin::metrics_setup::LatencyProbe::new(
                                     &mut conn.sampler,
                                     &mut conn.cached_metrics,
@@ -3017,7 +3014,7 @@ pub async fn handle_connection(
                                 };
 
                                 // Auto-index vector/text on successful HSET
-                                if is_hset && !matches!(&response, Frame::Error(_)) {
+                                if crate::shard::write_hooks::wrote_named_fields(d_cmd, &response) {
                                     if let Some(ref vs) = vector_store {
                                         if let Some(key) = d_args.first().and_then(|f| extract_bytes(f)) {
                                             let mut store = vs.lock();
