@@ -22,8 +22,10 @@
 //! | `SPOP key [count]` | member / members | `SREM key <members>` (`SREM` drops an emptied set) |
 //! | `XADD key … * f v` / `ms-*` | assigned ID | `XADD key … <id> f v` |
 //! | `EXPIRE`/`PEXPIRE key ttl [NX\|XX\|GT\|LT]` | `:1` | `PEXPIREAT key <abs>` (`DEL key` for a past TTL) |
-//! | `HEXPIRE`/`HPEXPIRE key ttl [cond] FIELDS n …` | per-field codes | `HPEXPIREAT key <abs> FIELDS m <fields set or deleted>` |
+//! | `HEXPIRE`/`HPEXPIRE key ttl [cond] FIELDS n …` | per-field codes | `HPEXPIREAT key <abs> FIELDS m <fields set>` (`HDEL key <fields>` for a past deadline) |
+//! | `HEXPIREAT`/`HPEXPIREAT key <abs> [cond] FIELDS n …` | per-field codes | the same |
 //! | `HGETEX key EX\|PX ttl FIELDS n …` | per-field values | `HPEXPIREAT key <abs> FIELDS m <fields that exist>` |
+//! | `HPERSIST key FIELDS n …`, `HGETEX key PERSIST FIELDS n …` | per-field codes / values | `HPERSIST key FIELDS m <fields alive>` |
 //! | `RESTORE key ttl payload …` | `+OK` | `RESTORE key <abs> payload … ABSTTL` |
 //! | `EXPIREAT`/`PEXPIREAT key <past>`, `GETEX key EXAT\|PXAT <past>` | `:1` / value | `DEL key` |
 //! | `RESTORE key <past> payload … ABSTTL [REPLACE]` | `+OK` | `DEL key` (`REPLACE`), nothing otherwise |
@@ -174,10 +176,13 @@ pub fn rewrite_effect_for_propagation(frame: &Frame, reply: &Frame, now_ms: u64)
         }
         7 if eq_ignore_ascii(cmd, b"PEXPIRE") => rewrite_expire(args, reply, now_ms, true),
         7 if eq_ignore_ascii(cmd, b"HEXPIRE") => rewrite_hexpire(args, reply, now_ms, false),
+        8 if eq_ignore_ascii(cmd, b"HPERSIST") => rewrite_hpersist(args, reply),
         7 if eq_ignore_ascii(cmd, b"RESTORE") => rewrite_restore(args, now_ms),
         8 if eq_ignore_ascii(cmd, b"HPEXPIRE") => rewrite_hexpire(args, reply, now_ms, true),
         8 if eq_ignore_ascii(cmd, b"EXPIREAT") => rewrite_expire_at(args, reply, now_ms, false),
+        9 if eq_ignore_ascii(cmd, b"HEXPIREAT") => rewrite_hexpire(args, reply, 0, false),
         9 if eq_ignore_ascii(cmd, b"PEXPIREAT") => rewrite_expire_at(args, reply, now_ms, true),
+        10 if eq_ignore_ascii(cmd, b"HPEXPIREAT") => rewrite_hexpire(args, reply, 0, true),
         10 if eq_ignore_ascii(cmd, b"XREADGROUP") => {
             crate::replication::stream_effect::rewrite_xreadgroup(args, reply, now_ms)
         }
@@ -395,11 +400,63 @@ fn hpexpireat(key: &Frame, abs: u64, fields: Vec<Frame>) -> Propagation {
     Propagation::Rewritten(Frame::Array(FrameVec::from_vec(out)))
 }
 
+/// `HPERSIST key FIELDS m <fields>` for the fields whose answer passes `took`.
+///
+/// A field past its deadline was missing here and may still sit on a replica,
+/// which would persist it.
+fn hpersist<'a>(
+    key: &Frame,
+    answers: impl Iterator<Item = (&'a Frame, &'a Frame)>,
+    took: impl Fn(&Frame) -> bool,
+) -> Propagation {
+    let keep: Vec<Frame> = answers
+        .filter(|(_, answer)| took(answer))
+        .map(|(f, _)| f.clone())
+        .collect();
+    if keep.is_empty() {
+        return Propagation::Skip;
+    }
+    let mut out = Vec::with_capacity(4 + keep.len());
+    out.push(lit(b"HPERSIST"));
+    out.push(key.clone());
+    out.push(lit(b"FIELDS"));
+    out.push(bulk_u64(keep.len() as u64));
+    out.extend(keep);
+    Propagation::Rewritten(Frame::Array(FrameVec::from_vec(out)))
+}
+
+/// `HPERSIST key FIELDS n …` -> the same for the fields it persisted.
+fn rewrite_hpersist(args: &FrameVec, reply: &Frame) -> Propagation {
+    match (reply, fields_after(args, 2)) {
+        (Frame::Array(codes), Some(fields)) if fields.len() == codes.len() => {
+            hpersist(&args[1], fields.iter().zip(codes.iter()), |code| {
+                matches!(code, Frame::Integer(1))
+            })
+        }
+        _ => Propagation::Verbatim,
+    }
+}
+
+/// `HDEL key <fields>`: the effect of a deadline already past.
+fn hdel(key: &Frame, fields: Vec<Frame>) -> Propagation {
+    if fields.is_empty() {
+        return Propagation::Skip;
+    }
+    let mut out = Vec::with_capacity(2 + fields.len());
+    out.push(lit(b"HDEL"));
+    out.push(key.clone());
+    out.extend(fields);
+    Propagation::Rewritten(Frame::Array(FrameVec::from_vec(out)))
+}
+
 /// `HEXPIRE`/`HPEXPIRE key ttl [NX|XX|GT|LT] FIELDS n f…`, reply-gated per
 /// field: code `1` (deadline set) and `2` (past deadline, field deleted) are
-/// effects; `0` (missing field or condition refused) is not. A replayed
-/// `HPEXPIREAT` with the same absolute deadline reproduces both codes.
-fn rewrite_hexpire(args: &FrameVec, reply: &Frame, now_ms: u64, millis: bool) -> Propagation {
+/// effects; `0` and `-2` (missing field, condition refused) are not.
+///
+/// `HEXPIREAT`/`HPEXPIREAT` too, with a `base_ms` of 0: the replay ignores the
+/// condition, so a refused deadline logged verbatim was applied after a
+/// restart.
+fn rewrite_hexpire(args: &FrameVec, reply: &Frame, base_ms: u64, millis: bool) -> Propagation {
     let Frame::Array(codes) = reply else {
         return Propagation::Verbatim;
     };
@@ -421,12 +478,19 @@ fn rewrite_hexpire(args: &FrameVec, reply: &Frame, now_ms: u64, millis: bool) ->
         .filter(|(_, code)| matches!(code, Frame::Integer(1) | Frame::Integer(2)))
         .map(|(f, _)| f.clone())
         .collect();
-    hpexpireat(&args[1], abs_saturating(now_ms, ttl, millis), keep)
+    // One deadline for all fields, so one code: a past one deleted them. Say so
+    // (redis's `HDEL`): a replica whose clock is a tick behind would set the
+    // deadline instead, and refuse whatever takes the place of an emptied hash.
+    if codes.iter().any(|c| matches!(c, Frame::Integer(2))) {
+        return hdel(&args[1], keep);
+    }
+    hpexpireat(&args[1], abs_saturating(base_ms, ttl, millis), keep)
 }
 
 /// `HGETEX key EX|PX ttl FIELDS n f…` -> `HPEXPIREAT` on the fields that
-/// exist (a `Null` reply slot is a missing field, untouched). `EXAT`, `PXAT`,
-/// `PERSIST` and the bare read are already deterministic: verbatim.
+/// exist (a `Null` reply slot is a missing field, untouched). `EXAT` and `PXAT`
+/// already past -> `HDEL` of those fields. A later one, `PERSIST` and the bare
+/// read are already deterministic: verbatim.
 fn rewrite_hgetex(args: &FrameVec, reply: &Frame, now_ms: u64) -> Propagation {
     let Frame::Array(values) = reply else {
         return Propagation::Verbatim;
@@ -437,10 +501,24 @@ fn rewrite_hgetex(args: &FrameVec, reply: &Frame, now_ms: u64) -> Propagation {
     let Some(mode) = arg_bytes(&args[2]) else {
         return Propagation::Verbatim;
     };
-    let millis = if eq_ignore_ascii(mode, b"EX") {
-        false
+    if eq_ignore_ascii(mode, b"PERSIST") {
+        return match fields_after(args, 3) {
+            Some(fields) if fields.len() == values.len() => {
+                hpersist(&args[1], fields.iter().zip(values.iter()), |v| {
+                    matches!(v, Frame::BulkString(_))
+                })
+            }
+            _ => Propagation::Verbatim,
+        };
+    }
+    let (millis, absolute) = if eq_ignore_ascii(mode, b"EX") {
+        (false, false)
     } else if eq_ignore_ascii(mode, b"PX") {
-        true
+        (true, false)
+    } else if eq_ignore_ascii(mode, b"EXAT") {
+        (false, true)
+    } else if eq_ignore_ascii(mode, b"PXAT") {
+        (true, true)
     } else {
         return Propagation::Verbatim;
     };
@@ -459,7 +537,14 @@ fn rewrite_hgetex(args: &FrameVec, reply: &Frame, now_ms: u64) -> Propagation {
         .filter(|(_, v)| matches!(v, Frame::BulkString(_)))
         .map(|(f, _)| f.clone())
         .collect();
-    hpexpireat(&args[1], abs_saturating(now_ms, ttl, millis), keep)
+    let abs = abs_saturating(if absolute { 0 } else { now_ms }, ttl, millis);
+    if abs <= now_ms {
+        hdel(&args[1], keep)
+    } else if absolute {
+        Propagation::Verbatim
+    } else {
+        hpexpireat(&args[1], abs, keep)
+    }
 }
 
 /// `RESTORE key ttl payload [REPLACE] [IDLETIME s] [FREQ f]` with a relative
@@ -695,7 +780,7 @@ mod tests {
         let reply = Frame::Array(FrameVec::from_vec(vec![
             Frame::Integer(1),
             Frame::Integer(0),
-            Frame::Integer(2),
+            Frame::Integer(1),
         ]));
         let p = rewrite_effect_for_propagation(
             &cmd(&[
@@ -708,6 +793,47 @@ mod tests {
             strs(&rewritten(p)),
             ["HPEXPIREAT", "h", "1700000010000", "FIELDS", "2", "a", "c"]
         );
+    }
+
+    #[test]
+    fn an_absolute_hash_deadline_keeps_only_the_fields_it_touched() {
+        let codes = |a, b| Frame::Array(vec![Frame::Integer(a), Frame::Integer(b)].into());
+        let line = ["HEXPIREAT", "h", "9", "NX", "FIELDS", "2", "a", "b"];
+        let p = rewrite_effect_for_propagation(&cmd_s(&line), &codes(-2, 1), NOW);
+        assert_eq!(
+            strs(&rewritten(p)),
+            ["HPEXPIREAT", "h", "9000", "FIELDS", "1", "b"]
+        );
+        let line = ["HPEXPIREAT", "h", "9", "GT", "FIELDS", "2", "a", "b"];
+        let p = rewrite_effect_for_propagation(&cmd_s(&line), &codes(1, -2), NOW);
+        assert_eq!(
+            strs(&rewritten(p)),
+            ["HPEXPIREAT", "h", "9", "FIELDS", "1", "a"]
+        );
+        let p = rewrite_effect_for_propagation(&cmd_s(&line), &codes(0, -2), NOW);
+        assert!(matches!(p, Propagation::Skip));
+    }
+
+    #[test]
+    fn a_past_hash_deadline_is_propagated_as_hdel() {
+        let codes = Frame::Array(vec![Frame::Integer(2), Frame::Integer(0)].into());
+        let values = Frame::Array(vec![bulk(b"v"), Frame::Null].into());
+        let forms: [(&[&str], &Frame); 4] = [
+            (&["HPEXPIRE", "h", "0", "FIELDS", "2", "a", "b"], &codes),
+            (&["HEXPIREAT", "h", "1", "FIELDS", "2", "a", "b"], &codes),
+            (
+                &["HGETEX", "h", "PXAT", "5", "FIELDS", "2", "a", "b"],
+                &values,
+            ),
+            (
+                &["HGETEX", "h", "EXAT", "5", "FIELDS", "2", "a", "b"],
+                &values,
+            ),
+        ];
+        for (form, reply) in forms {
+            let p = rewrite_effect_for_propagation(&cmd_s(form), reply, NOW);
+            assert_eq!(strs(&rewritten(p)), ["HDEL", "h", "a"], "{form:?}");
+        }
     }
 
     #[test]
@@ -736,11 +862,36 @@ mod tests {
     }
 
     #[test]
-    fn hgetex_absolute_persist_and_plain_are_verbatim() {
+    fn a_persist_names_only_the_fields_it_persisted() {
+        let codes = [1, -2, -1].map(Frame::Integer).to_vec();
+        let values = vec![bulk(b"v"), Frame::Null, Frame::Null];
+        let forms: [(&[&str], Vec<Frame>); 2] = [
+            (&["HPERSIST", "h", "FIELDS", "3", "a", "b", "c"], codes),
+            (
+                &["HGETEX", "h", "PERSIST", "FIELDS", "3", "a", "b", "c"],
+                values,
+            ),
+        ];
+        for (form, reply) in forms {
+            let none = Frame::Array(reply[1..].to_vec().into());
+            let p = rewrite_effect_for_propagation(&cmd_s(form), &Frame::Array(reply.into()), NOW);
+            let want = ["HPERSIST", "h", "FIELDS", "1", "a"];
+            assert_eq!(strs(&rewritten(p)), want, "{form:?}");
+            let form: Vec<&str> = form
+                .iter()
+                .filter(|w| **w != "a")
+                .map(|w| if *w == "3" { "2" } else { w })
+                .collect();
+            let p = rewrite_effect_for_propagation(&cmd_s(&form), &none, NOW);
+            assert!(matches!(p, Propagation::Skip), "{form:?}");
+        }
+    }
+
+    #[test]
+    fn hgetex_absolute_and_plain_are_verbatim() {
         let reply = Frame::Array(FrameVec::from_vec(vec![bulk(b"v")]));
-        let forms: [&[&str]; 3] = [
-            &["HGETEX", "h", "PXAT", "5", "FIELDS", "1", "a"],
-            &["HGETEX", "h", "PERSIST", "FIELDS", "1", "a"],
+        let forms: [&[&str]; 2] = [
+            &["HGETEX", "h", "PXAT", "1700000000001", "FIELDS", "1", "a"],
             &["HGETEX", "h", "FIELDS", "1", "a"],
         ];
         for form in forms {
@@ -838,11 +989,10 @@ mod tests {
             NOW,
         );
         assert!(matches!(p, Propagation::Skip));
-        let forms: [&[&str]; 4] = [
+        let forms: [&[&str]; 3] = [
             &["SET", "k", "v"],
             &["SREM", "s", "a"],
             &["INCRBYFLOAT", "k", "1.5"],
-            &["HEXPIREAT", "h", "1", "FIELDS", "1", "a"],
         ];
         for form in forms {
             let p = rewrite_effect_for_propagation(&cmd_s(form), &Frame::Integer(1), NOW);

@@ -547,6 +547,30 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **A hash field is missing once its deadline has passed, for writes too.**
+  `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` went on using such a field until the
+  expiry sweep removed it, and what they wrote was removed with the old
+  deadline. After a restart, and on a replica, they did so long after the sweep,
+  so an acknowledged write was lost. `HGETDEL` returned the expired value, and
+  `HPERSIST` and `HEXPIRE` brought the field back.
+  - A hash whose last field expired is now logged as a `DEL`. A `SET ... NX` or
+    `LPUSH` that took its name was refused on replay and lost. The removal also
+    publishes an `expired` event.
+  - An expired field is logged and replicated as an `HDEL`, as in Redis, and a
+    replica no longer judges one by its own clock. A replica a few milliseconds
+    late could miss a field its master had, or keep one for good. Upgrade both:
+    a master without this change does not send the `HDEL`.
+  - After a failed disk read, `HEXPIRE`, `HPERSIST` and `HGETDEL` on several
+    fields of a spilled hash stop instead of trying the next field.
+  - A past deadline (`HEXPIRE key 0`, `HPEXPIREAT`, `HGETEX ... PXAT`) on the last
+    field removes the key. It left an empty hash that `EXISTS` still reported.
+  - A condition (`NX`, `XX`, `GT`, `LT`) that refuses a past deadline keeps the
+    field, and one that refuses an absolute deadline is no longer applied after a
+    restart.
+  - Records in a log older than the per-record clock (moon#1283) replay as
+    before: the log does not say whether a field had expired when they were
+    written.
+
 - **Commands no longer take a key moved to disk for a missing one.** With disk
   offload on, one `RENAME` or `RENAMENX` of a spilled key aborted the server.
   `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT` answered 0 and set nothing, so

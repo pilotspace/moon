@@ -3,7 +3,7 @@ use smallvec::SmallVec;
 
 use crate::protocol::{Frame, FrameVec};
 use crate::storage::Database;
-use crate::storage::db::{HashTtlCond, Shape, hash_field_cost, hash_field_cost_len};
+use crate::storage::db::{FieldState, HashTtlCond, Shape, hash_field_cost, hash_field_cost_len};
 use crate::storage::entry::boxed_payload_block;
 use crate::storage::owned_bytes::detach;
 
@@ -403,6 +403,7 @@ pub fn hmset(db: &mut Database, args: &[Frame]) -> Frame {
 /// returns the fields sub-map for HashWithTtl, so the increment lands there
 /// without touching the ttls sidecar.
 pub fn hincrby(db: &mut Database, args: &[Frame]) -> Frame {
+    crate::replication::expired_field::forget();
     let reply = hincrby_field(db, args);
     if let (false, [Frame::BulkString(key), Frame::BulkString(field), ..]) =
         (matches!(reply, Frame::Error(_)), args)
@@ -555,6 +556,11 @@ fn hincrby_field(db: &mut Database, args: &[Frame]) -> Frame {
         }
     }
 
+    // A field past its deadline is missing, reaped or not.
+    // With none left the whole hash went: start over, on a compact one.
+    if db.drop_expired_hash_field(key, &field) {
+        return hincrby_field(db, args);
+    }
     let map = match db.get_or_create_hash(key) {
         Ok(m) => m,
         Err(e) => return e,
@@ -605,6 +611,7 @@ fn hincrby_field(db: &mut Database, args: &[Frame]) -> Frame {
 /// Returns the new value as a bulk string.
 /// The TTL on the field (if any) is preserved — same reasoning as HINCRBY.
 pub fn hincrbyfloat(db: &mut Database, args: &[Frame]) -> Frame {
+    crate::replication::expired_field::forget();
     let reply = hincrbyfloat_field(db, args);
     if let (false, [Frame::BulkString(key), Frame::BulkString(field), ..]) =
         (matches!(reply, Frame::Error(_)), args)
@@ -707,6 +714,11 @@ fn hincrbyfloat_field(db: &mut Database, args: &[Frame]) -> Frame {
         }
     }
 
+    // A field past its deadline is missing, reaped or not.
+    // With none left the whole hash went: start over, on a compact one.
+    if db.drop_expired_hash_field(key, &field) {
+        return hincrbyfloat_field(db, args);
+    }
     let map = match db.get_or_create_hash(key) {
         Ok(m) => m,
         Err(e) => return e,
@@ -767,6 +779,11 @@ pub(super) fn format_float(v: f64) -> String {
 /// Sets field only if it does not already exist. Returns 1 if set, 0 if not.
 /// Does NOT clear TTL when the field already exists (no write happened).
 pub fn hsetnx(db: &mut Database, args: &[Frame]) -> Frame {
+    crate::replication::expired_field::forget();
+    hsetnx_field(db, args)
+}
+
+fn hsetnx_field(db: &mut Database, args: &[Frame]) -> Frame {
     if args.len() != 3 {
         return err_wrong_args("HSETNX");
     }
@@ -822,7 +839,11 @@ pub fn hsetnx(db: &mut Database, args: &[Frame]) -> Frame {
         }
     }
 
-    // get_or_create_hash is now HashWithTtl-aware: returns fields sub-map.
+    // A field past its deadline is missing, reaped or not.
+    // With none left the whole hash went: start over, on a compact one.
+    if db.drop_expired_hash_field(key, &field) {
+        return hsetnx_field(db, args);
+    }
     let map = match db.get_or_create_hash(key) {
         Ok(m) => m,
         Err(e) => return e,
@@ -1138,8 +1159,27 @@ fn do_hexpire(db: &mut Database, args: &[Frame], expects_ms: bool, expects_abs: 
         Err(e) => return e,
     };
 
+    // A spilled hash comes back first, or `hash_field_state` cannot see it.
+    db.bring_spilled_hot(parsed.key);
+    // A failed read ends the command here: a later field would read the disk
+    // again, and a change made under an error reply is not logged.
+    if db.cold_fault_pending() {
+        return Database::cold_fault_error();
+    }
+    let from_master = crate::replication::apply::applying_master_stream();
     let mut codes: Vec<Frame> = Vec::with_capacity(parsed.fields.len());
     for field in &parsed.fields {
+        // A field past its deadline is missing, reaped or not. A replica applies
+        // what its master did in time, however late it arrives.
+        if !from_master
+            && matches!(
+                db.hash_field_state(parsed.key, field, now_ms),
+                FieldState::Ttl(t) if t <= now_ms
+            )
+        {
+            codes.push(Frame::Integer(0));
+            continue;
+        }
         match db.hash_set_field_ttl(parsed.key, field, parsed.abs_ms, parsed.cond) {
             Ok(code) => codes.push(Frame::Integer(code)),
             Err(_wrong_type) => {
@@ -1150,6 +1190,8 @@ fn do_hexpire(db: &mut Database, args: &[Frame], expects_ms: bool, expects_abs: 
         }
     }
 
+    // A past deadline deletes the field; the hash goes with its last one.
+    db.cleanup_empty_hash(parsed.key);
     Frame::Array(FrameVec::from_vec(codes))
 }
 
@@ -1194,6 +1236,11 @@ pub fn hgetdel(db: &mut Database, args: &[Frame]) -> Frame {
 
     // A spilled hash comes back first, or every field would read as missing.
     db.bring_spilled_hot(parsed.key);
+    // A failed read ends the command here: a later field would read the disk
+    // again, and a change made under an error reply is not logged.
+    if db.cold_fault_pending() {
+        return Database::cold_fault_error();
+    }
 
     // Upfront WRONGTYPE check: attempt to read the hash before any mutation.
     // Avoids partially processing fields before surfacing the type error.
@@ -1525,6 +1572,8 @@ pub fn hgetex(db: &mut Database, args: &[Frame]) -> Frame {
         }
     }
 
+    // A past deadline deletes the field; the hash goes with its last one.
+    db.cleanup_empty_hash(parsed.key);
     Frame::Array(results.into())
 }
 
@@ -1553,6 +1602,11 @@ pub fn hpersist(db: &mut Database, args: &[Frame]) -> Frame {
 
     // A spilled hash comes back first, or every field would read as missing.
     db.bring_spilled_hot(parsed.key);
+    // A failed read ends the command here: a later field would read the disk
+    // again, and a change made under an error reply is not logged.
+    if db.cold_fault_pending() {
+        return Database::cold_fault_error();
+    }
 
     // WRONGTYPE probe: borrow as read-only to check the key type before
     // any mutation.  `get_hash_ref_if_alive` returns:
@@ -1571,16 +1625,19 @@ pub fn hpersist(db: &mut Database, args: &[Frame]) -> Frame {
         return Frame::Array(FrameVec::from_vec(codes));
     };
 
+    let from_master = crate::replication::apply::applying_master_stream();
     // For each field, determine state then call hash_persist_field when needed.
     let mut codes: Vec<Frame> = Vec::with_capacity(parsed.fields.len());
     for field in &parsed.fields {
         // Re-read field state after each mutation so that the downgrade is
         // visible to subsequent fields in the same call.
-        use crate::storage::db::FieldState;
         let state = db.hash_field_state(parsed.key, field, now_ms);
         let code = match state {
             FieldState::Missing => -2i64,
             FieldState::NoTtl => -1i64,
+            // Past its deadline: missing, reaped or not (but not by the clock
+            // of a replica, see `do_hexpire`).
+            FieldState::Ttl(t) if t <= now_ms && !from_master => -2i64,
             FieldState::Ttl(_) => {
                 db.hash_persist_field(parsed.key, field);
                 1i64

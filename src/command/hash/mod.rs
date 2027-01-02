@@ -5,6 +5,8 @@ pub use hash_read::*;
 pub use hash_write::*;
 
 #[cfg(test)]
+mod expired_field_tests;
+#[cfg(test)]
 mod tests {
     use bytes::Bytes;
 

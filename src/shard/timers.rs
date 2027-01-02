@@ -14,11 +14,13 @@ use super::shared_databases::ShardDatabases;
 
 /// Everything a key removed by active expiry owes (task #34 Wave A, moon#1086):
 /// the stream-reader wakeup note, the `expired` keyspace event, and the
-/// dual-plane reason-`DEL`. Shared by the slow and the fast cycle.
+/// dual-plane reason-`DEL`. Shared by the slow and the fast cycle. With
+/// `fields`, only those left the hash at `key`: an `HDEL` record.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn emit_expired(
     key: &[u8],
+    fields: &[bytes::Bytes],
     db: usize,
     wal_writer: &mut Option<crate::persistence::wal_v3::segment::WalWriterV3>,
     repl_backlog: &crate::replication::backlog::SharedBacklog,
@@ -29,14 +31,22 @@ fn emit_expired(
     wal_kv_log: bool,
     reason_del_budget: &mut std::time::Duration,
 ) {
-    // moon#1086: an expired stream may have a group reader parked on it.
-    crate::blocking::wakeup::note_unsignalled_removal();
-    // Cache-invalidation consumers subscribe to this to drop their copy.
-    // Queued here and delivered by the shard loop's own drain — there is no
-    // connection to attribute an expiry to.
-    crate::notify::notify_keyspace_event(crate::notify::NotifyFlags::EXPIRED, "expired", key, db);
-    crate::replication::reason_del::record_reason_del(
+    if fields.is_empty() {
+        // moon#1086: an expired stream may have a group reader parked on it.
+        crate::blocking::wakeup::note_unsignalled_removal();
+        // Cache-invalidation consumers subscribe to this to drop their copy.
+        // Queued here and delivered by the shard loop's own drain — there is no
+        // connection to attribute an expiry to.
+        crate::notify::notify_keyspace_event(
+            crate::notify::NotifyFlags::EXPIRED,
+            "expired",
+            key,
+            db,
+        );
+    }
+    crate::replication::reason_del::record_expiry(
         key,
+        fields,
         db,
         wal_writer,
         repl_backlog,
@@ -119,9 +129,10 @@ pub(crate) fn run_active_expiry_fast(
             }
             crate::server::expiration::expire_cycle_direct_budget(
                 db,
-                &mut |key| {
+                &mut |key, fields| {
                     emit_expired(
                         key,
+                        fields,
                         i,
                         wal_writer,
                         repl_backlog,
@@ -191,9 +202,10 @@ pub(crate) fn run_active_expiry(
             backlog |= crate::shard::slice::with_shard_db(i, |db| {
                 crate::server::expiration::expire_cycle_direct_scaled(
                     db,
-                    &mut |key| {
+                    &mut |key, fields| {
                         emit_expired(
                             key,
+                            fields,
                             i,
                             wal_writer,
                             repl_backlog,

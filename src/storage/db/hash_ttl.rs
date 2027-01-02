@@ -89,8 +89,28 @@ impl Database {
             return Ok(0);
         }
 
-        // 3. Past-expiry short-circuit: delete the field, return code 2.
-        if ts_ms <= self.cached_now_ms {
+        // 3. Apply NX/XX/GT/LT conditional gate, before a past deadline deletes
+        // the field: redis refuses `HPEXPIREAT h 1 GT FIELDS 1 f` too.
+        // Valkey semantics: a non-volatile field is treated as +∞ for GT/LT.
+        let current = match rv {
+            RedisValue::HashWithTtl { ttls, .. } => ttls.get(field).copied(),
+            _ => None,
+        };
+        let pass = match cond {
+            HashTtlCond::Always => true,
+            HashTtlCond::Nx => current.is_none(),
+            HashTtlCond::Xx => current.is_some(),
+            HashTtlCond::Gt => current.is_some_and(|c| ts_ms > c),
+            HashTtlCond::Lt => current.is_some_and(|c| ts_ms < c) || current.is_none(),
+        };
+        if !pass {
+            return Ok(-2);
+        }
+
+        // 4. Past-expiry short-circuit: delete the field, return code 2. Not
+        // for the master's stream, which sends its own deletes as `HDEL`: a
+        // deadline passed only because this replica is late is stored.
+        if ts_ms <= self.cached_now_ms && !crate::replication::apply::applying_master_stream() {
             // O(1) credit for the field removed below (see the WS6 accounting
             // note above `entry_overhead`); the `HashListpack` branch instead
             // diffs `estimate_memory()` before/after since it also changes
@@ -149,7 +169,7 @@ impl Database {
             return Ok(2);
         }
 
-        // 4. Promote to HashWithTtl if needed.
+        // 5. Promote to HashWithTtl if needed.
         //
         // moon#861: promotion allocates — the `ttls` sidecar box always, and a
         // whole `HashMap` when coming from a listpack. `remove_hot` credits
@@ -166,23 +186,6 @@ impl Database {
         else {
             unreachable!("just promoted")
         };
-
-        // 5. Apply NX/XX/GT/LT conditional gate.
-        // Valkey semantics: a non-volatile field is treated as +∞ for GT/LT.
-        let current = ttls.get(field).copied();
-        let pass = match cond {
-            HashTtlCond::Always => true,
-            HashTtlCond::Nx => current.is_none(),
-            HashTtlCond::Xx => current.is_some(),
-            HashTtlCond::Gt => current.is_some_and(|c| ts_ms > c),
-            HashTtlCond::Lt => current.is_some_and(|c| ts_ms < c) || current.is_none(),
-        };
-        if !pass {
-            // The promotion above already happened and is already billed by
-            // `estimate_memory`; the rejected TTL does not un-promote it.
-            self.apply_memory_delta(mem_delta);
-            return Ok(-2);
-        }
 
         // 6. Set the TTL and maintain the cached minimum.
         // A brand-new sidecar entry costs `hash_ttl_field_cost`; overwriting an
@@ -230,12 +233,71 @@ impl Database {
         hash_value_field_state(&entry.value, field)
     }
 
+    /// The time at or before which a field's deadline has passed, for a WRITE.
+    ///
+    /// The reaper removes such a field up to a sweep later, so a write that
+    /// found it used a value no read shows any more: `HINCRBY` counted on from
+    /// it, `HSETNX` refused, and what they wrote was reaped with the old
+    /// deadline. A replay judges by the clock each record was written under.
+    /// Where the log does not hold that clock the answer is 0 (nothing has
+    /// passed): the record may have been written in time. So it is for the
+    /// master's stream: a replica that is late would drop a field its master
+    /// still had, and the master says itself which one it dropped
+    /// (`replication::expired_field`).
+    #[inline]
+    fn field_expiry_cutoff_ms(&self) -> u64 {
+        if crate::persistence::replay::clock::replaying_unstamped_records()
+            || crate::replication::apply::applying_master_stream()
+        {
+            0
+        } else {
+            self.cached_now_ms
+        }
+    }
+
+    /// Take `field` out of the hash at `key` if its deadline has passed, for a
+    /// writer that must find it missing. When no field of the hash is left
+    /// alive the key goes too, its own deadline included, as the reaper would
+    /// have done: the writer then creates a fresh hash.
+    ///
+    /// Returns whether the key went. For callers that always write the field
+    /// afterwards. Free while this database has no field deadline and nothing on
+    /// disk.
+    pub(crate) fn drop_expired_hash_field(&mut self, key: &[u8], field: &[u8]) -> bool {
+        self.bring_spilled_hot(key);
+        if !self.hash_field_ttl_possible() {
+            return false;
+        }
+        let cutoff = self.field_expiry_cutoff_ms();
+        let Some(entry) = self.data.get(key) else {
+            return false;
+        };
+        let RedisValueRef::HashWithTtl { fields, ttls, .. } = entry.value.as_redis_value() else {
+            return false;
+        };
+        if !ttls.get(field).is_some_and(|t| *t <= cutoff) {
+            return false;
+        }
+        // `all` stops at the first live deadline.
+        let none_left = fields.len() == ttls.len() && ttls.values().all(|t| *t <= cutoff);
+        // An expiry is no keyspace change; the write that follows counts.
+        let _quiet = crate::admin::metrics_setup::mute_keyspace_changes();
+        crate::replication::expired_field::note_dropped(key, (!none_left).then_some(field));
+        if none_left {
+            self.remove(key);
+        } else if self.hash_delete_field(key, field).is_ok() {
+            self.journal_removed_fields(key);
+        }
+        none_left
+    }
+
     /// Remove the TTL from a field. Returns `true` if the field had a TTL
     /// (and it was removed); `false` if the field was missing or had no TTL.
     /// Downgrades `HashWithTtl` back to plain `Hash` when the last TTL is
     /// removed.
     pub fn hash_persist_field(&mut self, key: &[u8], field: &[u8]) -> bool {
         self.bring_spilled_hot(key);
+        let cutoff = self.field_expiry_cutoff_ms();
         let Some(entry) = self.data.get_mut(key) else {
             return false;
         };
@@ -250,6 +312,10 @@ impl Database {
         else {
             return false;
         };
+        // The field of a passed deadline is gone, not persistable.
+        if ttls.get(field).is_some_and(|t| *t <= cutoff) {
+            return false;
+        }
         let removed = ttls.remove(field);
         let had_ttl = removed.is_some();
         // moon#861: both the sidecar ENTRY and, on the last removal, the
@@ -508,6 +574,7 @@ impl Database {
     ///
     /// Returns `Ok(Some(value))` when the field existed and was removed.
     /// Returns `Ok(None)` when the key is missing or the field does not exist.
+    /// A field whose deadline has passed is removed and answered `Ok(None)`.
     /// Returns `Err(WrongType)` when the key exists but is not a hash.
     ///
     /// For `HashWithTtl` the TTL sidecar entry is removed together with the
@@ -523,6 +590,8 @@ impl Database {
         field: &[u8],
     ) -> Result<Option<Bytes>, WrongType> {
         self.bring_spilled_hot(key);
+        let cutoff = self.field_expiry_cutoff_ms();
+        let mut expired = false;
         let Some(entry) = self.data.get_mut(key) else {
             return Ok(None);
         };
@@ -563,6 +632,7 @@ impl Database {
                 if let Some(ref val) = v {
                     credit = hash_field_cost(field, val);
                     let old_ttl = ttls.remove(field);
+                    expired = old_ttl.is_some_and(|t| t <= cutoff);
                     // moon#861: sidecar entry + (on the last one) sidecar box.
                     if old_ttl.is_some() {
                         credit += hash_ttl_field_cost(field);
@@ -595,7 +665,7 @@ impl Database {
             self.stamp_hash_field_mutation(key);
             self.journal_removed_fields(key);
         }
-        result
+        if expired { Ok(None) } else { result }
     }
 
     /// Advance `key`'s WATCH version after a per-field hash write that

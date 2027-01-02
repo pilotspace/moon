@@ -116,6 +116,11 @@ fn replay_hexpire_family(db: &mut Database, cmd: &[u8], args: &[Frame]) -> Optio
         let field = frame_as_bytes(args.get(fields_idx + 2 + i)?)?;
         let _ = db.hash_set_field_ttl(key, field, abs_ms, HashTtlCond::Always);
     }
+    // As live: a deadline already past deletes the field, and the hash with its
+    // last one. Without the record's own time it may only have passed since.
+    if !clock::replaying_unstamped_records() {
+        db.cleanup_empty_hash(key);
+    }
     Some(())
 }
 
