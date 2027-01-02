@@ -177,8 +177,12 @@ pub fn restore(db: &mut Database, args: &[Frame]) -> Frame {
     // (moon#1277): WS27's abort compensation is a `RESTORE … ABSTTL REPLACE`.
     // Not on a replica applying its master's stream (review N2).
     if ttl > 0 && absttl && super::key::deadline_already_past(db, ttl as u64) {
-        if replace && db.remove(key).is_some() {
-            super::key::notify_del(key, db.db_index);
+        // Counting form: a key only the cold tier holds is deleted too.
+        if replace {
+            let (live, hot) = db.remove_counting_cold(key);
+            if live || hot.is_some() {
+                super::key::notify_del(key, db.db_index);
+            }
         }
         return Frame::SimpleString(Bytes::from_static(b"OK"));
     }

@@ -868,4 +868,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "move_cold_tests.rs"]
-mod move_cold_tests;
+pub(crate) mod move_cold_tests;

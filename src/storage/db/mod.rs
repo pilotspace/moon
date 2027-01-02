@@ -11,6 +11,7 @@ mod compact_write_access_tests;
 /// moon#1189: the whole-key deadline index's element + borrowed lookup.
 mod expiry_index;
 mod hash_ttl;
+pub(crate) use hash_ttl::hash_value_field_state;
 mod incr;
 /// moon#1243: removals the search indexes still have to follow.
 mod index_journal;
@@ -806,6 +807,11 @@ impl Database {
     /// retired the record while this request was in flight.
     pub fn spill_inflight_is_newest(&self, key: &[u8], req_id: u64) -> bool {
         self.spill_inflight.get(key).map(|p| p.req_id) == Some(req_id)
+    }
+
+    /// The request holding `key`'s in-flight record, if it has one.
+    pub(crate) fn spill_inflight_req_id(&self, key: &[u8]) -> Option<u64> {
+        self.spill_inflight.get(key).map(|p| p.req_id)
     }
 
     /// The pending payload of `req_id`'s in-flight record for `key` — its

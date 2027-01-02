@@ -1,6 +1,8 @@
 pub mod acl;
 pub mod cdc;
 pub mod client;
+#[cfg(test)]
+mod cold_parity_tests;
 pub mod config;
 pub mod connection;
 pub mod debug_digest;

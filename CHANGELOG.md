@@ -547,6 +547,20 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **Commands no longer take a key moved to disk for a missing one.** With disk
+  offload on, one `RENAME` or `RENAMENX` of a spilled key aborted the server.
+  `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT` answered 0 and set nothing, so
+  the key never expired. `HDEL`, `HGETDEL`, `HEXPIRE`, `HPEXPIRE`, `HEXPIREAT`,
+  `HPEXPIREAT`, `HPERSIST` and the deadline of `HGETEX` changed nothing, and
+  `HTTL`, `HPTTL`, `HEXPIRETIME` and `HPEXPIRETIME` answered -2 for a field that
+  exists. `EXEC` ran after another client had deleted a spilled key it watched.
+  An `HGETDEL` that emptied a hash left its older copy on disk, and after a
+  crash every deleted field was back.
+  All of them now act as they do on a key in memory, or answer `-IOERR` when the
+  value cannot be read from disk. A test runs every registered data command on a
+  spilled key and compares it with the same key in memory; a new command without
+  a case there fails it.
+
 - **The moon#1223 restart test no longer counts evicted keys as lost**
   (moon#1156). Under `allkeys-lru` a write may delete a key when the spill queue
   is full, so `perf_ws15_spill_withdraw_after_fold` failed on Windows. It now

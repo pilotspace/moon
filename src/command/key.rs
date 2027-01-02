@@ -166,7 +166,8 @@ pub(crate) fn delete_already_expired(db: &mut Database, key: &[u8]) -> Frame {
         db.note_lazy_expired(key);
         return Frame::Integer(0);
     }
-    if db.remove(key).is_some() {
+    // Counting form: a key only the cold tier holds existed too.
+    if db.remove_counting_cold(key).0 {
         notify_del(key, db.db_index);
         Frame::Integer(1)
     } else {
@@ -1013,12 +1014,33 @@ pub fn keys(db: &mut Database, args: &[Frame]) -> Frame {
     keys_readonly(db, args, now_ms)
 }
 
+const ERR_NO_SUCH_KEY: &[u8] = b"ERR no such key";
+
+/// Make the source of a `RENAME` / `RENAMENX` resident in memory, or answer
+/// why the command stops here.
+///
+/// `exists` also counts a key that only the cold tier holds (spilled, or its
+/// spill still in flight), while `remove` drops that copy and returns only a
+/// HOT entry: `exists` + `remove().unwrap()` panicked the shard and aborted
+/// the server. `peek` promotes the key as `GET` does. A cold key whose bytes
+/// cannot be read is refused with `-IOERR`, its index entry kept (moon#875).
+/// A hot copy whose TTL has passed is a missing key, whatever the cold tier
+/// still holds behind it: that copy is the value it overwrote.
+fn bring_rename_source_hot(db: &mut Database, src: &[u8]) -> Option<Frame> {
+    if db.peek(src).is_some() {
+        return None;
+    }
+    if db.take_cold_fault().is_some() {
+        return Some(Database::cold_fault_error());
+    }
+    Some(Frame::Error(Bytes::from_static(ERR_NO_SUCH_KEY)))
+}
+
 /// RENAME key newkey
 ///
 /// Renames key to newkey. Returns an error when key does not exist.
 /// If source and destination are the same, returns OK without deleting.
 /// Overwrites destination if it exists. Preserves TTL.
-#[allow(clippy::unwrap_used)] // remove() after exists() check — key guaranteed present
 pub fn rename(db: &mut Database, args: &[Frame]) -> Frame {
     if args.len() != 2 {
         return err_wrong_args("RENAME");
@@ -1032,9 +1054,8 @@ pub fn rename(db: &mut Database, args: &[Frame]) -> Frame {
         None => return err_wrong_args("RENAME"),
     };
 
-    // Check if source exists (with lazy expiry)
-    if !db.exists(src) {
-        return Frame::Error(Bytes::from_static(b"ERR no such key"));
+    if let Some(refused) = bring_rename_source_hot(db, src) {
+        return refused;
     }
 
     // Same key: no-op (Pitfall 5)
@@ -1043,7 +1064,9 @@ pub fn rename(db: &mut Database, args: &[Frame]) -> Frame {
     }
 
     // Remove source, set as destination (preserves entire Entry including TTL)
-    let entry = db.remove(src).unwrap();
+    let Some(entry) = db.remove(src) else {
+        return Frame::Error(Bytes::from_static(ERR_NO_SUCH_KEY));
+    };
     db.set(dst, entry);
     db.journal_value_arrived(dst);
 
@@ -1070,7 +1093,6 @@ pub fn rename(db: &mut Database, args: &[Frame]) -> Frame {
 ///
 /// Renames key to newkey only if newkey does not exist.
 /// Returns 1 if renamed, 0 if newkey already exists.
-#[allow(clippy::unwrap_used)] // remove() after exists() check — key guaranteed present
 pub fn renamenx(db: &mut Database, args: &[Frame]) -> Frame {
     if args.len() != 2 {
         return err_wrong_args("RENAMENX");
@@ -1084,9 +1106,8 @@ pub fn renamenx(db: &mut Database, args: &[Frame]) -> Frame {
         None => return err_wrong_args("RENAMENX"),
     };
 
-    // Check if source exists
-    if !db.exists(src) {
-        return Frame::Error(Bytes::from_static(b"ERR no such key"));
+    if let Some(refused) = bring_rename_source_hot(db, src) {
+        return refused;
     }
 
     // Same key: destination "exists", return 0
@@ -1094,12 +1115,18 @@ pub fn renamenx(db: &mut Database, args: &[Frame]) -> Frame {
         return Frame::Integer(0);
     }
 
-    // Check if destination exists
-    if db.exists(dst) {
+    // Check if destination exists. A hot copy answers alone: once its TTL has
+    // passed the key is gone, and a cold copy still indexed behind it is the
+    // value it overwrote (`exists` would count that one).
+    let now_ms = db.now_ms();
+    let hot_dst = db.data().get(dst).map(|e| !e.is_expired_at(now_ms));
+    if hot_dst.unwrap_or_else(|| db.exists(dst)) {
         return Frame::Integer(0);
     }
 
-    let entry = db.remove(src).unwrap();
+    let Some(entry) = db.remove(src) else {
+        return Frame::Error(Bytes::from_static(ERR_NO_SUCH_KEY));
+    };
     db.set(dst, entry);
     db.journal_value_arrived(dst);
 
@@ -1598,6 +1625,10 @@ pub fn touch_readonly(db: &Database, args: &[Frame], now_ms: u64) -> Frame {
 #[cfg(test)]
 #[path = "expire_past_tests.rs"]
 mod expire_past_tests;
+
+#[cfg(test)]
+#[path = "rename_cold_tests.rs"]
+mod rename_cold_tests;
 
 #[cfg(test)]
 mod tests {
