@@ -1,95 +1,120 @@
-//! Generic inverted index with parallel Vec posting lists.
+//! Inverted index for sparse vectors: one posting list per dimension.
 //!
-//! Core reusable data structure for both sparse vector search and
-//! full-text indexing (HYBR-09). Keyed by u32 dimension/term IDs,
-//! stores parallel doc_id + weight vectors for efficient dot-product
-//! accumulation.
+//! A document occupies a slot. Removing it only marks the slot, and its
+//! entries stay in the posting lists until enough of a list is stale for that
+//! list to be swept. So a removal costs the same however long the lists are
+//! (amortised), where taking each entry out would shift every list the
+//! document is in. A slot is reused only once no list mentions it.
 
 use std::collections::HashMap;
+use std::mem::size_of;
 
-/// A posting list for a single dimension/term: parallel doc_id + weight vectors.
-pub struct PostingList {
-    /// Document IDs, sorted ascending for merge efficiency.
-    pub doc_ids: Vec<u32>,
-    /// Weights parallel to `doc_ids`.
-    pub weights: Vec<f32>,
+/// Marks a slot whose document is live. Any other value is the number of
+/// stale entries the lists still hold for it.
+const LIVE: u32 = u32::MAX;
+
+#[derive(Default)]
+struct PostingList {
+    /// (slot, weight), in insertion order.
+    entries: Vec<(u32, f32)>,
+    /// How many of them belong to removed documents.
+    stale: usize,
 }
 
 impl PostingList {
-    fn new() -> Self {
-        Self {
-            doc_ids: Vec::new(),
-            weights: Vec::new(),
-        }
-    }
-
-    /// Insert a document with weight, maintaining sorted doc_id order.
-    fn insert(&mut self, doc_id: u32, weight: f32) {
-        match self.doc_ids.binary_search(&doc_id) {
-            Ok(pos) => {
-                // Update existing entry
-                self.weights[pos] = weight;
-            }
-            Err(pos) => {
-                // Insert at sorted position
-                self.doc_ids.insert(pos, doc_id);
-                self.weights.insert(pos, weight);
-            }
-        }
-    }
-
-    /// Remove a document from this posting list.
-    fn remove(&mut self, doc_id: u32) -> bool {
-        if let Ok(pos) = self.doc_ids.binary_search(&doc_id) {
-            self.doc_ids.remove(pos);
-            self.weights.remove(pos);
-            true
-        } else {
-            false
-        }
+    /// Whether to sweep: when a quarter to a half is stale. The share depends
+    /// on the dimension so that dimensions most documents have, whose lists
+    /// age together, are not all swept by the same write.
+    fn is_due(&self, dim: u32) -> bool {
+        self.stale * 64 >= self.entries.len() * (16 + 2 * (dim % 16) as usize)
     }
 }
 
-/// Generic inverted index mapping dimension/term IDs to posting lists.
-///
-/// Designed to be shared between sparse vector search and full-text
-/// indexing. The dimension ID is u32 to support both vocabulary indices
-/// (SPLADE: up to ~30K) and term IDs (full-text: arbitrary).
+/// Maps dimensions to the documents that have them.
+#[derive(Default)]
 pub struct InvertedIndex {
     postings: HashMap<u32, PostingList>,
-    /// Set of all unique document IDs in the index.
-    doc_ids: std::collections::HashSet<u32>,
+    /// [`LIVE`], or the stale entries left, per slot.
+    slots: Vec<u32>,
+    /// Slots that no posting list mentions.
+    free: Vec<u32>,
+    /// Bytes allocated for posting entries.
+    entry_bytes: usize,
 }
 
 impl InvertedIndex {
     /// Create an empty inverted index.
     pub fn new() -> Self {
-        Self {
-            postings: HashMap::new(),
-            doc_ids: std::collections::HashSet::new(),
+        Self::default()
+    }
+
+    /// Add a document and return its slot and the dimensions it is posted
+    /// under. If a dimension is given twice, the last weight counts.
+    pub fn insert(&mut self, pairs: &[(u32, f32)]) -> (u32, Box<[u32]>) {
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.slots.push(LIVE);
+            (self.slots.len() - 1) as u32
+        });
+        self.slots[slot as usize] = LIVE;
+        let mut dims = Vec::with_capacity(pairs.len());
+        for &(dim, weight) in pairs {
+            let entries = &mut self.postings.entry(dim).or_default().entries;
+            // Nothing mentioned the slot before, so an entry for it is the
+            // last one.
+            match entries.last_mut() {
+                Some(last) if last.0 == slot => last.1 = weight,
+                _ => {
+                    let before = entries.capacity();
+                    entries.push((slot, weight));
+                    self.entry_bytes += (entries.capacity() - before) * size_of::<(u32, f32)>();
+                    dims.push(dim);
+                }
+            }
+        }
+        (slot, dims.into_boxed_slice())
+    }
+
+    /// Remove the live document in `slot`. `dims` is what
+    /// [`insert`](Self::insert) returned for it.
+    pub fn remove(&mut self, slot: u32, dims: &[u32]) {
+        self.slots[slot as usize] = dims.len() as u32;
+        if dims.is_empty() {
+            self.free.push(slot);
+        }
+        for &dim in dims {
+            let Some(list) = self.postings.get_mut(&dim) else {
+                continue;
+            };
+            list.stale += 1;
+            if !list.is_due(dim) {
+                continue;
+            }
+            let before = list.entries.capacity();
+            let (slots, free) = (&mut self.slots, &mut self.free);
+            list.entries.retain(|&(slot, _)| {
+                let left = &mut slots[slot as usize];
+                if *left == LIVE {
+                    return true;
+                }
+                *left -= 1;
+                if *left == 0 {
+                    free.push(slot);
+                }
+                false
+            });
+            list.stale = 0;
+            if list.entries.len() < before / 4 {
+                list.entries.shrink_to(list.entries.len() * 2);
+            }
+            self.entry_bytes -= (before - list.entries.capacity()) * size_of::<(u32, f32)>();
+            if list.entries.is_empty() {
+                self.postings.remove(&dim);
+            }
         }
     }
 
-    /// Insert a (doc_id, weight) entry for a given dimension/term.
-    pub fn insert(&mut self, dim_id: u32, doc_id: u32, weight: f32) {
-        self.doc_ids.insert(doc_id);
-        self.postings
-            .entry(dim_id)
-            .or_insert_with(PostingList::new)
-            .insert(doc_id, weight);
-    }
-
-    /// Get the posting list for a dimension/term (for external consumers like TextIndex).
-    pub fn get_posting(&self, dim_id: u32) -> Option<&PostingList> {
-        self.postings.get(&dim_id)
-    }
-
-    /// Dot-product search: accumulate scores per doc across query dimensions,
-    /// return top-k sorted by descending score.
-    ///
-    /// Uses a HashMap accumulator. Acceptable since search is not per-key hot path.
-    ///
-    /// Only documents `keep` accepts are ranked.
+    /// The `top_k` slots with the highest dot product among those `keep`
+    /// accepts, best first. `keep` is also asked about removed documents.
     pub fn dot_product_search(
         &self,
         query: &[(u32, f32)],
@@ -99,51 +124,51 @@ impl InvertedIndex {
         if top_k == 0 {
             return Vec::new();
         }
-
-        let mut scores: HashMap<u32, f32> = HashMap::new();
-
-        for &(dim_id, query_weight) in query {
-            if let Some(posting) = self.postings.get(&dim_id) {
-                for (i, &doc_id) in posting.doc_ids.iter().enumerate() {
-                    *scores.entry(doc_id).or_insert(0.0) += query_weight * posting.weights[i];
+        let mut scores = vec![0.0f32; self.slots.len()];
+        let mut seen = vec![false; self.slots.len()];
+        let mut touched: Vec<u32> = Vec::new();
+        for (dim, query_weight) in query {
+            let Some(list) = self.postings.get(dim) else {
+                continue;
+            };
+            for &(slot, weight) in &list.entries {
+                let at = slot as usize;
+                scores[at] += query_weight * weight;
+                if !seen[at] {
+                    seen[at] = true;
+                    touched.push(slot);
                 }
             }
         }
 
-        // Collect and sort by descending score, break ties by ascending doc_id
-        let mut scored: Vec<(u32, f32)> = scores.into_iter().filter(|s| keep(s.0)).collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        scored.truncate(top_k);
+        let mut scored: Vec<(u32, f32)> = touched
+            .into_iter()
+            .filter(|&slot| keep(slot))
+            .map(|slot| (slot, scores[slot as usize]))
+            .collect();
+        let best_first = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, best_first);
+            scored.truncate(top_k);
+        }
+        scored.sort_unstable_by(best_first);
         scored
     }
 
-    /// Number of unique documents in the index.
-    pub fn len(&self) -> u32 {
-        self.doc_ids.len() as u32
+    /// Bytes this index has allocated, without walking the lists.
+    pub fn resident_bytes(&self) -> usize {
+        self.entry_bytes
+            + self.postings.capacity() * size_of::<(u32, PostingList)>()
+            + (self.slots.capacity() + self.free.capacity()) * size_of::<u32>()
     }
 
-    /// Returns true if the index contains no documents.
-    pub fn is_empty(&self) -> bool {
-        self.doc_ids.is_empty()
+    #[cfg(test)]
+    pub(super) fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
-    /// Remove a document from the posting lists of `dims`, the dimensions it
-    /// was inserted under.
-    pub fn remove_doc(&mut self, doc_id: u32, dims: impl IntoIterator<Item = u32>) {
-        if !self.doc_ids.remove(&doc_id) {
-            return;
-        }
-        for dim in dims {
-            if let Some(posting) = self.postings.get_mut(&dim) {
-                posting.remove(doc_id);
-                if posting.doc_ids.is_empty() {
-                    self.postings.remove(&dim);
-                }
-            }
-        }
+    #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.postings.values().map(|p| p.entries.len()).sum()
     }
 }

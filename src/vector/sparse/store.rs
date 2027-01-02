@@ -20,6 +20,12 @@ struct SparseDoc {
     dims: Box<[u32]>,
 }
 
+impl SparseDoc {
+    fn heap_bytes(&self) -> usize {
+        self.key.len() + size_of_val(&*self.dims)
+    }
+}
+
 /// Per-field sparse vector store backed by an inverted index.
 ///
 /// One version per document: an `AS_OF` search finds neither the current
@@ -28,11 +34,12 @@ pub struct SparseStore {
     index: InvertedIndex,
     /// Maximum dimension index (e.g., 30000 for SPLADE vocabulary).
     max_dim: u32,
-    docs: HashMap<u32, SparseDoc>,
-    /// key_hash -> doc_id (for upsert detection).
+    /// Indexed by the slot the inverted index gave the document.
+    docs: Vec<Option<SparseDoc>>,
+    /// key_hash -> slot (for upsert detection).
     key_hash_to_doc: HashMap<u64, u32>,
-    /// Next document ID to assign.
-    next_doc_id: u32,
+    /// Bytes the documents' keys and dimension lists take.
+    doc_bytes: usize,
 }
 
 impl SparseStore {
@@ -41,9 +48,9 @@ impl SparseStore {
         Self {
             index: InvertedIndex::new(),
             max_dim,
-            docs: HashMap::new(),
+            docs: Vec::new(),
             key_hash_to_doc: HashMap::new(),
-            next_doc_id: 0,
+            doc_bytes: 0,
         }
     }
 
@@ -71,20 +78,19 @@ impl SparseStore {
             return Err("sparse weight is not finite");
         }
 
-        let doc_id = self.next_doc_id;
-        self.next_doc_id += 1;
-        for &(dim, weight) in pairs {
-            self.index.insert(dim, doc_id, weight);
+        let (doc_id, dims) = self.index.insert(pairs);
+        let doc = SparseDoc {
+            key_hash,
+            key: Bytes::copy_from_slice(key),
+            insert_lsn,
+            dims,
+        };
+        self.doc_bytes += doc.heap_bytes();
+        let at = doc_id as usize;
+        if at >= self.docs.len() {
+            self.docs.resize_with(at + 1, || None);
         }
-        self.docs.insert(
-            doc_id,
-            SparseDoc {
-                key_hash,
-                key: Bytes::copy_from_slice(key),
-                insert_lsn,
-                dims: pairs.iter().map(|p| p.0).collect(),
-            },
-        );
+        self.docs[at] = Some(doc);
         self.key_hash_to_doc.insert(key_hash, doc_id);
         Ok(doc_id)
     }
@@ -94,8 +100,9 @@ impl SparseStore {
         let Some(doc_id) = self.key_hash_to_doc.remove(&key_hash) else {
             return false;
         };
-        if let Some(doc) = self.docs.remove(&doc_id) {
-            self.index.remove_doc(doc_id, doc.dims.iter().copied());
+        if let Some(doc) = self.docs.get_mut(doc_id as usize).and_then(Option::take) {
+            self.doc_bytes -= doc.heap_bytes();
+            self.index.remove(doc_id, &doc.dims);
         }
         true
     }
@@ -112,14 +119,13 @@ impl SparseStore {
         keep: impl Fn(u64) -> bool,
     ) -> Vec<SearchResult> {
         let scored = self.index.dot_product_search(query_pairs, top_k, |id| {
-            self.docs
-                .get(&id)
+            self.doc(id)
                 .is_some_and(|d| (as_of_lsn == 0 || d.insert_lsn <= as_of_lsn) && keep(d.key_hash))
         });
         scored
             .into_iter()
             .filter_map(|(doc_id, score)| {
-                let key_hash = self.docs.get(&doc_id)?.key_hash;
+                let key_hash = self.doc(doc_id)?.key_hash;
                 Some(SearchResult::with_key_hash(
                     score,
                     VectorId(doc_id),
@@ -131,8 +137,20 @@ impl SparseStore {
 
     /// The key of a document this store holds.
     pub fn key(&self, key_hash: u64) -> Option<&Bytes> {
-        let doc_id = self.key_hash_to_doc.get(&key_hash)?;
-        self.docs.get(doc_id).map(|d| &d.key)
+        let doc_id = *self.key_hash_to_doc.get(&key_hash)?;
+        self.doc(doc_id).map(|d| &d.key)
+    }
+
+    fn doc(&self, doc_id: u32) -> Option<&SparseDoc> {
+        self.docs.get(doc_id as usize)?.as_ref()
+    }
+
+    /// Bytes this store has allocated, without walking the documents.
+    pub fn resident_bytes(&self) -> usize {
+        self.index.resident_bytes()
+            + self.doc_bytes
+            + self.docs.capacity() * size_of::<Option<SparseDoc>>()
+            + self.key_hash_to_doc.capacity() * size_of::<(u64, u32)>()
     }
 
     /// Number of documents in the store.
@@ -148,5 +166,11 @@ impl SparseStore {
     /// Maximum dimension index for this store.
     pub fn max_dim(&self) -> u32 {
         self.max_dim
+    }
+
+    /// Slots and posting entries of the index, stale ones included.
+    #[cfg(test)]
+    pub(super) fn index_size(&self) -> (usize, usize) {
+        (self.index.slot_count(), self.index.entry_count())
     }
 }

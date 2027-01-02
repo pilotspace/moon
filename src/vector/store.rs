@@ -1938,7 +1938,8 @@ impl VectorStore {
     /// Resident bytes split into `(mutable_bytes, immutable_bytes)` across
     /// all vector indexes on this shard.
     ///
-    /// Mutable = brute-force buffers (TQ codes + raw f32 + entries).
+    /// Mutable = brute-force buffers (TQ codes + raw f32 + entries) and sparse
+    /// vectors.
     /// Immutable = HNSW graphs + TQ codes + sub-centroid signs + MVCC headers.
     /// O(index_count * segment_count) -- acceptable for metrics scrape cadence.
     pub fn resident_bytes(&self) -> (usize, usize) {
@@ -1953,6 +1954,9 @@ impl VectorStore {
                 let (m2, i2) = fs.segments.resident_bytes();
                 total_mutable += m2;
                 total_immutable += i2;
+            }
+            for sparse in idx.sparse_stores.values() {
+                total_mutable += sparse.resident_bytes();
             }
         }
         (total_mutable, total_immutable)

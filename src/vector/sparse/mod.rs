@@ -1,9 +1,7 @@
 //! Sparse vector storage with inverted posting lists.
 //!
-//! Shared infrastructure for both sparse vector search (SPLADE/BM25)
-//! and full-text indexing. The `InvertedIndex` is the core reusable
-//! primitive; `SparseStore` wraps it with key_hash mapping for the
-//! vector search layer.
+//! `InvertedIndex` holds the posting lists; `SparseStore` wraps it with
+//! the documents' keys for the vector search layer.
 
 pub mod inverted;
 pub mod store;
@@ -18,92 +16,113 @@ mod tests {
     // === InvertedIndex tests ===
 
     #[test]
-    fn test_inverted_index_insert_and_len() {
-        let mut idx = InvertedIndex::new();
-        assert_eq!(idx.len(), 0);
-        idx.insert(0, 1, 0.5);
-        idx.insert(0, 2, 0.8);
-        idx.insert(1, 1, 0.3);
-        assert_eq!(idx.len(), 2); // 2 unique doc_ids
-    }
-
-    #[test]
-    fn test_inverted_index_get_posting() {
-        let mut idx = InvertedIndex::new();
-        idx.insert(10, 1, 0.5);
-        idx.insert(10, 2, 0.8);
-        let posting = idx.get_posting(10).unwrap();
-        assert_eq!(posting.doc_ids.len(), 2);
-        assert_eq!(posting.weights.len(), 2);
-        assert!(idx.get_posting(99).is_none());
-    }
-
-    #[test]
     fn test_inverted_index_dot_product_search() {
         let mut idx = InvertedIndex::new();
-        // doc 1: dim0=0.5, dim1=0.3
-        idx.insert(0, 1, 0.5);
-        idx.insert(1, 1, 0.3);
-        // doc 2: dim0=0.8, dim1=0.0 (absent)
-        idx.insert(0, 2, 0.8);
-        // doc 3: dim1=0.9
-        idx.insert(1, 3, 0.9);
+        assert!(idx.dot_product_search(&[(0, 1.0)], 10, |_| true).is_empty());
+        let (a, _) = idx.insert(&[(0, 0.5), (1, 0.3)]);
+        let (b, _) = idx.insert(&[(0, 0.8)]);
+        let (c, _) = idx.insert(&[(1, 0.9)]);
 
-        // query: dim0=1.0, dim1=2.0
         let query = [(0, 1.0f32), (1, 2.0f32)];
-        let results = idx.dot_product_search(&query, 10, |_| true);
-        // doc 1: 0.5*1.0 + 0.3*2.0 = 1.1
-        // doc 2: 0.8*1.0 = 0.8
-        // doc 3: 0.9*2.0 = 1.8
-        assert_eq!(results.len(), 3);
-        assert_eq!(results[0].0, 3); // highest score
-        assert!((results[0].1 - 1.8).abs() < 1e-6);
-        assert_eq!(results[1].0, 1);
-        assert!((results[1].1 - 1.1).abs() < 1e-6);
-        assert_eq!(results[2].0, 2);
-        assert!((results[2].1 - 0.8).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_inverted_index_empty_search() {
-        let idx = InvertedIndex::new();
-        let results = idx.dot_product_search(&[(0, 1.0)], 10, |_| true);
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_inverted_index_no_overlap() {
-        let mut idx = InvertedIndex::new();
-        idx.insert(0, 1, 0.5);
-        // query on dimension 99 which has no postings
-        let results = idx.dot_product_search(&[(99, 1.0)], 10, |_| true);
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_inverted_index_remove_doc() {
-        let mut idx = InvertedIndex::new();
-        idx.insert(0, 1, 0.5);
-        idx.insert(1, 1, 0.3);
-        idx.insert(0, 2, 0.8);
-        assert_eq!(idx.len(), 2);
-        idx.remove_doc(1, [0, 1]);
-        assert_eq!(idx.len(), 1);
-        let results = idx.dot_product_search(&[(0, 1.0)], 10, |_| true);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0, 2);
+        let hits = idx.dot_product_search(&query, 10, |_| true);
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [c, a, b]);
+        for (hit, want) in hits.iter().zip([1.8, 1.1, 0.8]) {
+            assert!((hit.1 - want).abs() < 1e-6, "{hit:?} {want}");
+        }
+        assert!(
+            idx.dot_product_search(&[(99, 1.0)], 10, |_| true)
+                .is_empty()
+        );
     }
 
     #[test]
     fn test_inverted_index_top_k_limit() {
         let mut idx = InvertedIndex::new();
-        for doc_id in 0..100 {
-            idx.insert(0, doc_id, doc_id as f32);
+        for weight in 0..100 {
+            idx.insert(&[(0, weight as f32)]);
         }
-        let results = idx.dot_product_search(&[(0, 1.0)], 5, |_| true);
-        assert_eq!(results.len(), 5);
-        // Highest scores first
-        assert_eq!(results[0].0, 99);
+        let hits = idx.dot_product_search(&[(0, 1.0)], 5, |_| true);
+        let scores: Vec<f32> = hits.iter().map(|h| h.1).collect();
+        assert_eq!(scores, [99.0, 98.0, 97.0, 96.0, 95.0]);
+    }
+
+    /// A dimension given twice keeps its last weight and counts once.
+    #[test]
+    fn test_inverted_index_repeated_dimension() {
+        let mut idx = InvertedIndex::new();
+        let (slot, dims) = idx.insert(&[(3, 1.0), (4, 1.0), (3, 5.0)]);
+        assert_eq!(&*dims, [3, 4]);
+        let hits = idx.dot_product_search(&[(3, 1.0)], 5, |_| true);
+        assert_eq!(hits, [(slot, 5.0)]);
+        idx.remove(slot, &dims);
+        assert_eq!(idx.entry_count(), 0);
+        assert_eq!(idx.insert(&[(9, 1.0)]).0, slot);
+    }
+
+    /// Random inserts, overwrites and removals against an exact calculation.
+    /// Stale entries and slots stay in proportion to the documents, and no
+    /// entry is left once all are gone.
+    #[test]
+    fn test_sparse_store_churn_matches_model() {
+        let mut state = 7u64;
+        let mut rng = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut store = SparseStore::new(1000);
+        let mut model: std::collections::BTreeMap<u64, Vec<(u32, f32)>> = Default::default();
+        for step in 0..20_000 {
+            let hash = rng(200);
+            if rng(4) == 0 {
+                assert_eq!(store.remove(hash), model.remove(&hash).is_some());
+            } else {
+                // Dimensions 0..4 are in every document, the rest are rare.
+                let mut pairs: Vec<(u32, f32)> =
+                    (0..4).map(|d| (d, (rng(1000) + 1) as f32)).collect();
+                let rare = 4 + rng(900) as u32;
+                pairs.extend((0..3).map(|i| (rare + i, (rng(1000) + 1) as f32)));
+                store.insert(hash, b"k", &pairs, 1).unwrap();
+                model.insert(hash, pairs);
+            }
+            if step % 50 != 0 {
+                continue;
+            }
+            let query = [(rng(4) as u32, 2.0f32), (4 + rng(900) as u32, 3.0)];
+            let mut want: Vec<(u64, f32)> = model
+                .iter()
+                .filter_map(|(hash, pairs)| {
+                    let parts = query.iter().flat_map(|q| {
+                        pairs
+                            .iter()
+                            .filter(move |p| p.0 == q.0)
+                            .map(move |p| q.1 * p.1)
+                    });
+                    Some((*hash, parts.reduce(|a, b| a + b)?))
+                })
+                .collect();
+            let mut got: Vec<(u64, f32)> = store
+                .search(&query, 1000, 0, |_| true)
+                .iter()
+                .map(|r| (r.key_hash, r.distance))
+                .collect();
+            assert!(got.windows(2).all(|w| w[0].1 >= w[1].1));
+            want.sort_by_key(|h| h.0);
+            got.sort_by_key(|h| h.0);
+            assert_eq!(got, want, "step {step}");
+            let (slots, entries) = store.index_size();
+            assert!(
+                slots <= 200 * 8 && entries <= 200 * 7 * 2,
+                "{slots} {entries}"
+            );
+        }
+        let full = store.resident_bytes();
+        for hash in 0..200 {
+            store.remove(hash);
+        }
+        assert_eq!(store.index_size().1, 0);
+        assert!(store.resident_bytes() < full);
     }
 
     // === SparseStore tests ===
