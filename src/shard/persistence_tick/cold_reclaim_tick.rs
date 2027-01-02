@@ -321,7 +321,10 @@ pub(super) fn run(
     //    database whose held files wait for a fold asks for one meanwhile.
     let threshold = {
         let rt = runtime_config.read();
-        reclaim_threshold(rt.maxmemory, rt.maxmemory_per_shard())
+        // The budget the write gate enforces, footprint correction included
+        // (moon#1156): against the raw one, a ledger past half the corrected
+        // budget could sit below the threshold for good.
+        reclaim_threshold(rt.maxmemory, crate::storage::eviction::run_budget(&rt, 0))
     };
     let over = ledger_bytes > threshold;
     let mut load = NoAofLoad {

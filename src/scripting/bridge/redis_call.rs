@@ -12,7 +12,7 @@ use crate::storage::engine::StorageEngine;
 use super::LuaEvictionCtx;
 use super::script_state::{
     CURRENT_DB, CURRENT_DB_COUNT, CURRENT_DB_IDX, SCRIPT_ACL, SCRIPT_CALLER, SCRIPT_HAD_WRITE,
-    SCRIPT_READ_ONLY,
+    SCRIPT_RAN_WRITE, SCRIPT_READ_ONLY,
 };
 
 /// Create a Lua function that bridges redis.call/redis.pcall to the Rust dispatch().
@@ -201,6 +201,17 @@ pub fn make_redis_call_fn(
             // takes them back (see `txn_undo_discard`).
             let mut txn_mark = None;
             if cmd_is_write {
+                // moon#1314: EVAL is not a write command, so the connection's
+                // gate let it through. As in redis, only the script's FIRST
+                // write is refused: one already begun is not cut in half, and
+                // the rewrite that clears the fault holds its effects.
+                if crate::persistence::aof::aof_write_fault_active()
+                    && !SCRIPT_RAN_WRITE.with(std::cell::Cell::get)
+                {
+                    return Ok(Frame::Error(Bytes::from_static(
+                        crate::shard::segment_stall::AOF_WRITE_FAULT_ERR,
+                    )));
+                }
                 // moon#1285 (PR #1301 review): inside an open TXN, a write
                 // TXN.ABORT could not undo is refused BEFORE any effect —
                 // eviction, COW capture, MONITOR, the write itself — and the
@@ -225,6 +236,7 @@ pub fn make_redis_call_fn(
                 if let Err(oom) = eviction_ctx.gate_command(&cmd_bytes, db, db_idx) {
                     return Ok(oom);
                 }
+                SCRIPT_RAN_WRITE.with(|c| c.set(true));
                 // moon#517: snapshot COW. `spsc_handler::cow_intercept` can
                 // only run where the shard event loop's
                 // `&mut Option<SnapshotState>` is in scope; a script runs on

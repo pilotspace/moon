@@ -25,6 +25,8 @@
 
 use super::*;
 use crate::persistence::aof::lane::AofLane;
+use crate::persistence::aof::lane::fold_tee::FoldStream;
+use crate::persistence::aof::rewrite_overflow::RewriteOverflow;
 
 /// The append position is the writer's again (see the module doc). A failed
 /// direct write latches the writer's `write_error`: the stream may be torn.
@@ -102,6 +104,25 @@ pub(super) fn park(lane: &AofLane, fsync: FsyncPolicy) -> bool {
     fsync == FsyncPolicy::Always || (lane.is_on() && !lane.channel_unacked())
 }
 
+/// What a fold needs to keep its shard's log current while it runs.
+pub(super) fn fold_stream<'a>(
+    lane: &'a AofLane,
+    overflow: &'a RewriteOverflow,
+    fsync: FsyncPolicy,
+) -> FoldStream<'a> {
+    FoldStream {
+        lane,
+        overflow,
+        policy: fsync,
+    }
+}
+
+/// A fold ended, however it ended: the append position is the writer's again,
+/// with the current generation's context (`lane::fold_tee`).
+pub(super) fn end_fold(lane: &AofLane, ctx: &mut RecordCtx, outcome: FoldOutcome) {
+    lane.end_fold(ctx, outcome != FoldOutcome::Aborted);
+}
+
 /// A writer's file the producers can get a handle on.
 pub(super) trait DupFile {
     fn dup(&self) -> std::io::Result<std::fs::File>;
@@ -137,6 +158,7 @@ pub(super) fn offer(
     floor: FoldEpoch,
     file: &impl DupFile,
 ) {
+    lane.publish_fault(write_error);
     if write_error {
         lane.unhold();
         return;

@@ -1,12 +1,12 @@
 //! PR #1233 review: the cold tier's dead-slot ledger (moon#1215) is charged
 //! at WRITE ADMISSION but is not something eviction chases.
 //!
-//! - (i) a write is admitted only when evictable memory plus the ledger fits
+//! - (i) under `noeviction` a write is admitted only when evictable memory plus the ledger fits
 //!   the budget — on the slow path (`evict_to_budget`) and on the inline
 //!   pre-gate alike;
 //! - (ii) eviction pays for a small ledger by evicting live keys, but never
-//!   pushes the hot set below half the budget for bytes it cannot free: the
-//!   write is refused instead, and a refused write takes no further victim.
+//!   pushes the hot set below half the budget for bytes it cannot free; an
+//!   evicting policy admits the write all the same (moon#1156).
 
 use bytes::Bytes;
 
@@ -115,34 +115,111 @@ fn a_small_ledger_is_paid_for_by_eviction_and_the_write_is_admitted() {
     assert!(db.estimated_memory() + ledger <= budget);
 }
 
-/// (ii) large ledger: the hot set is evicted down to half the budget and no
-/// further; the write is refused; a second write takes no victim at all.
+/// (ii) large ledger: an evicting policy takes the hot set down to half the
+/// budget and no further, and ADMITS the write (moon#1156) — also the next
+/// one, which takes no victim. `noeviction` refuses and takes nothing.
 #[test]
-fn a_ledger_past_half_the_budget_refuses_writes_without_draining_the_hot_set() {
+fn a_ledger_past_half_the_budget_neither_refuses_writes_nor_drains_the_hot_set() {
     let mut db = db_with_keys(64, 64);
     let cfg = config(db.estimated_memory(), "allkeys-lru");
     let budget = run_budget(&cfg, 0);
     let one_key = db.estimated_memory() / 64;
     add_ledger(&mut db, budget);
-    let r = evict_to_budget(&mut db, &cfg, EvictionRun::plain());
-    assert!(
-        matches!(&r, Err(Frame::Error(m)) if m.starts_with(b"OOM")),
-        "nothing eviction can free fits the write under the budget: {r:?}"
+    let refused = evict_to_budget(
+        &mut db,
+        &config(cfg.maxmemory, "noeviction"),
+        EvictionRun::plain(),
     );
+    assert!(
+        matches!(&refused, Err(Frame::Error(m)) if m.starts_with(b"OOM")),
+        "noeviction: {refused:?}"
+    );
+    assert_eq!(db.len(), 64);
+    let r = evict_to_budget(&mut db, &cfg, EvictionRun::plain());
+    assert!(r.is_ok(), "an evicting policy never refuses: {r:?}");
     let left = db.estimated_memory();
     assert!(
         left <= budget / 2 && left + 2 * one_key > budget / 2,
         "evicted down to half the budget and no further (left {left}, budget {budget})"
     );
     let keys_left = db.len();
-    assert!(keys_left > 0, "the hot set is not drained");
-    let r2 = evict_to_budget(&mut db, &cfg, EvictionRun::plain());
-    assert!(r2.is_err());
-    assert_eq!(
-        db.len(),
-        keys_left,
-        "a refused write takes no further victim"
+    assert!(evict_to_budget(&mut db, &cfg, EvictionRun::plain()).is_ok());
+    assert_eq!(db.len(), keys_left, "no further victim");
+}
+
+/// With the ledger alone over the budget, a tick spills every victim (reads
+/// may have caused the pressure), and each admitted write drops one.
+#[test]
+fn a_ledger_over_the_budget_costs_one_dropped_victim_per_admitted_write() {
+    let mut db = db_with_keys(64, 64);
+    let cfg = RuntimeConfig {
+        appendonly: "yes".to_string(),
+        ..config(db.estimated_memory(), "allkeys-lru")
+    };
+    add_ledger(&mut db, run_budget(&cfg, 0));
+    let (tx, rx) = flume::unbounded();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut next_file_id = 1;
+    let mut dropped = 0usize;
+    let mut run = |db: &mut Database, tick: bool, dropped: &mut usize| {
+        let mut count = |_: &[u8]| *dropped += 1;
+        let run = EvictionRun::async_spill(&tx, dir.path(), &mut next_file_id, 0, None)
+            .report(&mut count);
+        let total = db.estimated_memory() + 200;
+        evict_to_budget(
+            db,
+            &cfg,
+            if tick {
+                run.total(total).ledger(0)
+            } else {
+                run
+            },
+        )
+    };
+    assert!(run(&mut db, true, &mut dropped).is_ok());
+    assert!(!rx.is_empty(), "the tick spills");
+    assert_eq!(dropped, 0);
+    assert!(run(&mut db, false, &mut dropped).is_ok());
+    assert_eq!(dropped, 1, "one write, one drop; the other victims spill");
+}
+
+/// A ledger between half the budget and the budget: still no refusal, and the
+/// victims are spilled as usual, so no key is lost for it (moon#1156).
+#[test]
+fn a_ledger_within_the_budget_still_spills_its_victims() {
+    let mut db = db_with_keys(64, 64);
+    let cfg = RuntimeConfig {
+        appendonly: "yes".to_string(),
+        ..config(db.estimated_memory(), "allkeys-lru")
+    };
+    let budget = run_budget(&cfg, 0);
+    let ledger = add_ledger(&mut db, budget * 3 / 4);
+    assert!(ledger > budget / 2 && ledger <= budget, "fixture");
+    let (tx, rx) = flume::unbounded();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut next_file_id = 1;
+    let mut dropped = 0usize;
+    let r = evict_to_budget(
+        &mut db,
+        &cfg,
+        EvictionRun::async_spill(&tx, dir.path(), &mut next_file_id, 0, None)
+            .report(&mut |_| dropped += 1),
     );
+    assert!(r.is_ok(), "{r:?}");
+    assert!(!rx.is_empty(), "victims are spilled");
+    assert_eq!(dropped, 0);
+}
+
+/// One key left in a table grown for many: the sampler must still find it.
+#[test]
+fn a_lone_key_among_empty_segments_is_still_a_victim() {
+    let mut db = db_with_keys(20_000, 1);
+    for i in 1..20_000 {
+        db.remove(format!("key:{i:04}").as_bytes());
+    }
+    assert_eq!(db.data().len(), 1);
+    let cfg = config(1, "allkeys-lru");
+    assert!(select_victim(&mut db, &cfg, &EvictionPolicy::AllKeysLru).is_some());
 }
 
 /// An aggregate run admits against the ledger it is given, not the evicted
@@ -174,4 +251,18 @@ fn without_a_ledger_admission_memory_is_estimated_memory() {
     db.cold_index = Some(ColdIndex::new());
     assert_eq!(admission_memory(&db), db.estimated_memory());
     assert_eq!(cold_ledger_bytes(&db), 0);
+}
+
+/// A refused write earns no drop: switching the policy later must not delete
+/// keys for writes that never happened.
+#[test]
+fn refused_writes_leave_no_drop_credit() {
+    let mut db = db_with_keys(8, 64);
+    let cfg = config(db.estimated_memory() * 4, "noeviction");
+    let budget = run_budget(&cfg, 0);
+    add_ledger(&mut db, budget + 1);
+    for _ in 0..3 {
+        assert!(evict_to_budget(&mut db, &cfg, EvictionRun::plain()).is_err());
+    }
+    assert_eq!(db.cold_index.as_ref().map(|ci| ci.drop_credit), Some(0));
 }

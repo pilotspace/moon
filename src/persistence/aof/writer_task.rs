@@ -245,6 +245,14 @@ impl GroupCommitSink for FileGroupSink<'_> {
     }
 }
 
+/// Publish how a TopLevel rewrite ended: `INFO aof_last_bgrewrite_status`, and
+/// whether the monitor retries a rewrite it was asked for (moon#914, moon#1314).
+/// Called BEFORE the in-progress flag clears, so a reader that sees the flag
+/// clear also sees this rewrite's outcome.
+fn publish_rewrite_outcome(committed: bool) {
+    super::AOF_REWRITE_LAST_OK.store(committed, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Background AOF writer task. Receives commands via mpsc channel and appends them
 /// to the AOF file. Handles fsync according to the configured policy.
 ///
@@ -581,9 +589,12 @@ pub async fn aof_writer_task(
                         break;
                     }
                     Some(AofMessage::Rewrite(db, overflow)) => {
+                        // This fold never hands the append position back (`lane::fold_tee`).
+                        lane.unhold();
                         // #452.1: spill window opens for the whole fold
                         // (guard disarms with accounting on panic-unwind).
                         let _arm_guard = overflow.arm_scoped();
+                        last_db.set_torn(write_error); // moon#1314
                         if !write_error {
                             if let Err(e) = file.flush().and_then(|_| file.sync_data()) {
                                 error!("AOF pre-rewrite sync failed (seq {}): {}", manifest.seq, e);
@@ -598,10 +609,7 @@ pub async fn aof_writer_task(
                             &overflow,
                             fold_floor,
                         ) {
-                            Ok(outcome) => {
-                                write_error = false; // Reset on successful rewrite
-                                outcome
-                            }
+                            Ok(outcome) => outcome,
                             Err(e) => {
                                 error!("AOF rewrite failed (seq {}): {}", manifest.seq, e);
                                 FoldOutcome::Aborted
@@ -609,6 +617,7 @@ pub async fn aof_writer_task(
                         };
                         // #455: from here on, records folded into the
                         // committed base are dropped wherever they surface.
+                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                         fold_floor = outcome.adopt(fold_floor, &overflow);
                         // #452.1: channel backlog + spilled overflow → current
                         // (committed) incr, in order, before resuming the loop.
@@ -626,6 +635,11 @@ pub async fn aof_writer_task(
                                 idle_wait.mark_pending();
                             }
                         }
+                        // moon#1314: a committed generation starts clean; an aborted
+                        // fold leaves the old one as it was, or torn by its drains.
+                        write_error = last_db.is_torn();
+                        lane.rewrite_ended(write_error);
+                        publish_rewrite_outcome(outcome != FoldOutcome::Aborted);
                         crate::command::persistence::AOF_REWRITE_IN_PROGRESS
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -633,7 +647,11 @@ pub async fn aof_writer_task(
                         // #452.1: spill window opens for the whole fold
                         // (guard disarms with accounting on panic-unwind).
                         let _arm_guard = overflow.arm_scoped();
-                        if !write_error {
+                        last_db.set_torn(write_error); // moon#1314
+                        if !write_error
+                            && !lane_hooks::fold_stream(&lane, &overflow, fsync)
+                                .defers_sync(&last_db)
+                        {
                             if let Err(e) = file.flush().and_then(|_| file.sync_data()) {
                                 error!("AOF pre-rewrite sync failed (seq {}): {}", manifest.seq, e);
                             }
@@ -651,17 +669,16 @@ pub async fn aof_writer_task(
                             fold_channels.as_ref(),
                             &mut last_db,
                             fold_floor,
+                            Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                         ) {
-                            Ok(outcome) => {
-                                write_error = false;
-                                outcome
-                            }
+                            Ok(outcome) => outcome,
                             Err(e) => {
                                 error!("AOF rewrite failed (seq {}): {}", manifest.seq, e);
                                 FoldOutcome::Aborted
                             }
                         };
                         // #455: see the Rewrite arm above.
+                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                         fold_floor = outcome.adopt(fold_floor, &overflow);
                         // #452.1: channel backlog + spilled overflow → current
                         // (committed) incr, in order, before resuming the loop.
@@ -679,6 +696,11 @@ pub async fn aof_writer_task(
                                 idle_wait.mark_pending();
                             }
                         }
+                        // moon#1314: a committed generation starts clean; an aborted
+                        // fold leaves the old one as it was, or torn by its drains.
+                        write_error = last_db.is_torn();
+                        lane.rewrite_ended(write_error);
+                        publish_rewrite_outcome(outcome != FoldOutcome::Aborted);
                         crate::command::persistence::AOF_REWRITE_IN_PROGRESS
                             .store(false, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -909,25 +931,28 @@ pub async fn aof_writer_task(
                     match batch.deferred_control {
                         None => {}
                         Some(AofMessage::Rewrite(db, overflow)) => {
+                            // This fold never hands the append position back (`lane::fold_tee`).
+                            lane.unhold();
                             // #452.1: spill window opens for the whole rewrite
                             // (guard disarms with accounting on panic-unwind).
                             let _arm_guard = overflow.arm_scoped();
+                            last_db.set_torn(write_error); // moon#1314
                             // Flush current writer before rewrite (skip if torn).
                             if !write_error {
                                 let _ = writer.flush().await;
                                 let _ = writer.get_ref().sync_data().await;
                             }
 
-                            match rewrite_aof(db, &aof_path).await {
+                            let rewritten = rewrite_aof(db, &aof_path).await;
+                            publish_rewrite_outcome(rewritten.is_ok());
+                            match rewritten {
                                 // Rewrite replaced the file with a clean one — the
                                 // torn-write latch resets (mirrors monoio TopLevel).
                                 // task #35: fresh file — replay starts at db 0. On
                                 // Err the old file is untouched, so last_db stays
-                                // whatever it already was.
-                                Ok(()) => {
-                                    write_error = false;
-                                    last_db.reset();
-                                }
+                                // whatever it already was. `write_error` follows it
+                                // below.
+                                Ok(()) => last_db.reset(),
                                 Err(e) => error!("AOF rewrite failed: {}", e),
                             }
                             // The in-progress flag is released only after the
@@ -976,6 +1001,10 @@ pub async fn aof_writer_task(
                                         idle_wait.mark_pending();
                                     }
                                 }
+                                // moon#1314: a committed generation starts clean; an aborted
+                                // fold leaves the old one as it was, or torn by its drains.
+                                write_error = last_db.is_torn();
+                                lane.rewrite_ended(write_error);
                                 writer = aof_buf_writer(tokio::fs::File::from_std(sf));
                             }
                             crate::command::persistence::AOF_REWRITE_IN_PROGRESS
@@ -994,13 +1023,18 @@ pub async fn aof_writer_task(
                             // #452.1: spill window opens for the whole fold
                             // (guard disarms with accounting on panic-unwind).
                             let _arm_guard = overflow.arm_scoped();
+                            last_db.set_torn(write_error); // moon#1314
                             // C4 TopLevel cooperative fold (tokio path):
                             // flush + sync the BufWriter (skip if torn), convert to
                             // std::fs::File for the sync fold (same pattern as tokio
                             // per-shard).
                             if !write_error {
                                 let _ = writer.flush().await;
-                                let _ = writer.get_ref().sync_data().await;
+                                if !lane_hooks::fold_stream(&lane, &overflow, fsync)
+                                    .defers_sync(&last_db)
+                                {
+                                    let _ = writer.get_ref().sync_data().await;
+                                }
                             }
                             let mut sf = writer.into_inner().into_std().await;
                             // #455: on success the fold hands back the handle of
@@ -1015,28 +1049,19 @@ pub async fn aof_writer_task(
                                 fold_channels.as_ref(),
                                 &mut last_db,
                                 fold_floor,
+                                Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                             );
                             let (outcome, mut active) = match fold {
-                                // Fold rewrote aof_path clean — the latch resets.
-                                Ok((outcome, new_file)) => {
-                                    write_error = false;
-                                    (outcome, new_file)
-                                }
+                                Ok(committed) => committed,
                                 Err(e) => {
                                     error!("AOF rewrite (sharded) failed: {}", e);
                                     (FoldOutcome::Aborted, sf)
                                 }
                             };
-                            // INFO `aof_last_bgrewrite_status`, and the moon#914
-                            // boot-time rewrite's retry decision. Stored BEFORE
-                            // the in-progress flag clears, so a reader that sees
-                            // the flag clear also sees this rewrite's outcome.
-                            super::AOF_REWRITE_LAST_OK.store(
-                                matches!(outcome, FoldOutcome::Committed { .. }),
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
+                            publish_rewrite_outcome(outcome != FoldOutcome::Aborted);
                             // #455: from here on, records folded into the
                             // committed base are dropped wherever they surface.
+                            lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                             fold_floor = outcome.adopt(fold_floor, &overflow);
                             // #452.1: channel backlog + spilled overflow → the
                             // committed file, in order, before resuming the loop.
@@ -1051,6 +1076,10 @@ pub async fn aof_writer_task(
                                     idle_wait.mark_pending();
                                 }
                             }
+                            // moon#1314: a committed generation starts clean; an aborted
+                            // fold leaves the old one as it was, or torn by its drains.
+                            write_error = last_db.is_torn();
+                            lane.rewrite_ended(write_error);
                             // Released only after the drain (moon#1158): a
                             // rewrite dispatched earlier would be consumed by
                             // it and lost, leaving the flag set forever.
@@ -1554,7 +1583,14 @@ pub async fn per_shard_aof_writer_task(
                                     // #452.1: spill window opens for the fold
                                     // (guard disarms w/ accounting on unwind).
                                     let _arm_guard = overflow.arm_scoped();
-                                    if let Err(e) = writer.flush().await {
+                                    last_db.set_torn(write_error); // moon#1314
+                                    // A torn stream's leftovers are not written.
+                                    let flushed = if write_error {
+                                        Ok(())
+                                    } else {
+                                        writer.flush().await
+                                    };
+                                    if let Err(e) = flushed {
                                         error!(
                                             "F6 tokio per-shard rewrite: shard {} pre-fold flush \
                                              failed: {}. Aborting; old generation stays authoritative.",
@@ -1570,7 +1606,7 @@ pub async fn per_shard_aof_writer_task(
                                         let res = do_rewrite_per_shard(
                                             shard_id, &shard_dbs, &mut sf, &rx, &coord,
                                             &fold_producer, &fold_notifier, &mut last_db,
-                                            fold_floor,
+                                            fold_floor, Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                                         );
                                         // `sf` is on the committed generation: the
                                         // NEW incr only when the fold reports
@@ -1594,6 +1630,7 @@ pub async fn per_shard_aof_writer_task(
                                         // base are dropped wherever they surface
                                         // from here on; an aborted fold keeps the
                                         // floor, so every record is written.
+                                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                                         fold_floor = outcome.adopt(fold_floor, &overflow);
                                         // #452.1: drain channel backlog + spilled
                                         // overflow into the committed incr first.
@@ -1615,6 +1652,10 @@ pub async fn per_shard_aof_writer_task(
                                                 idle_wait.mark_pending();
                                             }
                                         }
+                                        // moon#1314: a committed generation starts clean; an aborted
+                                        // fold leaves the old one as it was, or torn by its drains.
+                                        write_error = last_db.is_torn();
+                                        lane.rewrite_ended(write_error);
                                         writer = aof_buf_writer(tokio::fs::File::from_std(sf));
                                     }
                                 }
@@ -2023,6 +2064,7 @@ pub async fn per_shard_aof_writer_task(
                         // #452.1: spill window opens for the fold
                         // (guard disarms with accounting on panic-unwind).
                         let _arm_guard = overflow.arm_scoped();
+                        last_db.set_torn(write_error); // moon#1314
                         let fold_res = do_rewrite_per_shard(
                             shard_id,
                             &shard_dbs,
@@ -2033,6 +2075,7 @@ pub async fn per_shard_aof_writer_task(
                             &fold_notifier,
                             &mut last_db,
                             fold_floor,
+                            Some(lane_hooks::fold_stream(&lane, &overflow, fsync)),
                         );
                         let outcome = match fold_res {
                             Ok(outcome) => outcome,
@@ -2054,6 +2097,7 @@ pub async fn per_shard_aof_writer_task(
                         // #455: records folded into a committed base are dropped
                         // wherever they surface from here on; an aborted fold
                         // keeps the floor, so every record is written.
+                        lane_hooks::end_fold(&lane, &mut last_db, outcome); // moon#1266
                         fold_floor = outcome.adopt(fold_floor, &overflow);
                         // #452.1: drain channel backlog + spilled overflow into
                         // the committed incr, in order, before the EverySec
@@ -2066,6 +2110,10 @@ pub async fn per_shard_aof_writer_task(
                                 shard_id, e
                             );
                         }
+                        // moon#1314: a committed generation starts clean; an aborted
+                        // fold leaves the old one as it was, or torn by its drains.
+                        write_error = last_db.is_torn();
+                        lane.rewrite_ended(write_error);
                         // EverySec post-fold drain+fsync: the fold runs synchronously
                         // and does NOT move the everysec deadline. Appends that arrived during
                         // the fold queue in the bounded AOF channel; they land on the NEW
@@ -2093,6 +2141,9 @@ pub async fn per_shard_aof_writer_task(
                                     std::path::PathBuf::from("<aof per-shard new-incr post-fold>"),
                                 )
                             });
+                            // This drain can tear the new incr too (moon#1314).
+                            write_error = last_db.is_torn();
+                            lane.rewrite_ended(write_error);
                             if let Err(e) = drained {
                                 // R1 review, finding 6: record it and retry
                                 // within ~100 ms — `due()` is gated on dirty,

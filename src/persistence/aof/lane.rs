@@ -50,6 +50,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tracing::error;
 
+pub(crate) mod fold_tee;
+
 use super::lane_protocol::{Flushed, LaneCore, Mode, TakenBack};
 use super::{AofMessage, FoldEpoch, RecordCtx};
 use crate::runtime::channel;
@@ -126,6 +128,8 @@ pub fn enabled() -> bool {
 pub(crate) struct DirectCtx {
     pub(crate) rec: RecordCtx,
     pub(crate) floor: FoldEpoch,
+    /// A running rewrite fold's second stream ([`fold_tee`]).
+    pub(crate) tee: Option<Box<fold_tee::FoldTee>>,
 }
 
 /// Outcome of [`AofLane::enqueue`].
@@ -177,6 +181,12 @@ pub struct AofLane {
     /// This lane is held (mirrors the protocol's flag; set under the lock,
     /// read without it by [`Self::is_held`]).
     held: AtomicBool,
+    /// This writer's append failed and no rewrite healed it yet (moon#1314).
+    fault: super::write_fault::WriteFault,
+    /// The running fold's new incr lacks a record a shard wrote: its
+    /// generation must not be committed. Shared with the per-shard rewrite's
+    /// coordinator, which commits for every shard ([`fold_tee`]).
+    new_incr_failed: Arc<AtomicBool>,
     /// Direct writes issued (tests).
     #[cfg(test)]
     writes: AtomicU64,
@@ -192,9 +202,32 @@ impl std::fmt::Debug for AofLane {
     }
 }
 
+/// `write_all` that leaves no partial record behind: a failed write is cut
+/// back to where it started (as redis does), so the log still ends in a
+/// complete record. Best effort — a tail that cannot be cut is repaired at
+/// the next boot (`torn_tail`).
 fn write_all(file: &mut std::fs::File, buf: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    file.write_all(buf)
+    let mut done = 0;
+    while done < buf.len() {
+        let err = match file.write(&buf[done..]) {
+            Ok(0) => std::io::ErrorKind::WriteZero.into(),
+            Ok(n) => {
+                done += n;
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        if done > 0
+            && let Ok(meta) = file.metadata()
+            && let Err(cut) = file.set_len(meta.len().saturating_sub(done as u64))
+        {
+            error!("AOF direct write failed and its partial record could not be cut: {cut}");
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Append one record (`[u64 lsn][u32 len]`-framed or bare) to `buf`.
@@ -237,6 +270,8 @@ impl AofLane {
             flushes: AtomicU64::new(0),
             holds,
             held: AtomicBool::new(false),
+            fault: super::write_fault::WriteFault::default(),
+            new_incr_failed: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             writes: AtomicU64::new(0),
         })
@@ -401,6 +436,19 @@ impl AofLane {
         }
     }
 
+    /// [`Self::flip`] and [`Self::hold`] under ONE lock, before a rewrite is
+    /// requested: the fold hands the position back right after its snapshot
+    /// ([`fold_tee`]), and until then replies wait for the writer.
+    pub(crate) fn flip_held(&self) {
+        if self.on {
+            let mut core = self.core.lock();
+            self.flip_locked(&mut core);
+            if core.hold() {
+                self.count_hold(false, true);
+            }
+        }
+    }
+
     /// Write what is buffered (one `write(2)`). Cheap when nothing is.
     #[inline]
     pub fn flush(&self) {
@@ -412,12 +460,27 @@ impl AofLane {
 
     fn flush_locked(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
         let flushed = core.flush(write_all);
+        self.flush_tee(core);
         self.after_write(flushed);
     }
 
     fn flip_locked(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
         let flushed = core.flip(write_all);
+        self.flush_tee(core);
         self.after_write(flushed);
+    }
+
+    /// The same records, to a running fold's new incr. A failure is a write
+    /// fault at once, before any later reply: that generation may be current
+    /// already, or become so.
+    #[inline]
+    fn flush_tee(&self, core: &mut LaneCore<DirectCtx, std::fs::File>) {
+        if let Some(tee) = core.ctx_mut().and_then(|c| c.tee.as_mut())
+            && !tee.flush()
+        {
+            self.new_incr_failed.store(true, Ordering::Release);
+            self.fault.set();
+        }
     }
 
     /// Bookkeeping after a write under the lock: the buffer is empty now.
@@ -434,11 +497,15 @@ impl AofLane {
                 self.writes.fetch_add(1, Ordering::Relaxed);
                 self.written.store(true, Ordering::Release);
             }
-            Flushed::Failed => error!(
-                "AOF direct write failed: the stream may be torn; the AOF writer latches \
-                 its write error and appends nothing more until a rewrite. Persistence \
-                 degraded."
-            ),
+            Flushed::Failed => {
+                // On the thread that saw it: the next command on any shard is
+                // already refused (moon#1314).
+                self.fault.set();
+                error!(
+                    "AOF direct write failed: write commands are refused (MISCONF) until \
+                     an AOF rewrite succeeds; one was requested. Check the disk."
+                );
+            }
         }
     }
 
@@ -480,6 +547,32 @@ impl AofLane {
         taken
     }
 
+    /// The writer's view of its stream, on every wake: latched (`true`) or
+    /// clean. Clears the fault only if no direct write failed since the
+    /// writer last took the position back.
+    pub(crate) fn publish_fault(&self, write_error: bool) {
+        if write_error {
+            self.fault.set();
+        } else {
+            // Held across the clear: a producer's failed write sets the fault
+            // under this lock.
+            let core = self.core.lock();
+            if !core.has_failed_write() {
+                self.fault.clear();
+            }
+        }
+    }
+
+    /// A rewrite ended and the writer is still latched (`write_error`): the
+    /// fault may predate the rewrite, whose success the monitor takes for the
+    /// repair, so ask for another one.
+    pub(crate) fn rewrite_ended(&self, write_error: bool) {
+        if write_error {
+            self.fault.set();
+            super::auto_rewrite::request_rewrite();
+        }
+    }
+
     /// Whether the writer may try to hand the append position over now (a
     /// cheap check before it dups its file).
     pub(crate) fn may_release(&self, rx: &channel::MpscReceiver<AofMessage>) -> bool {
@@ -510,6 +603,7 @@ impl AofLane {
         let direct = DirectCtx {
             rec: std::mem::take(ctx),
             floor,
+            tee: None,
         };
         let was = core.is_held();
         match core.release(direct, file, empty) {
@@ -539,7 +633,7 @@ fn frame_append(
     framed: bool,
     lsn: u64,
     db: usize,
-    bytes: &[u8],
+    bytes: &bytes::Bytes,
     epoch: FoldEpoch,
     clock_ms: u64,
     txn: u64,
@@ -555,6 +649,9 @@ fn frame_append(
         push_record(buf, framed, 0, &prefix);
     }
     push_record(buf, framed, lsn, bytes);
+    if let Some(tee) = ctx.tee.as_mut() {
+        tee.record(lsn, db, bytes, epoch, clock_ms, txn);
+    }
 }
 
 /// Closes the writer's lane when the writer task ends, however it ends.

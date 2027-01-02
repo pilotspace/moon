@@ -560,6 +560,18 @@ fn sample_victim(
             best = Some((k, v));
         }
     }
+    if best.is_none() && !volatile_only {
+        // moon#1156: a table that shrank is mostly empty segments, and every
+        // draw may miss. A key exists, so find one: the first from a random
+        // segment on. (The volatile policies have an exact fallback,
+        // `select_victim`.)
+        let start = rng.random_range(0..seg_count);
+        return (start..seg_count)
+            .chain(0..start)
+            .flat_map(|i| table.segment(i).iter_occupied())
+            .map(|(k, _)| k)
+            .find(|k| !crate::transaction::isolation::is_held(db.db_index, k.as_bytes()));
+    }
     best.map(|(k, _)| k)
 }
 
@@ -948,9 +960,9 @@ pub fn admission_memory(db: &Database) -> usize {
 /// Eviction cannot free a ledger byte. Paying for a small ledger by evicting
 /// live keys is right — it is real memory, like the vector bytes the tick
 /// charges. Paying for a large one is not: draining the hot set to disk buys
-/// nothing, so past half the budget the write is refused instead
-/// ([`evict_to_budget`]'s admission check) and the cold tier's reclaim is
-/// what brings the ledger down. With no ledger this is `budget` exactly.
+/// nothing. Past half the budget `noeviction` refuses the write
+/// ([`evict_to_budget`]'s admission check), an evicting policy admits it
+/// (moon#1156), and the cold tier's reclaim is what brings the ledger down. With no ledger this is `budget` exactly.
 #[inline]
 pub(crate) fn eviction_target(budget: usize, ledger: usize) -> usize {
     budget.saturating_sub(ledger).max(budget / 2)
@@ -968,9 +980,10 @@ pub(crate) fn eviction_target(budget: usize, ledger: usize) -> usize {
 ///
 /// The cold tier's dead-slot ledger (moon#1215) is charged at ADMISSION but
 /// not chased by eviction (PR #1233 review): victims are taken down to
-/// [`eviction_target`], and the write is admitted only if what is left plus
-/// the ledger fits the budget — so a ledger no victim can shrink answers OOM
-/// instead of draining the hot set.
+/// [`eviction_target`], and under `noeviction` the write is admitted only if
+/// what is left plus the ledger fits the budget. An evicting policy never
+/// refuses a write for the ledger, nor for a full spill queue, where it drops
+/// victims instead of spilling them (moon#1156).
 ///
 /// The budget compared against is PER-SHARD (`maxmemory / num_shards`, or
 /// the elastic override capped at instance `maxmemory`) — `maxmemory` is a
@@ -1016,6 +1029,27 @@ pub fn evict_to_budget(
     // this function behaves exactly as it did.
     let ledger = run.ledger.unwrap_or_else(|| cold_ledger_bytes(db));
     let target = eviction_target(budget, ledger);
+    // A write gate; the tick and the cascade pass the shard's total.
+    let admitting = run.total_memory.is_none();
+    // moon#1156: an evicting policy admits writes whatever the ledger holds
+    // (below), so something has to bound it if the reclaim cannot keep up: a
+    // spilled victim is a future ledger entry. Once the ledger alone is over
+    // the budget, each admitted write pays with one victim DROPPED instead of
+    // spilled, here or at a later tick. Only writes earn that: reads that
+    // promote cold keys grow the ledger too, and must not cost a key. Judged
+    // on the database's own ledger, as the tick's runs pass `.ledger(0)`.
+    let over = cold_ledger_bytes(db) > budget;
+    if let Some(ci) = db.cold_index.as_mut() {
+        if !over {
+            ci.drop_credit = 0;
+        } else if admitting
+            && *parsed_policy
+                .get_or_insert_with(|| EvictionPolicy::from_str(&config.maxmemory_policy))
+                != EvictionPolicy::NoEviction
+        {
+            ci.drop_credit = ci.drop_credit.saturating_add(1);
+        }
+    }
 
     let mut sink = run.sink;
     let mut noop = |_: &[u8]| {};
@@ -1074,7 +1108,15 @@ pub fn evict_to_budget(
         let before_probe = EvictionProgress::probe(db);
         let before = before_probe.memory;
         let deficit = current_total.saturating_sub(target);
+        let drop_victim = match db.cold_index.as_mut() {
+            Some(ci) if ci.drop_credit > 0 => {
+                ci.drop_credit -= 1;
+                true
+            }
+            _ => false,
+        };
         let progressed = match &mut sink {
+            _ if drop_victim => evict_one_with_spill(db, config, &policy, None, on_plain_drop),
             EvictionSink::Plain | EvictionSink::SyncSpill(None) => {
                 evict_one_with_spill(db, config, &policy, None, on_plain_drop)
             }
@@ -1147,6 +1189,12 @@ pub fn evict_to_budget(
                         *db_index,
                         on_plain_drop,
                     )
+                    // moon#1156: the spill queue is full (or the sampled value
+                    // cannot be spilled). An evicting policy drops a victim,
+                    // as redis does, rather than refuse the write; the tick
+                    // refuses nobody and retries.
+                    || (admitting
+                        && evict_one_with_spill(db, config, &policy, None, on_plain_drop))
                 }
             }
         };
@@ -1173,14 +1221,19 @@ pub fn evict_to_budget(
         current_total = current_total.saturating_sub(before.saturating_sub(after));
     }
 
-    // PR #1233 review (admission): the write is admitted only when what is
-    // left plus the ledger fits the budget. A ledger past half the budget
-    // lands here with the hot set at `target` — refused per policy, with no
-    // further victims taken for bytes eviction cannot free.
+    // PR #1233 review (admission): under `noeviction` the write is admitted
+    // only when what is left plus the ledger fits the budget. An evicting
+    // policy never refuses for bytes eviction cannot free (moon#1156): the
+    // hot set is at `target`, and the overshoot is the ledger past half the
+    // budget, which the cold reclaim is already bringing down
+    // (`cold_reclaim_tick::reclaim_threshold`) and which the
+    // drops above bound.
     if current_total
         .saturating_sub(settling)
         .saturating_add(ledger)
         > budget
+        && parsed_policy.unwrap_or_else(|| EvictionPolicy::from_str(&config.maxmemory_policy))
+            == EvictionPolicy::NoEviction
     {
         return Err(oom_error());
     }
@@ -1203,7 +1256,7 @@ pub fn evict_to_budget(
 /// by roughly the shard count and evict N times too aggressively at
 /// `--shards N`.
 #[inline]
-fn run_budget(config: &RuntimeConfig, budget_override: usize) -> usize {
+pub(crate) fn run_budget(config: &RuntimeConfig, budget_override: usize) -> usize {
     effective_budget(
         budget_override,
         config.maxmemory,
@@ -2740,15 +2793,15 @@ mod tests {
     }
 
     /// Fail-safe send-before-remove: when the async-spill request channel is
-    /// FULL, eviction must NOT remove the victim from the hot tier (no data
-    /// loss) and must surface OOM rather than pretend success. The live path
+    /// FULL, eviction must NOT remove the victim from the hot tier as if it had
+    /// been spilled: the tick keeps it, a write gate drops it openly. The live path
     /// (`evict_one_async_spill`) `try_send`s the `SpillRequest` BEFORE
     /// `db.remove`, so a failed send leaves the key resident for retry on the
     /// next eviction tick. This regression guard locks that ordering — the exact
     /// request-side data-loss scenario CodeRabbit raised on PR #144 (verified
     /// stale against the live code; this test keeps it that way).
     #[test]
-    fn async_spill_full_channel_keeps_victim_in_ram_no_data_loss() {
+    fn async_spill_full_channel_never_passes_a_victim_off_as_spilled() {
         let tmp = tempfile::tempdir().unwrap();
         let shard_dir = tmp.path();
         let mut next_file_id = 1u64;
@@ -2782,17 +2835,34 @@ mod tests {
         })
         .expect("filler occupies the single channel slot");
 
+        let mut dropped: Vec<Vec<u8>> = Vec::new();
         let result = evict_to_budget(
             &mut db,
             &config,
-            EvictionRun::async_spill(&tx, shard_dir, &mut next_file_id, 0, None),
+            EvictionRun::async_spill(&tx, shard_dir, &mut next_file_id, 0, None)
+                .report(&mut |k| dropped.push(k.to_vec())),
         );
 
-        // Could not enqueue the spill → OOM surfaced, never a false success.
-        assert!(
-            result.is_err(),
-            "a full spill channel must surface OOM, never silently succeed"
+        // moon#1156: nothing is removed on the strength of a failed send. An
+        // evicting policy then DROPS the victim, as redis does, and says so
+        // (the `DEL` the log and the replicas need) — it never refuses a write.
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(dropped, [b"k1".to_vec()], "the drop is reported");
+        assert_eq!(
+            db.pending_spill_bytes(),
+            0,
+            "nothing claims to be in flight"
         );
+
+        // The 100 ms tick refuses nobody, so it waits for the queue instead.
+        db.set_string(b"k2", Bytes::from_static(b"v2"));
+        let total = db.estimated_memory();
+        let result = evict_to_budget(
+            &mut db,
+            &config,
+            EvictionRun::async_spill(&tx, shard_dir, &mut next_file_id, 0, None).total(total),
+        );
+        assert!(result.is_err());
         // CRUCIAL: the victim is still resident — no acknowledged-write data loss.
         assert_eq!(
             db.len(),
@@ -2800,8 +2870,8 @@ mod tests {
             "victim must NOT be removed from RAM when the spill send fails"
         );
         assert!(
-            db.data().get(&b"k1"[..]).is_some(),
-            "k1 must remain in the hot tier for retry on the next eviction tick"
+            db.data().get(&b"k2"[..]).is_some(),
+            "k2 must remain in the hot tier for retry on the next eviction tick"
         );
     }
 

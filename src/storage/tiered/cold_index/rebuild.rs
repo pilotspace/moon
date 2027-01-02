@@ -432,6 +432,7 @@ impl ColdIndex {
             dead: crate::storage::tiered::dead_slots::DeadSlots::default(),
             graves: crate::storage::tiered::slot_graves::SlotGraves::default(),
             reclaim: crate::storage::tiered::cold_reclaim::ReclaimState::default(),
+            drop_credit: 0,
             hold: crate::storage::tiered::unlink_hold::UnlinkHold::default(),
             expired_unindexed: Vec::new(),
         }

@@ -64,6 +64,7 @@ fn the_fold_fsyncs_the_directory_after_renaming_the_new_file_into_place() {
         Some(&fold_channels),
         &mut last_db,
         FoldEpoch::INITIAL,
+        None,
     );
     let fsyncs = dir_fsync_probe::stop();
     shard.join().expect("shard thread");
@@ -157,6 +158,7 @@ fn the_flat_file_fold_writes_the_cold_deletes_and_the_in_flight_keys() {
         Some(&fold_channels),
         &mut last_db,
         FoldEpoch::INITIAL,
+        None,
     );
     shard.join().expect("shard thread");
     let (outcome, _new_file) = result.expect("the fold commits");

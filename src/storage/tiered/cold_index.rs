@@ -198,6 +198,10 @@ pub struct ColdIndex {
     /// waiting for a committed AOF fold before they are adopted and the old
     /// files unlinked — the ledger's bound (see [`super::cold_reclaim`]).
     pub(super) reclaim: super::cold_reclaim::ReclaimState,
+    /// Writes admitted while the dead-slot ledger alone was over the memory
+    /// budget, each of which entitles eviction to drop one victim instead of
+    /// spilling it (`eviction::evict_to_budget`, moon#1156).
+    pub(crate) drop_credit: usize,
     /// Zero-ref files a replayable AOF generation may still read, kept on
     /// disk until a committed fold covers them (moon#1231) — see
     /// [`super::unlink_hold`].
@@ -383,6 +387,7 @@ impl ColdIndex {
             dead: super::dead_slots::DeadSlots::default(),
             graves: super::slot_graves::SlotGraves::default(),
             reclaim: super::cold_reclaim::ReclaimState::default(),
+            drop_credit: 0,
             hold: super::unlink_hold::UnlinkHold::default(),
             expired_unindexed: Vec::new(),
         }

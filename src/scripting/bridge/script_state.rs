@@ -14,6 +14,9 @@ thread_local! {
     /// Total number of databases.
     pub(super) static CURRENT_DB_COUNT: Cell<usize> = const { Cell::new(1) };
     /// Whether this script execution has performed any write commands.
+    /// The current script has run a write: unlike `SCRIPT_HAD_WRITE`, not set
+    /// by one the OOM gate refused (moon#1314).
+    pub(super) static SCRIPT_RAN_WRITE: Cell<bool> = const { Cell::new(false) };
     pub(super) static SCRIPT_HAD_WRITE: Cell<bool> = const { Cell::new(false) };
     /// Whether this script is running in read-only mode (FCALL_RO).
     pub(super) static SCRIPT_READ_ONLY: Cell<bool> = const { Cell::new(false) };
@@ -54,6 +57,7 @@ pub fn set_script_db(
     CURRENT_DB_IDX.with(|c| c.set(db_idx));
     CURRENT_DB_COUNT.with(|c| c.set(db_count));
     SCRIPT_HAD_WRITE.with(|c| c.set(false));
+    SCRIPT_RAN_WRITE.with(|c| c.set(false));
     SCRIPT_OOM_MODE.with(|c| c.set(ScriptOomMode::Compat));
     SCRIPT_CALLER.with(|c| c.set(acl.caller()));
     SCRIPT_ACL.with(|c| *c.borrow_mut() = acl.clone());
