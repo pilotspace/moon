@@ -587,6 +587,28 @@ pub fn materialize_rows(
     Ok(rows)
 }
 
+/// `pipeline` with its filters told which of the columns are `NUMERIC` in
+/// `index`. The rows hold every value as text.
+pub(crate) fn for_index(pipeline: &[AggregateStep], index: &TextIndex) -> Vec<AggregateStep> {
+    let mut steps = pipeline.to_vec();
+    if !steps.iter().any(|s| matches!(s, AggregateStep::Filter(_))) {
+        return steps;
+    }
+    let (wanted, _) = columns(pipeline);
+    let numeric = |name: &Bytes| {
+        let column = wanted.iter().find(|f| strip_at(&f.name) == strip_at(name));
+        let source = column.map_or(name, |f| &f.source);
+        let mut fields = index.numeric_fields.iter();
+        fields.any(|f| f.field_name.eq_ignore_ascii_case(strip_at(source)))
+    };
+    for step in &mut steps {
+        if let AggregateStep::Filter(filter) = step {
+            *filter = Arc::new(filter.for_fields(&numeric));
+        }
+    }
+    steps
+}
+
 /// The source that means the document's key.
 pub(crate) const KEY_COLUMN: &[u8] = b"__key";
 
@@ -793,11 +815,12 @@ pub fn execute_local_full(
         Some(ix) => ix,
         None => return Frame::Error(Bytes::from_static(b"ERR unknown index")),
     };
-    let rows = match materialize_rows(text_index, db, query, pipeline) {
+    let pipeline = for_index(pipeline, text_index);
+    let rows = match materialize_rows(text_index, db, query, &pipeline) {
         Ok(r) => r,
         Err(e) => return e,
     };
-    match execute_pipeline(rows, pipeline) {
+    match execute_pipeline(rows, &pipeline) {
         Ok(final_rows) => build_aggregate_response(&final_rows),
         Err(msg) => Frame::Error(msg),
     }

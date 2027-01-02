@@ -86,6 +86,13 @@ pub async fn scatter_text_aggregate(
         return result;
     }
 
+    let pipeline = crate::shard::slice::with_shard(|s| {
+        match s.text_store.get_index_for_db(&index_name, db_index) {
+            Some(index) => crate::command::vector_search::ft_aggregate::for_index(&pipeline, index),
+            None => pipeline,
+        }
+    });
+
     // ─── Phase 1: scatter partial-aggregate to every shard ────────────────
     let mut receivers: Vec<channel::OneshotReceiver<Frame>> =
         Vec::with_capacity(num_shards.saturating_sub(1));

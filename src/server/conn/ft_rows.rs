@@ -18,7 +18,8 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 
 use crate::command::vector_search::ft_aggregate::{
-    AggregateArgs, CursorArgs, KEY_COLUMN, build_aggregate_response, columns, parse_aggregate_args,
+    AggregateArgs, CursorArgs, KEY_COLUMN, build_aggregate_response, columns, for_index,
+    parse_aggregate_args,
 };
 use crate::command::vector_search::{extract_bulk, is_text_query, matches_keyword, parse_usize};
 use crate::json::schema::JsonSchema;
@@ -74,7 +75,7 @@ pub(super) struct RowsPlan {
 
 pub(super) enum Planned {
     Rows(Box<RowsPlan>),
-    /// There is a `GROUPBY`: the engine runs all of it. `cursor`: the client
+    /// There is a `GROUPBY` of all matches: the engine runs all of it. `cursor`: the client
     /// asked for one; the groups are all in its first page.
     Groups {
         cursor: bool,
@@ -94,9 +95,19 @@ pub(super) fn plan(args: &[Frame], db_index: usize, resp3: bool) -> Result<Plann
         cursor,
         dialect,
     } = parse_aggregate_args(args)?;
-    if pipeline
+    let of_rows = |s: &AggregateStep| {
+        matches!(
+            s,
+            AggregateStep::SortBy { .. } | AggregateStep::Limit { .. }
+        )
+    };
+    let group = pipeline
         .iter()
-        .any(|s| matches!(s, AggregateStep::GroupBy { .. }))
+        .position(|s| matches!(s, AggregateStep::GroupBy { .. }));
+    // Shards group what they hold. Where the rows are first cut or ordered as a
+    // whole, they have to come together before that.
+    if let Some(at) = group
+        && !(is_text_query(&query) && pipeline[..at].iter().any(of_rows))
     {
         return Ok(Planned::Groups {
             cursor: cursor.is_some(),
@@ -104,6 +115,13 @@ pub(super) fn plan(args: &[Frame], db_index: usize, resp3: bool) -> Result<Plann
     }
     if !is_text_query(&query) {
         return Err(err(b"ERR FT.AGGREGATE does not support KNN queries"));
+    }
+    if let Ok(db) = u8::try_from(db_index) {
+        crate::shard::slice::with_shard(|s| {
+            if let Some(index) = s.text_store.get_index_for_db(&index_name, db) {
+                pipeline = for_index(&pipeline, index);
+            }
+        });
     }
     let (columns, everything) = columns(&pipeline);
     // `LOAD` and filters, then at most one `LIMIT`, can be answered as the

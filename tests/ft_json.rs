@@ -400,6 +400,38 @@ fn dialect_3_computes_with_plain_values() {
     }
 }
 
+/// Stages run in the order they are written, over the rows of every shard, and
+/// a quoted number is text beside a tag.
+#[test]
+fn stages_before_groupby_see_every_row() {
+    for shards in [1, 4] {
+        let dir = common::unique_test_dir("ft_json_stages");
+        let (_guard, mut c, _) = spawn(&dir, shards);
+        let schema = "$.g AS g TAG $.id AS id TAG $.n AS n NUMERIC";
+        send(&mut c, &format!("FT.CREATE idx ON JSON SCHEMA {schema}"));
+        for (n, id) in ["001", "1", "2", "3"].iter().enumerate() {
+            let doc = format!(r#"{{"g":"x","id":"{id}","n":{n}}}"#);
+            c.send(&["JSON.SET", &format!("j:{n}"), "$", &doc]);
+        }
+        let count = "GROUPBY 1 @g REDUCE COUNT 0 AS c";
+        for (stages, want) in [
+            ("", Some("4")),
+            ("SORTBY 2 @n ASC LIMIT 0 3", Some("3")),
+            ("SORTBY 2 @n ASC LIMIT 0 1 FILTER @n==1", None),
+            ("FILTER @n==1 SORTBY 2 @n ASC LIMIT 0 1", Some("1")),
+            ("FILTER @id=='1'", Some("1")),
+            ("FILTER @id==1", Some("2")),
+            ("FILTER @n=='1.0'", Some("1")),
+            ("FILTER @n<'10'", Some("4")),
+        ] {
+            let reply = send(&mut c, &format!("FT.AGGREGATE idx * {stages} {count}"));
+            let got = reply.trim_end().rsplit("\r\n").next();
+            let got = got.filter(|_| reply.contains("\r\nc\r\n"));
+            assert_eq!(got, want, "{shards} shards, {stages}: {reply}");
+        }
+    }
+}
+
 /// An index without PREFIX covers every JSON document, also after a restart,
 /// and a vector removed from a document leaves the index.
 #[test]

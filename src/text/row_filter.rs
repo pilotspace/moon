@@ -71,6 +71,14 @@ impl RowFilter {
         self.0.each_field(f);
     }
 
+    /// The same filter for an index whose fields hold numbers where `numeric`
+    /// says so: a quoted number compares with those as a number. With any other
+    /// field it compares as text, so that the tag `001` is not `'1'`.
+    #[must_use]
+    pub fn for_fields(&self, numeric: &impl Fn(&Bytes) -> bool) -> Self {
+        Self(self.0.for_fields(numeric))
+    }
+
     #[must_use]
     pub fn accepts(&self, row: &AggregateRow) -> bool {
         self.0.holds(row)
@@ -96,6 +104,23 @@ impl Expr {
         }
     }
 
+    fn for_fields(&self, numeric: &impl Fn(&Bytes) -> bool) -> Self {
+        let all = |list: &[Self]| list.iter().map(|e| e.for_fields(numeric)).collect();
+        let beside = |one: &Operand, other: &Operand| match (one, other) {
+            (Operand::Text(t), Operand::Field(name)) if numeric(name) => {
+                number_in(t).map_or_else(|| one.clone(), Operand::Number)
+            }
+            _ => one.clone(),
+        };
+        match self {
+            Self::Any(list) => Self::Any(all(list)),
+            Self::All(list) => Self::All(all(list)),
+            Self::Not(e) => Self::Not(Box::new(e.for_fields(numeric))),
+            Self::Compare(a, cmp, b) => Self::Compare(beside(a, b), *cmp, beside(b, a)),
+            Self::Exists(_) | Self::Truthy(_) => self.clone(),
+        }
+    }
+
     fn holds(&self, row: &AggregateRow) -> bool {
         match self {
             Self::Any(any) => any.iter().any(|e| e.holds(row)),
@@ -103,11 +128,17 @@ impl Expr {
             Self::Not(e) => !e.holds(row),
             Self::Exists(name) => row_get(row, name).is_some_and(|v| !is_null(v)),
             Self::Compare(a, cmp, b) => {
+                let quoted = [a, b].iter().any(|o| matches!(o, Operand::Text(_)));
                 let (a, b) = (a.value(row), b.value(row));
                 let order = match (is_null(&a), is_null(&b)) {
                     (true, true) => Some(Ordering::Equal),
                     (true, false) | (false, true) => None,
-                    (false, false) => compare(&a, &b),
+                    (false, false) => match (&a, &b) {
+                        (AggregateValue::Str(a), AggregateValue::Str(b)) if quoted => {
+                            Some(a.cmp(b))
+                        }
+                        _ => compare(&a, &b),
+                    },
                 };
                 match (cmp, order) {
                     (Cmp::Ne, None) => true,
@@ -393,6 +424,24 @@ mod tests {
         ] {
             let filter = RowFilter::parse(text.as_bytes()).expect(text);
             assert_eq!(filter.accepts(&row()), want, "{text}");
+        }
+    }
+
+    /// As Redis 8: see `RowFilter::for_fields`.
+    #[test]
+    fn a_quoted_number_is_text_except_beside_a_numeric_field() {
+        for (text, as_text, as_number) in [
+            ("@n == '3'", true, true),
+            ("@n == '3.0'", false, true),
+            ("'03' == @n", false, true),
+            ("@n < '10'", false, true),
+            ("!(@n == '3.0') || @n == 'x'", true, false),
+            ("@count == '7'", true, true),
+        ] {
+            let filter = RowFilter::parse(text.as_bytes()).expect(text);
+            assert_eq!(filter.accepts(&row()), as_text, "{text}");
+            let filter = filter.for_fields(&|name| name.ends_with(b"n"));
+            assert_eq!(filter.accepts(&row()), as_number, "{text}");
         }
     }
 
