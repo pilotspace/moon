@@ -75,7 +75,7 @@ Authoritative source: `src/persistence/wal_v3/`.
 Authoritative source: `src/persistence/snapshot.rs`.
 
 - **Preamble (35 bytes):** `RRDSHARD` magic + version=2 + shard_id (u16 LE) + epoch (u64 LE) + last_lsn (u64 LE) + created_at_unix_ms (u64 LE).
-- **Body:** value-encoded keys + entries (custom RDB-style, supports listpack / intset / hashtable / sorted-set / stream encodings).
+- **Body:** value-encoded keys + entries (custom RDB-style, supports listpack / intset / hashtable / sorted-set / stream encodings). A JSON document is type tag 6 followed by its length-prefixed compact text; a binary from before the JSON type cannot read a file that holds one.
 - **Blocks:** the body is a sequence of database selectors (`0xFE | db u8`) and
   segment blocks (`0xFD | seg_idx u32 | entry_count u32 | entries | crc32 u32`,
   the CRC over the entries). `seg_idx` is informational; readers only log it.

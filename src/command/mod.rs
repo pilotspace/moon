@@ -19,6 +19,7 @@ pub mod identity;
 pub mod info_reclamation;
 pub mod info_sections;
 pub mod introspect;
+pub mod json;
 pub mod key;
 pub mod key_extra;
 pub mod keyspace;
@@ -213,6 +214,13 @@ fn dispatch_inner_unchecked(
     #[inline(always)]
     fn resp(f: Frame) -> DispatchResult {
         DispatchResult::Response(f)
+    }
+
+    // No other command starts with a `j`.
+    if b0 == b'j'
+        && let Some(reply) = json::dispatch(db, cmd, args)
+    {
+        return resp(reply);
     }
 
     match (len, b0) {
@@ -1263,7 +1271,8 @@ pub fn is_dispatch_read_supported(cmd: &[u8]) -> bool {
     let b0 = cmd[0] | 0x20;
     matches!(
         (len, b0),
-        (3, b'g')  // GET
+        (_, b'j') // JSON.*
+        | (3, b'g')  // GET
         | (3, b'l')  // LCS
         | (3, b't')  // TTL
         | (4, b'd')  // DUMP
@@ -1370,6 +1379,13 @@ fn dispatch_read_inner_unchecked(
     #[inline(always)]
     fn resp(f: Frame) -> DispatchResult {
         DispatchResult::Response(f)
+    }
+
+    // No other command starts with a `j`.
+    if b0 == b'j'
+        && let Some(reply) = json::dispatch_read(db, cmd, args, now_ms)
+    {
+        return resp(reply);
     }
 
     match (len, b0) {

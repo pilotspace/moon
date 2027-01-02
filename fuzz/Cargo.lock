@@ -1276,6 +1276,7 @@ dependencies = [
  "bytes",
  "libfuzzer-sys",
  "moon",
+ "serde_json",
  "tempfile",
 ]
 
@@ -1819,6 +1820,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash 0.2.0",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

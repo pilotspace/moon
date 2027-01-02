@@ -52,6 +52,7 @@ pub mod error;
 #[cfg(feature = "graph")]
 pub mod graph;
 pub mod io;
+pub mod json;
 pub mod memory_ctl;
 pub mod monitor;
 pub mod mq;

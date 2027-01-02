@@ -146,8 +146,8 @@ fn find_cross_shard_pair(port: u16) -> Option<(String, String)> {
     for i in 0..64 {
         let (a, b) = (format!("wc:a{i}"), format!("wc:b{i}"));
         cmd(&mut s, &["MULTI"]);
-        cmd(&mut s, &["GET", &a]);
-        cmd(&mut s, &["GET", &b]);
+        // One command over both: a plain batch of two would be split.
+        cmd(&mut s, &["MGET", &a, &b]);
         let r = cmd(&mut s, &["EXEC"]);
         if text(&r).contains("CROSSSLOT") {
             return Some((a, b));
@@ -464,7 +464,7 @@ fn wc10_a_cross_shard_watch_is_refused() {
     let (_g, port, _d) = server(4);
     let Some((ka, kb)) = find_cross_shard_pair(port) else {
         panic!(
-            "no cross-shard key pair found in 64 tries at shards=4 — the oracle (a MULTI body spanning shards answering CROSSSLOT) did not fire, so this test cannot prove anything"
+            "no cross-shard key pair found in 64 tries at shards=4 — the oracle (an MGET over two shards in MULTI answering CROSSSLOT) did not fire, so this test cannot prove anything"
         );
     };
 

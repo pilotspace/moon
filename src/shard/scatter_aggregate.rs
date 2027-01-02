@@ -86,6 +86,13 @@ pub async fn scatter_text_aggregate(
         return result;
     }
 
+    let pipeline = crate::shard::slice::with_shard(|s| {
+        match s.text_store.get_index_for_db(&index_name, db_index) {
+            Some(index) => crate::command::vector_search::ft_aggregate::for_index(&pipeline, index),
+            None => pipeline,
+        }
+    });
+
     // ─── Phase 1: scatter partial-aggregate to every shard ────────────────
     let mut receivers: Vec<channel::OneshotReceiver<Frame>> =
         Vec::with_capacity(num_shards.saturating_sub(1));
@@ -169,16 +176,19 @@ pub async fn scatter_text_aggregate(
 
     let merged_rows = merge_partial_states(shard_partials, &groupby_fields, &reducers);
 
-    // Apply only the global (post-GROUPBY) stages: SORTBY, LIMIT. FILTER is
-    // a NO-OP in v1 (Plan 01) but preserved for future inline evaluation.
-    // APPLY is rejected at parse time so it never reaches here.
+    // The shards ran everything up to GROUPBY; SORTBY and LIMIT are global
+    // wherever they stand.
+    let mut grouped = false;
     let post_pipeline: Vec<AggregateStep> = pipeline
         .iter()
-        .filter(|s| {
-            matches!(
-                s,
-                AggregateStep::SortBy { .. } | AggregateStep::Limit { .. }
-            )
+        .filter(|s| match s {
+            AggregateStep::GroupBy { .. } => {
+                grouped = true;
+                false
+            }
+            AggregateStep::Filter(_) => grouped,
+            AggregateStep::SortBy { .. } | AggregateStep::Limit { .. } => true,
+            _ => false,
         })
         .cloned()
         .collect();

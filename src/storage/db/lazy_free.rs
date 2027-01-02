@@ -158,6 +158,7 @@ pub(crate) fn lazy_free_weight(entry: &Entry) -> Option<usize> {
         RedisValueRef::SortedSetBPTree { members, .. } => members.len(),
         RedisValueRef::Stream(s) => s.entries.len(),
         RedisValueRef::String(_)
+        | RedisValueRef::Json(_)
         | RedisValueRef::HashListpack(_)
         | RedisValueRef::ListListpack(_)
         | RedisValueRef::SetListpack(_)

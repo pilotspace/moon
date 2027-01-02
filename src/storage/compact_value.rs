@@ -70,6 +70,7 @@ const HEAP_TAG_LIST: usize = 2;
 const HEAP_TAG_SET: usize = 3;
 const HEAP_TAG_ZSET: usize = 4;
 const HEAP_TAG_STREAM: usize = 5;
+const HEAP_TAG_JSON: usize = 6;
 const HEAP_TAG_MASK: usize = 0x7;
 
 // The heap layout packs an 8-byte pointer into `payload[4..12]`; the
@@ -141,6 +142,8 @@ pub enum RedisValueRef<'a> {
     },
     SortedSetListpack(&'a Listpack),
     Stream(&'a StreamData),
+    /// A JSON document's serialized text.
+    Json(&'a Bytes),
 }
 
 impl<'a> RedisValueRef<'a> {
@@ -166,6 +169,7 @@ impl<'a> RedisValueRef<'a> {
             RedisValueRef::SortedSetBPTree { .. } => "skiplist",
             RedisValueRef::SortedSetListpack(_) => "listpack",
             RedisValueRef::Stream(_) => "stream",
+            RedisValueRef::Json(_) => "raw",
         }
     }
 }
@@ -279,6 +283,7 @@ impl CompactValue {
             | RedisValue::SortedSetBPTree { .. }
             | RedisValue::SortedSetListpack(_) => HEAP_TAG_ZSET,
             RedisValue::Stream(_) => HEAP_TAG_STREAM,
+            RedisValue::Json(_) => HEAP_TAG_JSON,
             RedisValue::String(_) => unreachable!(),
         };
 
@@ -514,6 +519,7 @@ impl CompactValue {
                 }
                 RedisValue::SortedSetListpack(lp) => RedisValueRef::SortedSetListpack(lp),
                 RedisValue::Stream(s) => RedisValueRef::Stream(s),
+                RedisValue::Json(text) => RedisValueRef::Json(text),
                 RedisValue::String(_) => unreachable!("strings never live in a Box<RedisValue>"),
             }
         }
@@ -707,6 +713,7 @@ impl CompactValue {
                 HEAP_TAG_SET => "set",
                 HEAP_TAG_ZSET => "zset",
                 HEAP_TAG_STREAM => "stream",
+                HEAP_TAG_JSON => crate::json::TYPE_NAME,
                 _ => "unknown",
             }
         }
@@ -716,6 +723,18 @@ impl CompactValue {
     #[inline]
     pub fn is_hash(&self) -> bool {
         !self.is_inline() && !self.is_heap_string() && self.heap_type_tag() == HEAP_TAG_HASH
+    }
+
+    /// Whether this value is a JSON document.
+    #[inline]
+    pub fn is_json(&self) -> bool {
+        self.is_collection() && self.heap_type_tag() == HEAP_TAG_JSON
+    }
+
+    /// Whether search indexes can hold this value: a hash or a JSON document.
+    #[inline]
+    pub fn is_indexable(&self) -> bool {
+        self.is_hash() || self.is_json()
     }
 
     /// Return a numeric type discriminant (0-7).

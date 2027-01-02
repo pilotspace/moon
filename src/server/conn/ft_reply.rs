@@ -19,6 +19,10 @@
 //! query gave it, and against a `VECTOR_RANGE` radius, a distance is what
 //! RediSearch means by it, `1 - cos`.
 //!
+//! The documents of an `ON JSON` index are read with `JSON.GET`: a name means
+//! the path it was declared with, and a document without `RETURN` is one field
+//! `$`.
+//!
 //! Not covered: `FT.SEARCH` inside `MULTI` or a script does not come through
 //! here.
 
@@ -47,6 +51,15 @@ pub(in crate::server::conn) enum ReplyPlan {
     /// `FT.INFO` on RESP3.
     InfoMap,
     Search(Box<SearchPlan>),
+    /// `FT.AGGREGATE` without `GROUPBY`: the engine only finds the documents.
+    #[cfg(feature = "text-index")]
+    Rows(Box<super::ft_rows::RowsPlan>),
+    /// `FT.AGGREGATE` with `GROUPBY`.
+    #[cfg(feature = "text-index")]
+    Groups {
+        cursor: bool,
+        resp3: bool,
+    },
 }
 
 /// One `RETURN` entry: the field and the name it is answered under.
@@ -88,6 +101,8 @@ pub(in crate::server::conn) struct SearchPlan {
     /// `LIMIT`, when it must be applied here rather than in the engine.
     page: Option<(usize, usize)>,
     resp3: bool,
+    /// How a JSON value is shown: see `json::schema::shown`.
+    dialect: u32,
 }
 
 impl ReplyPlan {
@@ -95,6 +110,17 @@ impl ReplyPlan {
     pub(in crate::server::conn) fn engine_args(&self) -> Option<&[Frame]> {
         match self {
             ReplyPlan::Search(p) => Some(&p.engine_args),
+            #[cfg(feature = "text-index")]
+            ReplyPlan::Rows(p) => Some(&p.engine_args),
+            _ => None,
+        }
+    }
+
+    /// The command to run, when it is not the client's.
+    pub(in crate::server::conn) fn engine_command(&self) -> Option<&'static [u8]> {
+        match self {
+            #[cfg(feature = "text-index")]
+            ReplyPlan::Rows(_) => Some(b"FT.SEARCH"),
             _ => None,
         }
     }
@@ -107,8 +133,20 @@ impl ReplyPlan {
 pub(in crate::server::conn) fn plan(
     cmd: &[u8],
     args: &[Frame],
+    db_index: usize,
     proto: u8,
 ) -> Result<ReplyPlan, Frame> {
+    #[cfg(feature = "text-index")]
+    if cmd.eq_ignore_ascii_case(b"FT.AGGREGATE") {
+        use super::ft_rows::Planned;
+        let resp3 = proto >= 3;
+        return Ok(match super::ft_rows::plan(args, db_index, resp3)? {
+            Planned::Rows(p) => ReplyPlan::Rows(p),
+            Planned::Groups { cursor } => ReplyPlan::Groups { cursor, resp3 },
+        });
+    }
+    #[cfg(not(feature = "text-index"))]
+    let _ = db_index;
     if proto >= 3 && cmd.eq_ignore_ascii_case(b"FT.INFO") {
         return Ok(ReplyPlan::InfoMap);
     }
@@ -147,6 +185,7 @@ fn plan_search(args: &[Frame], resp3: bool) -> Result<Option<SearchPlan>, Frame>
     let mut returned = None;
     let mut sort: Option<(Bytes, bool)> = None;
     let mut limit = None;
+    let mut dialect = 1;
     let (mut no_content, mut with_scores, mut fused) = (false, false, false);
 
     let mut i = 2;
@@ -195,11 +234,13 @@ fn plan_search(args: &[Frame], resp3: bool) -> Result<Option<SearchPlan>, Frame>
             span = counted().unwrap_or(0).saturating_add(2);
         } else if matches_keyword(arg, b"TAGS") {
             span = 3;
+        } else if matches_keyword(arg, b"DIALECT") {
+            span = 2;
+            dialect = counted().and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
         } else if matches_keyword(arg, b"HYBRID") || matches_keyword(arg, b"SPARSE") {
             fused = true;
         } else if [
-            &b"DIALECT"[..],
-            b"FILTER",
+            &b"FILTER"[..],
             b"SESSION",
             b"RANGE",
             b"AS_OF",
@@ -299,6 +340,7 @@ fn plan_search(args: &[Frame], resp3: bool) -> Result<Option<SearchPlan>, Frame>
         radius,
         page,
         resp3,
+        dialect,
     }))
 }
 
@@ -493,6 +535,19 @@ pub(in crate::server::conn) async fn finish(
     match plan {
         ReplyPlan::AsIs => reply,
         ReplyPlan::InfoMap => ft_info_resp3(reply),
+        #[cfg(feature = "text-index")]
+        ReplyPlan::Groups { cursor, resp3 } => super::ft_rows::finish_groups(reply, cursor, resp3),
+        #[cfg(feature = "text-index")]
+        ReplyPlan::Rows(plan) => {
+            let Frame::Array(items) = reply else {
+                return reply;
+            };
+            let (_, hits, _) = split_reply(items.to_vec());
+            let keys = hits.into_iter().map(|h| h.key).collect();
+            super::ft_rows::finish(*plan, keys, conn, ctx)
+                .await
+                .unwrap_or_else(|e| e)
+        }
         ReplyPlan::Search(plan) => finish_search(&plan, reply, conn, ctx)
             .await
             .unwrap_or_else(|e| e),
@@ -534,39 +589,53 @@ async fn finish_search(
         total = hits.len();
     }
 
-    let reach = Reach {
-        my_shard: ctx.shard_id,
-        num_shards: ctx.num_shards,
-        db_index: conn.selected_db,
-        shard_databases: &ctx.shard_databases,
-        dispatch_tx: &ctx.dispatch_tx,
-        spsc_notifiers: &ctx.spsc_notifiers,
-        cached_clock: &ctx.cached_clock,
-    };
+    let reach = reach(conn.selected_db, ctx);
     let keys_of = |hits: &[Hit]| -> Vec<Bytes> {
         hits.iter()
             .map(|h| workspace_key(conn.workspace_id.as_ref(), &h.key))
             .collect()
     };
 
+    let schema = json_schema(&plan.index, conn.selected_db);
+
     match &plan.order {
         Order::Engine => {}
         Order::Reversed => hits.reverse(),
         Order::Field { field, desc } => {
+            let mut shown: Vec<Frame> = Vec::new();
             let stored = if hits.iter().all(|h| h.said(field).is_some()) {
                 Vec::new()
+            } else if let Some(schema) = &schema {
+                // Sorted by the plain value, shown as the dialect has it.
+                let paths = [schema.resolve(field)];
+                let rows = read_paths(&reach, &keys_of(&hits), &paths, &[1, plan.dialect]).await?;
+                let (plain, as_shown) = rows
+                    .into_iter()
+                    .map(|row| {
+                        let mut row = row.unwrap_or_default().into_iter();
+                        let mut next = || row.next().unwrap_or(Frame::Null);
+                        (next(), next())
+                    })
+                    .unzip();
+                shown = as_shown;
+                plain
             } else {
                 let arg = [Frame::BulkString(field.clone())];
                 read_each(&reach, b"HGET", &keys_of(&hits), &arg).await?
             };
             let numeric =
                 stored.is_empty() || is_numeric_field(&plan.index, field, conn.selected_db);
+            let keep = schema.is_some() && plan.all_fields;
             let mut keyed: Vec<(Option<SortKey>, Hit)> = hits
                 .into_iter()
                 .enumerate()
-                .map(|(i, h)| {
+                .map(|(i, mut h)| {
                     let value = h.said(field).or_else(|| stored.get(i));
-                    (value.and_then(|v| SortKey::of(v, numeric)), h)
+                    let sort_key = value.and_then(|v| SortKey::of(v, numeric));
+                    if keep && let Some(v) = shown.get(i).filter(|v| **v != Frame::Null) {
+                        h.said.push((field.clone(), v.clone()));
+                    }
+                    (sort_key, h)
                 })
                 .collect();
             keyed.sort_by(|a, b| SortKey::order(&a.0, &b.0, *desc));
@@ -579,9 +648,16 @@ async fn finish_search(
 
     if plan.all_fields && !hits.is_empty() {
         let keys = keys_of(&hits);
-        let rows = read_each(&reach, b"HGETALL", &keys, &[]).await?;
+        let cmd: &'static [u8] = match schema {
+            Some(_) => b"JSON.GET",
+            None => b"HGETALL",
+        };
+        let rows = read_each(&reach, cmd, &keys, &[]).await?;
         for (hit, row) in hits.iter_mut().zip(rows) {
             hit.read = match row {
+                Frame::BulkString(text) if schema.is_some() => {
+                    vec![bulk(b"$"), Frame::BulkString(as_shown(text, plan.dialect))]
+                }
                 Frame::Array(pairs) => pairs.to_vec(),
                 Frame::Map(pairs) => pairs.into_iter().flat_map(|(k, v)| [k, v]).collect(),
                 _ => Vec::new(),
@@ -599,10 +675,19 @@ async fn finish_search(
             .all(|r| Some(&r.field) == plan.distance_name.as_ref());
         if !hits.is_empty() && !only_distance {
             let keys = keys_of(&hits);
-            let rows = read_each(&reach, b"HMGET", &keys, &wanted).await?;
-            for (hit, row) in hits.iter_mut().zip(rows) {
-                if let Frame::Array(values) = row {
-                    hit.read = values.to_vec();
+            if let Some(schema) = &schema {
+                let paths: Vec<Option<Bytes>> =
+                    returned.iter().map(|r| schema.resolve(&r.field)).collect();
+                let rows = read_paths(&reach, &keys, &paths, &[plan.dialect]).await?;
+                for (hit, row) in hits.iter_mut().zip(rows) {
+                    hit.read = row.unwrap_or_default();
+                }
+            } else {
+                let rows = read_each(&reach, b"HMGET", &keys, &wanted).await?;
+                for (hit, row) in hits.iter_mut().zip(rows) {
+                    if let Frame::Array(values) = row {
+                        hit.read = values.to_vec();
+                    }
                 }
             }
             total -= drop_vanished(&reach, &mut hits, &keys).await?;
@@ -613,6 +698,81 @@ async fn finish_search(
     } else {
         as_list(plan, total, hits, tail)
     })
+}
+
+/// How this connection reads the documents of database `db_index`.
+pub(super) fn reach(db_index: usize, ctx: &ConnectionContext) -> Reach<'_> {
+    Reach {
+        my_shard: ctx.shard_id,
+        num_shards: ctx.num_shards,
+        db_index,
+        shard_databases: &ctx.shard_databases,
+        dispatch_tx: &ctx.dispatch_tx,
+        spsc_notifiers: &ctx.spsc_notifiers,
+        cached_clock: &ctx.cached_clock,
+    }
+}
+
+/// A whole JSON document as the field `$`.
+fn as_shown(text: Bytes, dialect: u32) -> Bytes {
+    if dialect < 3 {
+        return text;
+    }
+    Bytes::from([b"[", text.as_ref(), b"]"].concat())
+}
+
+/// What each document has at each of `paths`, in order, as a reply of each of
+/// `dialects` shows it, one dialect after the other:
+/// `Null` for a path without a match, or a name that is none. `None` for a
+/// document that is gone.
+pub(super) async fn read_paths(
+    reach: &Reach<'_>,
+    keys: &[Bytes],
+    paths: &[Option<Bytes>],
+    dialects: &[u32],
+) -> Result<Vec<Option<Vec<Frame>>>, Frame> {
+    use crate::json::schema::shown;
+    use serde_json::Value;
+
+    let mut asked: Vec<Frame> = Vec::with_capacity(paths.len());
+    for path in paths.iter().flatten() {
+        let path = Frame::BulkString(path.clone());
+        if !asked.contains(&path) {
+            asked.push(path);
+        }
+    }
+    let nothing = || Some(vec![Frame::Null; paths.len() * dialects.len()]);
+    if asked.is_empty() {
+        return Ok(keys.iter().map(|_| nothing()).collect());
+    }
+    let rows = read_each(reach, b"JSON.GET", keys, &asked).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let Frame::BulkString(text) = row else {
+                return None;
+            };
+            // One path answers its matches, several an object of them by path.
+            let found = crate::json::parse(&text).unwrap_or(Value::Null);
+            let wanted = dialects
+                .iter()
+                .flat_map(|d| paths.iter().map(move |p| (*d, p)));
+            let row = wanted
+                .map(|(dialect, path)| {
+                    let path = path.as_ref().and_then(|p| std::str::from_utf8(p).ok());
+                    let matched = match (&found, path) {
+                        (_, None) => None,
+                        (Value::Array(all), Some(_)) => Some(all),
+                        (object, Some(path)) => object.get(path).and_then(Value::as_array),
+                    };
+                    matched
+                        .and_then(|m| shown(m, dialect))
+                        .map_or(Frame::Null, Frame::BulkString)
+                })
+                .collect();
+            Some(row)
+        })
+        .collect())
 }
 
 /// Remove the documents that expired or were deleted since the search matched
@@ -703,6 +863,19 @@ fn ranks_on_unit_sphere(plan: &SearchPlan, db: usize) -> bool {
                 let metric = named.map_or(idx.meta.metric, |f| f.metric);
                 metric != DistanceMetric::L2
             })
+    })
+}
+
+/// The schema of the searched index, when it is `ON JSON`.
+pub(super) fn json_schema(
+    index: &Bytes,
+    db: usize,
+) -> Option<std::sync::Arc<crate::json::schema::JsonSchema>> {
+    let db = u8::try_from(db).ok()?;
+    crate::shard::slice::with_shard(|s| {
+        s.text_store
+            .get_index_for_db(index, db)
+            .and_then(|idx| idx.json.clone())
     })
 }
 

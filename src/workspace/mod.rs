@@ -311,6 +311,10 @@ pub fn workspace_rewrite_args(
         if cmd.eq_ignore_ascii_case(b"FT._LIST") {
             return Ok(args.to_vec());
         }
+        // `FT.CURSOR READ|DEL index id`.
+        if cmd.eq_ignore_ascii_case(b"FT.CURSOR") {
+            return Ok(prefix_at(args, &[1], ws_id));
+        }
         return Ok(prefix_at(args, &[0], ws_id));
     }
     if cmd.len() > 6 && cmd[..6].eq_ignore_ascii_case(b"GRAPH.") {
@@ -773,6 +777,16 @@ mod tests {
         );
         // Query unchanged
         assert_eq!(extract_bs(&result[1]), b"*");
+    }
+
+    #[test]
+    fn test_rewrite_args_ft_cursor() {
+        let ws = WorkspaceId::from_bytes([0u8; 16]);
+        let args = vec![bs(b"READ"), bs(b"myindex"), bs(b"7")];
+        let result = expect_rewrite(b"FT.CURSOR", &args, &ws);
+        assert_eq!(extract_bs(&result[0]), b"READ");
+        assert!(extract_bs(&result[1]).ends_with(b"}:myindex"));
+        assert_eq!(extract_bs(&result[2]), b"7");
     }
 
     #[test]

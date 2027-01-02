@@ -605,6 +605,8 @@ fn main() -> anyhow::Result<()> {
     )
     .map_err(|e| anyhow::anyhow!(e))?;
     moon::shard::db_plane::set_cross_shard_fast_path(fast_path_on);
+    moon::server::conn::txn_split::set_mode(&config.multi_exec_cross_shard)
+        .map_err(|e| anyhow::anyhow!(e))?;
     // The read dispatch site lives in `handler_monoio`. On the tokio leg
     // `handler_sharded` still routes every cross-shard READ through SPSC, so an
     // explicit `on` there only affects WATCH's version snapshot (moon#1183,

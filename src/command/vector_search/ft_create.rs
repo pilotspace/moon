@@ -41,9 +41,16 @@ pub fn ft_create(
         None => return Frame::Error(Bytes::from_static(b"ERR invalid index name")),
     };
 
-    // Parse ON HASH
-    if !matches_keyword(&args[1], b"ON") || !matches_keyword(&args[2], b"HASH") {
-        return Frame::Error(Bytes::from_static(b"ERR expected ON HASH"));
+    // Parse ON HASH | JSON
+    let on_json = matches_keyword(&args[2], b"JSON");
+    if !matches_keyword(&args[1], b"ON") || !(on_json || matches_keyword(&args[2], b"HASH")) {
+        return Frame::Error(Bytes::from_static(b"ERR expected ON HASH or ON JSON"));
+    }
+    #[cfg(not(feature = "text-index"))]
+    if on_json {
+        return Frame::Error(Bytes::from_static(
+            b"ERR ON JSON requires the text-index feature",
+        ));
     }
 
     // Parse PREFIX count prefix...
@@ -67,9 +74,16 @@ pub fn ft_create(
         }
     }
 
+    // An index without PREFIX covers every document. For hashes an empty list
+    // has long meant that to text fields only, and no key to vector fields.
+    if on_json && prefixes.is_empty() {
+        prefixes.push(Bytes::new());
+    }
+
     // Parse optional BM25 parameters before SCHEMA keyword
     let mut bm25_k1: f32 = 1.2;
     let mut bm25_b: f32 = 0.75;
+    let mut no_stop_words = false;
     while pos < args.len() && !matches_keyword(&args[pos], b"SCHEMA") {
         if matches_keyword(&args[pos], b"BM25_K1") {
             pos += 1;
@@ -122,6 +136,23 @@ pub fn ft_create(
                 }
                 _ => return Frame::Error(Bytes::from_static(b"ERR invalid SCORE value")),
             }
+        } else if matches_keyword(&args[pos], b"STOPWORDS") {
+            // The list itself is fixed; leaving it out altogether is what
+            // clients ask for when they match identifiers.
+            match args.get(pos + 1).and_then(parse_u32) {
+                Some(0) => {
+                    no_stop_words = true;
+                    pos += 2;
+                }
+                Some(_) => {
+                    return Frame::Error(Bytes::from_static(
+                        b"ERR STOPWORDS other than 0 is not supported",
+                    ));
+                }
+                None => {
+                    return Frame::Error(Bytes::from_static(b"ERR invalid STOPWORDS count"));
+                }
+            }
         } else {
             break;
         }
@@ -151,17 +182,36 @@ pub fn ft_create(
 
     #[cfg_attr(not(feature = "text-index"), allow(unused_mut, unused_variables))]
     let mut field_order: Vec<Bytes> = Vec::new();
+    let mut json_sources: Vec<(Bytes, Bytes)> = Vec::new();
     // Loop: parse one or more field definitions until args exhausted
     while pos < args.len() {
-        let field_name = match extract_bulk(&args[pos]) {
+        let source = match extract_bulk(&args[pos]) {
             Some(b) => b,
             None => return Frame::Error(Bytes::from_static(b"ERR invalid field name")),
         };
         pos += 1;
+        // `<path> AS <alias>`: past this point a JSON field goes by its alias.
+        let mut field_name = source.clone();
+        if on_json {
+            if args.get(pos).is_some_and(|a| matches_keyword(a, b"AS")) {
+                field_name = match args.get(pos + 1).and_then(extract_bulk) {
+                    Some(b) => b,
+                    None => return Frame::Error(Bytes::from_static(b"ERR AS requires a name")),
+                };
+                pos += 2;
+            }
+            if json_sources.iter().any(|(name, _)| *name == field_name) {
+                return Frame::Error(Bytes::from_static(b"ERR duplicate field in SCHEMA"));
+            }
+            json_sources.push((field_name.clone(), source));
+        }
         field_order.push(field_name.clone());
 
         // Check for SPARSE field type
         if pos < args.len() && matches_keyword(&args[pos], b"SPARSE") {
+            if on_json {
+                return Frame::Error(Bytes::from_static(b"ERR SPARSE fields require ON HASH"));
+            }
             pos += 1;
             // Parse optional DIM parameter for sparse field
             let mut sparse_dim: u32 = 30000; // default SPLADE vocab size
@@ -235,7 +285,11 @@ pub fn ft_create(
         #[cfg(feature = "text-index")]
         if pos < args.len() && matches_keyword(&args[pos], b"TAG") {
             pos += 1;
-            let mut separator: u8 = b',';
+            let mut separator: u8 = if on_json {
+                crate::json::schema::NO_SEPARATOR
+            } else {
+                b','
+            };
             let mut case_sensitive = false;
             let mut sortable = false;
             let mut noindex = false;
@@ -385,6 +439,23 @@ pub fn ft_create(
         ));
     }
 
+    #[cfg(feature = "text-index")]
+    let json = if on_json {
+        match json_schema(
+            json_sources,
+            &tag_field_defs,
+            &numeric_field_defs,
+            &vector_fields,
+        ) {
+            Ok(schema) => Some(std::sync::Arc::new(schema)),
+            Err(e) => return e,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "text-index"))]
+    let _ = (json_sources, no_stop_words);
+
     // TEXT / TAG / NUMERIC-only index (no VECTOR, no SPARSE): create TextIndex without VectorIndex.
     // Plan 152-06 extended this branch for TAG-only; Plan 152-07 extends it for NUMERIC-only /
     // mixed TAG+NUMERIC / TEXT+NUMERIC schemas.
@@ -411,6 +482,8 @@ pub fn ft_create(
             );
             text_index.db_index = db_index;
             text_index.field_order = field_order;
+            text_index.json = json;
+            text_index.set_no_stop_words(no_stop_words);
             let created = index_name.clone();
             if let Err(e) = text_store.create_index(index_name, text_index) {
                 let mut buf = Vec::with_capacity(4 + e.len());
@@ -517,6 +590,10 @@ pub fn ft_create(
     };
 
     let index_name_clone = meta.name.clone();
+    // A name taken by a text-only index: neither half may be created.
+    if text_store.get_index(&index_name_clone).is_some() {
+        return Frame::Error(Bytes::from_static(b"ERR Index already exists"));
+    }
     match store.create_index(meta) {
         Ok(()) => {
             // Wire up sparse field stores after index creation
@@ -537,6 +614,7 @@ pub fn ft_create(
             if !text_field_defs.is_empty()
                 || !tag_field_defs.is_empty()
                 || !numeric_field_defs.is_empty()
+                || json.is_some()
             {
                 let bm25_config = crate::text::types::BM25Config {
                     k1: bm25_k1,
@@ -552,6 +630,8 @@ pub fn ft_create(
                 );
                 text_index.db_index = db_index;
                 text_index.field_order = field_order;
+                text_index.json = json;
+                text_index.set_no_stop_words(no_stop_words);
                 if let Err(e) = text_store.create_index(index_name_clone.clone(), text_index) {
                     // Log but don't fail — vector index already created
                     tracing::warn!("Failed to create text index: {}", e);
@@ -568,6 +648,40 @@ pub fn ft_create(
             Frame::Error(Bytes::from(buf))
         }
     }
+}
+
+/// The schema that reads `sources`, `(name, path)` in declared order, each as
+/// what its field was declared.
+#[cfg(feature = "text-index")]
+fn json_schema(
+    sources: Vec<(Bytes, Bytes)>,
+    tags: &[crate::text::types::TagFieldDef],
+    numerics: &[crate::text::types::NumericFieldDef],
+    vectors: &[VectorFieldMeta],
+) -> Result<crate::json::schema::JsonSchema, Frame> {
+    use crate::json::schema::{FieldKind, JsonField, JsonSchema};
+    let mut fields = Vec::with_capacity(sources.len());
+    for (name, source) in sources {
+        let kind = if let Some(t) = tags.iter().find(|t| t.field_name == name) {
+            FieldKind::Tag {
+                separator: t.separator,
+            }
+        } else if numerics.iter().any(|n| n.field_name == name) {
+            FieldKind::Numeric
+        } else if let Some(v) = vectors.iter().find(|v| v.field_name == name) {
+            FieldKind::Vector { dim: v.dimension }
+        } else {
+            FieldKind::Text
+        };
+        let shown = source.clone();
+        let field = JsonField::new(name, source, kind).ok_or_else(|| {
+            let mut msg = b"ERR invalid JSON path: ".to_vec();
+            msg.extend_from_slice(&shown);
+            Frame::Error(Bytes::from(msg))
+        })?;
+        fields.push(field);
+    }
+    Ok(JsonSchema { fields })
 }
 
 /// How many vectors a `FLAT` field holds in the linear-scan segment before its

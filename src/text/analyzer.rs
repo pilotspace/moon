@@ -126,6 +126,12 @@ impl AnalyzerPipeline {
         }
     }
 
+    /// Keep stop words (`STOPWORDS 0`).
+    #[cfg(feature = "text-index")]
+    pub fn keep_stop_words(&mut self) {
+        self.stop_words.clear();
+    }
+
     /// Whether this pipeline has a stemmer configured.
     fn has_stemmer(&self) -> bool {
         #[cfg(feature = "text-index")]
@@ -273,6 +279,88 @@ enum StemSlot {
     Stemmed(String),
 }
 
+/// Record the words of `text`, which starts at byte `offset` of the analysed
+/// string. `pos` counts every word, the ones too short to keep included.
+#[cfg(feature = "text-index")]
+fn push_words(text: &str, offset: usize, pos: &mut u32, spans: &mut Vec<Span>) {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    for (start, word) in text.unicode_word_indices() {
+        if word.len() >= MIN_TOKEN_LEN {
+            spans.push(Span {
+                start: offset + start,
+                end: offset + start + word.len(),
+                pos: *pos,
+            });
+        }
+        *pos += 1;
+    }
+}
+
+/// Segment text that holds backslashes. As in RediSearch, a backslash before
+/// a punctuation character makes that character part of the word:
+/// `users\.u\-1` is the single word `users.u-1`, which the query
+/// `users\.u\-1` names. Any other backslash separates words as usual.
+///
+/// Returns the text the spans point into, with those escapes removed.
+#[cfg(feature = "text-index")]
+fn segment_escaped(text: &str) -> (String, Vec<Span>) {
+    let mut out = String::with_capacity(text.len());
+    let mut spans = Vec::new();
+    let mut pos = 0u32;
+    // Start, in `out`, of the text not yet segmented, and of the current run
+    // of word characters. `escaped` tells whether that run holds an escape.
+    let (mut pending, mut run, mut escaped) = (0usize, 0usize, false);
+    let mut chars = text.chars().peekable();
+    loop {
+        let next = chars.next();
+        let literal = match next {
+            Some('\\') => chars.next_if(char::is_ascii_punctuation),
+            _ => None,
+        };
+        if let Some(c) = literal {
+            out.push(c);
+            escaped = true;
+            continue;
+        }
+        if let Some(c) = next.filter(|c| c.is_alphanumeric() || *c == '_') {
+            out.push(c);
+            continue;
+        }
+        // `don't`, `a.b` and `3.5` are one word without any escape.
+        if let Some(c) = next.filter(|c| matches!(c, '\'' | '’' | '.')) {
+            let sides = (out[run..].chars().next_back(), chars.peek());
+            if matches!(sides, (Some(a), Some(b))
+                if (a.is_alphabetic() && b.is_alphabetic()) || (a.is_numeric() && b.is_numeric()))
+            {
+                out.push(c);
+                continue;
+            }
+        }
+        // The run ends here.
+        if escaped {
+            push_words(&out[pending..run], pending, &mut pos, &mut spans);
+            if out.len() - run >= MIN_TOKEN_LEN {
+                spans.push(Span {
+                    start: run,
+                    end: out.len(),
+                    pos,
+                });
+            }
+            pos += 1;
+            pending = out.len();
+            escaped = false;
+        }
+        match next {
+            Some(c) => out.push(c),
+            None => break,
+        }
+        run = out.len();
+    }
+    push_words(&out[pending..], pending, &mut pos, &mut spans);
+    (out, spans)
+}
+
 #[cfg(feature = "text-index")]
 impl AnalyzedText {
     /// Normalize (NFKD, strip combining marks, lowercase) and segment
@@ -280,7 +368,6 @@ impl AnalyzedText {
     /// pass [`segment_passes`] counts.
     pub fn segment(text: &str) -> Self {
         use unicode_normalization::UnicodeNormalization;
-        use unicode_segmentation::UnicodeSegmentation;
 
         note_segment_pass();
         let normalized: String = text
@@ -289,19 +376,13 @@ impl AnalyzedText {
             .collect();
         // `str::to_lowercase`, not per-char: it applies the final-sigma rule.
         let lowered = normalized.to_lowercase();
-        let base = lowered.as_ptr() as usize;
-        let mut spans = Vec::new();
-        for (pos, word) in lowered.unicode_words().enumerate() {
-            if word.len() < MIN_TOKEN_LEN {
-                continue;
-            }
-            let start = word.as_ptr() as usize - base;
-            spans.push(Span {
-                start,
-                end: start + word.len(),
-                pos: pos as u32,
-            });
-        }
+        let (lowered, spans) = if lowered.contains('\\') {
+            segment_escaped(&lowered)
+        } else {
+            let mut spans = Vec::new();
+            push_words(&lowered, 0, &mut 0, &mut spans);
+            (lowered, spans)
+        };
         let english = spans.iter().map(|_| StemSlot::Pending).collect();
         Self {
             lowered,

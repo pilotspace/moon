@@ -319,7 +319,8 @@ fn scripts_in_multi_run_at_exec_4_shards() {
 fn cross_shard_body_with_a_script_is_refused_whole() {
     let dir = scratch("moon-894-xs");
     let (_srv, port) = start(&dir, 4, false);
-    // Find two tags the server itself calls cross-shard for a plain body.
+    // Find two tags the server itself calls cross-shard: one command
+    // with keys on both is refused, where a batch of plain ones is split.
     let mut pair = None;
     'outer: for a in TAGS_4 {
         for b in TAGS_4 {
@@ -327,8 +328,7 @@ fn cross_shard_body_with_a_script_is_refused_whole() {
                 continue;
             }
             let (ka, kb) = (format!("{{{a}}}probe"), format!("{{{b}}}probe"));
-            if multi_exec(port, &[&["SET", &ka, "1"], &["SET", &kb, "1"]]).starts_with("-CROSSSLOT")
-            {
+            if multi_exec(port, &[&["MSET", &ka, "1", &kb, "1"]]).starts_with("-CROSSSLOT") {
                 pair = Some((a, b));
                 break 'outer;
             }

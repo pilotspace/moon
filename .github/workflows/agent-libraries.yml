@@ -1,5 +1,5 @@
 name: Agent libraries
-# RedisVL, LangChain and Mem0, unmodified, against moon on 1 and 4 shards.
+# RedisVL, LangChain, LangGraph and Mem0, unmodified, against moon on 1 and 4 shards.
 on:
   pull_request:
     paths:

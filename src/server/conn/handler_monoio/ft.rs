@@ -160,7 +160,13 @@ pub(super) async fn try_handle_ft_command(
     // happens only when an FT.* command actually executes — never on the
     // name-mismatch fast path above — and is noise next to the search itself.
     Box::pin(async move {
-        let plan = match ft_reply::plan(cmd, cmd_args, conn.protocol_version) {
+        #[cfg(feature = "text-index")]
+        if cmd.eq_ignore_ascii_case(b"FT.CURSOR") {
+            let reply = crate::server::conn::ft_rows::cursor_command(cmd_args, conn, ctx).await;
+            responses.push(reply);
+            return true;
+        }
+        let plan = match ft_reply::plan(cmd, cmd_args, conn.selected_db, conn.protocol_version) {
             Ok(plan) => plan,
             Err(err_frame) => {
                 responses.push(err_frame);
@@ -168,6 +174,7 @@ pub(super) async fn try_handle_ft_command(
             }
         };
         let args = plan.engine_args().unwrap_or(cmd_args);
+        let cmd = plan.engine_command().unwrap_or(cmd);
         let handled = ft_command_inner(cmd, args, frame, conn, ctx, responses).await;
         crate::shard::slice::with_shard(crate::shard::index_backfill::first_slice);
         if handled && let Some(reply) = responses.pop() {

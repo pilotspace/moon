@@ -476,6 +476,18 @@ pub struct ServerConfig {
     #[arg(long = "cross-shard-fast-path", default_value = "auto")]
     pub cross_shard_fast_path: String,
 
+    /// What EXEC does with a transaction whose keys live on several shards.
+    /// `split` runs it shard by shard: each shard's commands are atomic, the
+    /// transaction as a whole is not. `refuse` answers CROSSSLOT and runs
+    /// nothing. WATCH and scripts are refused in both modes, and keys that
+    /// share a `{tag}` always run as one atomic transaction.
+    #[arg(
+        long = "multi-exec-cross-shard",
+        default_value = "split",
+        value_parser = ["split", "refuse"]
+    )]
+    pub multi_exec_cross_shard: String,
+
     // ── MoonStore v2: Disk Offload ──────────────────────────────────
     /// Enable disk offload (tiered storage: RAM -> mmap -> NVMe).
     ///

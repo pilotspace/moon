@@ -272,6 +272,8 @@ pub enum RedisValue {
     },
     SortedSetListpack(Listpack),
     Stream(Box<StreamData>),
+    /// A JSON document, kept as its serialized text (see `crate::json`).
+    Json(Bytes),
 }
 
 /// 40 bytes as measured: the widest inline payload is 32 (`String(Bytes)`,
@@ -296,6 +298,7 @@ impl RedisValue {
             | RedisValue::SortedSetBPTree { .. }
             | RedisValue::SortedSetListpack(_) => "zset",
             RedisValue::Stream(_) => "stream",
+            RedisValue::Json(_) => crate::json::TYPE_NAME,
         }
     }
 
@@ -323,6 +326,7 @@ impl RedisValue {
             RedisValue::SortedSetBPTree { .. } => "skiplist",
             RedisValue::SortedSetListpack(_) => "listpack",
             RedisValue::Stream(_) => "stream",
+            RedisValue::Json(_) => "raw",
         }
     }
 
@@ -358,6 +362,7 @@ impl RedisValue {
             // Deliberately unboxed: the hot string path and the compact
             // encodings small collections live in. Nothing extra to bill.
             RedisValue::String(_)
+            | RedisValue::Json(_)
             | RedisValue::List(_)
             | RedisValue::HashListpack(_)
             | RedisValue::ListListpack(_)
@@ -377,6 +382,7 @@ impl RedisValue {
     fn contents_bytes(&self) -> usize {
         match self {
             RedisValue::String(b) => b.len(),
+            RedisValue::Json(text) => crate::storage::mem_size::size_class(text.len()),
             RedisValue::Hash(map) => map
                 .iter()
                 .map(|(k, v)| crate::storage::db::hash_field_cost(k, v))
@@ -743,6 +749,16 @@ impl CompactEntry {
     pub fn new_string(value: Bytes) -> CompactEntry {
         CompactEntry {
             value: CompactValue::from_redis_value(RedisValue::String(value)),
+            ttl_ms: 0,
+            metadata: AtomicU32::new(pack_metadata_u32(INITIAL_VERSION, LFU_INIT_VAL)),
+            last_access_secs: AtomicU32::new(current_secs()),
+        }
+    }
+
+    /// Create a JSON entry from a document's compact text.
+    pub fn new_json(text: Bytes) -> CompactEntry {
+        CompactEntry {
+            value: CompactValue::from_redis_value(RedisValue::Json(text)),
             ttl_ms: 0,
             metadata: AtomicU32::new(pack_metadata_u32(INITIAL_VERSION, LFU_INIT_VAL)),
             last_access_secs: AtomicU32::new(current_secs()),

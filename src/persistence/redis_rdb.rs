@@ -46,6 +46,14 @@ const RDB_TYPE_LIST: u8 = 1;
 const RDB_TYPE_SET: u8 = 2;
 const RDB_TYPE_HASH: u8 = 4;
 const RDB_TYPE_ZSET_2: u8 = 5;
+/// A module's value: module id, tagged fields, end mark.
+const RDB_TYPE_MODULE_2: u8 = 7;
+/// RedisJSON's module id, `ReJSON-RL` packed 6 bits a character, with its
+/// encoding version 3 (the document as JSON text) in the low 10 bits. Redis
+/// itself writes version 4, which is CBOR, and still reads 3.
+const REJSON_MODULE_ID: u64 = 0x45e2_5238_df91_2c03;
+const MODULE_OPCODE_EOF: u64 = 0;
+const MODULE_OPCODE_STRING: u64 = 5;
 /// Moon-private extension type tag (real Redis reserves 6-18 and uses 19+ for
 /// native stream listpack encodings; this format is consumed ONLY by moon's
 /// own replica — see module docs — so a private tag well outside Redis's
@@ -455,6 +463,14 @@ pub(crate) fn write_typed_value_with(
                     .unwrap_or(0.0);
                 buf.extend_from_slice(&score.to_le_bytes());
             }
+        }
+        RedisValueRef::Json(text) => {
+            buf.push(RDB_TYPE_MODULE_2);
+            write_opt_key(buf, key);
+            write_length(buf, REJSON_MODULE_ID);
+            write_length(buf, MODULE_OPCODE_STRING);
+            write_redis_string(buf, text);
+            write_length(buf, MODULE_OPCODE_EOF);
         }
         RedisValueRef::Stream(stream) => {
             // Full-fidelity moon-private stream encoding (Wave B stage 2b) —
@@ -949,6 +965,24 @@ pub(crate) fn read_rdb_entry(
                 };
             }
             entry
+        }
+        RDB_TYPE_MODULE_2 => {
+            let (id, _) = read_length(cursor)?;
+            if id != REJSON_MODULE_ID {
+                bail!("unsupported module value {id:#018x}; only JSON as text is readable");
+            }
+            let (opcode, _) = read_length(cursor)?;
+            if opcode != MODULE_OPCODE_STRING {
+                bail!("JSON value starts with opcode {opcode}, not a string");
+            }
+            // The one place a document arrives from outside without having
+            // gone through a command, so it is checked here.
+            let doc = crate::json::parse(&read_redis_string(cursor)?)?;
+            let (end, _) = read_length(cursor)?;
+            if end != MODULE_OPCODE_EOF {
+                bail!("JSON value is not closed (opcode {end})");
+            }
+            Entry::new_json(crate::json::to_text(&doc))
         }
         RDB_TYPE_STREAM_MOON => {
             let (entry_count, _) = read_length(cursor)?;

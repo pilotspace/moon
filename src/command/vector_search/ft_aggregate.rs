@@ -7,9 +7,9 @@
 //!     [SORTBY <n> @f1 [ASC|DESC] ...]
 //!     [APPLY <expr> AS <alias>]   -- parse-time Frame::Error per D-04
 //!     [LIMIT offset count]
-//!     [FILTER "<expr>"]           -- v1: parsed & consumed as NO-OP. Primary filter path
-//!                                    in v1 is the query prefix (e.g. "@status:{open}").
-//!                                    Top-level FILTER-stage evaluation is deferred (I11).
+//!     [LOAD * | LOAD <n> @f1 [AS name] …]
+//!     [FILTER "<expr>"]           -- see `text::row_filter`
+//!     [WITHCURSOR [COUNT n] [MAXIDLE ms]]
 //! ```
 //!
 //! # Design invariants
@@ -21,9 +21,9 @@
 //!   a linear `else-if` chain in `spsc_handler::dispatch_vector_command` — NOT a `phf`
 //!   map. D-19's phf reference is superseded by RESEARCH §ARM's established pattern.
 //! - Per **D-20** ACL category is `@read + @search` (same as FT.SEARCH).
-//! - Per **I11 / AGG-02** top-level `FILTER` clause is PARSED (tokens consumed) but the
-//!   v1 executor treats it as a NO-OP; the primary filter path is the query-prefix
-//!   (e.g. `@status:{open}`). Top-level FILTER-stage evaluation is deferred.
+//! - A pipeline without GROUPBY answers documents, not groups; a connection runs
+//!   it page by page (`server::conn::ft_rows`) and it does not come here. Inside
+//!   `MULTI` it does.
 //!
 //! # DoS mitigations (threat model T-152-02-01)
 //! - `AGGREGATE_LIMIT_CAP = 100_000` clamps LIMIT count at parse time.
@@ -31,15 +31,19 @@
 
 #![cfg(feature = "text-index")]
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use smallvec::SmallVec;
 
 use crate::protocol::{Frame, FrameVec};
+use crate::storage::compact_value::RedisValueRef;
 use crate::storage::db::Database;
 use crate::text::aggregate::{
-    AggregateRow, AggregateStep, AggregateValue, ReducerFn, ReducerSpec, SortOrder,
-    execute_pipeline,
+    AggregateRow, AggregateStep, AggregateValue, Load, LoadField, ReducerFn, ReducerSpec,
+    SortOrder, execute_pipeline, strip_at,
 };
+use crate::text::row_filter::RowFilter;
 use crate::text::store::{TextIndex, TextStore};
 use crate::vector::store::VectorStore;
 
@@ -65,7 +69,31 @@ pub struct AggregateArgs {
     pub index_name: Bytes,
     pub query: Bytes,
     pub pipeline: Vec<AggregateStep>,
+    pub cursor: Option<CursorArgs>,
+    /// How JSON values are shown (`json::schema::shown`).
+    pub dialect: u32,
 }
+
+/// `WITHCURSOR [COUNT n] [MAXIDLE ms]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorArgs {
+    /// Rows per read.
+    pub count: usize,
+    /// How long an unread cursor is kept.
+    pub max_idle: std::time::Duration,
+}
+
+impl Default for CursorArgs {
+    fn default() -> Self {
+        Self {
+            count: 1000,
+            max_idle: MAX_IDLE,
+        }
+    }
+}
+
+/// RediSearch's longest `MAXIDLE`, and its default.
+const MAX_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Parse the raw RESP args for FT.AGGREGATE.
 ///
@@ -83,8 +111,11 @@ pub fn parse_aggregate_args(args: &[Frame]) -> Result<AggregateArgs, Frame> {
         .ok_or_else(|| Frame::Error(Bytes::from_static(b"ERR invalid query string")))?;
 
     let mut pipeline: Vec<AggregateStep> = Vec::new();
+    let mut cursor = None;
+    let mut dialect = 1;
     let mut i = 2;
     while i < args.len() {
+        let number = |at: usize| args.get(at).and_then(parse_u32);
         if matches_keyword(&args[i], b"GROUPBY") {
             i = parse_groupby(args, i + 1, &mut pipeline)?;
         } else if matches_keyword(&args[i], b"SORTBY") {
@@ -97,21 +128,50 @@ pub fn parse_aggregate_args(args: &[Frame]) -> Result<AggregateArgs, Frame> {
                 b"ERR APPLY stage not supported in v1",
             )));
         } else if matches_keyword(&args[i], b"FILTER") {
-            // I11 / AGG-02: v1 consumes the FILTER arg but evaluation is NO-OP.
-            // Primary filter path in v1 is the query-prefix. See module doc.
-            i += 1;
-            if i >= args.len() {
+            let Some(expression) = args.get(i + 1).and_then(extract_bulk) else {
                 return Err(Frame::Error(Bytes::from_static(
                     b"ERR FILTER requires an expression",
                 )));
-            }
-            // Validate the FILTER expression is a BulkString (consume it, no-op in v1).
-            if extract_bulk(&args[i]).is_none() {
-                return Err(Frame::Error(Bytes::from_static(
-                    b"ERR invalid FILTER expression",
-                )));
-            }
+            };
+            let filter = RowFilter::parse(&expression).map_err(|e| {
+                let mut msg = b"ERR ".to_vec();
+                msg.extend_from_slice(e.as_bytes());
+                Frame::Error(Bytes::from(msg))
+            })?;
+            pipeline.push(AggregateStep::Filter(Arc::new(filter)));
+            i += 2;
+        } else if matches_keyword(&args[i], b"LOAD") {
+            i = parse_load(args, i + 1, &mut pipeline)?;
+        } else if matches_keyword(&args[i], b"WITHCURSOR") {
+            let mut asked = CursorArgs::default();
             i += 1;
+            loop {
+                let count = args.get(i).is_some_and(|a| matches_keyword(a, b"COUNT"));
+                if !count && !args.get(i).is_some_and(|a| matches_keyword(a, b"MAXIDLE")) {
+                    break;
+                }
+                let n = number(i + 1).filter(|n| *n > 0).ok_or_else(|| {
+                    Frame::Error(Bytes::from_static(b"ERR Bad arguments for WITHCURSOR"))
+                })?;
+                if count {
+                    asked.count = n as usize;
+                } else {
+                    asked.max_idle = MAX_IDLE.min(std::time::Duration::from_millis(n.into()));
+                }
+                i += 2;
+            }
+            cursor = Some(asked);
+        } else if matches_keyword(&args[i], b"DIALECT") {
+            dialect = number(i + 1)
+                .filter(|n| (1..=4).contains(n))
+                .ok_or_else(|| Frame::Error(Bytes::from_static(b"ERR invalid DIALECT")))?;
+            i += 2;
+        } else if matches_keyword(&args[i], b"SCORER") || matches_keyword(&args[i], b"TIMEOUT") {
+            // Rows carry no score, and nothing here runs long enough to cut.
+            if args.get(i + 1).is_none() {
+                return Err(Frame::Error(Bytes::from_static(b"ERR syntax error")));
+            }
+            i += 2;
         } else {
             return Err(Frame::Error(Bytes::from_static(
                 b"ERR unknown FT.AGGREGATE keyword",
@@ -123,7 +183,40 @@ pub fn parse_aggregate_args(args: &[Frame]) -> Result<AggregateArgs, Frame> {
         index_name,
         query,
         pipeline,
+        cursor,
+        dialect,
     })
+}
+
+/// `LOAD * | LOAD n <source> [AS <name>] …`; an `AS` and its name count.
+fn parse_load(args: &[Frame], start: usize, out: &mut Vec<AggregateStep>) -> Result<usize, Frame> {
+    let bad = || Frame::Error(Bytes::from_static(b"ERR Bad arguments for LOAD"));
+    let first = args.get(start).ok_or_else(bad)?;
+    if matches!(extract_bulk(first), Some(b) if b.as_ref() == b"*") {
+        out.push(AggregateStep::Load(Load::All));
+        return Ok(start + 1);
+    }
+    let n = parse_u32(first).ok_or_else(bad)? as usize;
+    let end = (start + 1).saturating_add(n);
+    let listed = args.get(start + 1..end).ok_or_else(bad)?;
+    let mut fields: Vec<LoadField> = Vec::new();
+    let mut i = 0;
+    while let Some(arg) = listed.get(i) {
+        let source = extract_bulk(arg).ok_or_else(bad)?;
+        let source = match source.first() {
+            Some(b'@') => source.slice(1..),
+            _ => source,
+        };
+        i += 1;
+        let mut name = source.clone();
+        if listed.get(i).is_some_and(|a| matches_keyword(a, b"AS")) {
+            name = listed.get(i + 1).and_then(extract_bulk).ok_or_else(bad)?;
+            i += 2;
+        }
+        fields.push(LoadField { source, name });
+    }
+    out.push(AggregateStep::Load(Load::Fields(fields)));
+    Ok(end)
 }
 
 fn parse_groupby(
@@ -418,29 +511,7 @@ pub fn materialize_rows(
     query: &Bytes,
     pipeline: &[AggregateStep],
 ) -> Result<Vec<AggregateRow>, Frame> {
-    // Collect the distinct set of @fields referenced anywhere in the pipeline —
-    // we only read what we need (Pitfall 1 RESEARCH: minimise per-doc hash reads).
-    let mut wanted: SmallVec<[Bytes; 8]> = SmallVec::new();
-    for step in pipeline {
-        match step {
-            AggregateStep::GroupBy { fields, reducers } => {
-                for f in fields {
-                    push_unique(&mut wanted, f.clone());
-                }
-                for r in reducers {
-                    if let Some(f) = &r.field {
-                        push_unique(&mut wanted, f.clone());
-                    }
-                }
-            }
-            AggregateStep::SortBy { keys, .. } => {
-                for (f, _) in keys {
-                    push_unique(&mut wanted, f.clone());
-                }
-            }
-            _ => {}
-        }
-    }
+    let (wanted, everything) = columns(pipeline);
 
     // Resolve candidate doc_ids. `*` and empty query ⇒ match-all; anything
     // else goes through the Phase 150 BM25 text parser.
@@ -458,31 +529,147 @@ pub fn materialize_rows(
             Some(k) => k,
             None => continue,
         };
-        // db.get_hash_ref_if_alive returns Err on WRONGTYPE, Ok(None) when the key
-        // is missing/expired, Ok(Some(HashRef)) on success. We silently skip the
-        // first two cases — a doc that is indexed but whose hash was deleted out
-        // from under the index is a race, not a fatal error.
-        let hash = match db.get_hash_ref_if_alive(key, now_ms) {
-            Ok(Some(h)) => h,
-            _ => continue,
-        };
+        // A document that is indexed but gone by now is a race, not an error:
+        // it is left out.
         let mut row: AggregateRow = SmallVec::new();
-        for field in &wanted {
-            // Strip leading '@' if the pipeline used the RediSearch field reference syntax.
-            let bare: &[u8] = if field.starts_with(b"@") {
-                &field[1..]
-            } else {
-                field.as_ref()
+        if let Some(schema) = &text_index.json {
+            let Some(entry) = db.peek_if_alive_any_plane(key, now_ms) else {
+                continue;
             };
-            let val = hash
-                .get_field(bare)
-                .map(AggregateValue::Str)
-                .unwrap_or(AggregateValue::Null);
-            row.push((field.clone(), val));
+            let RedisValueRef::Json(text) = entry.value.as_redis_value() else {
+                continue;
+            };
+            let Ok(doc) = crate::json::parse(text) else {
+                continue;
+            };
+            if everything {
+                let text = Bytes::copy_from_slice(text);
+                row.push((Bytes::from_static(b"$"), AggregateValue::Str(text)));
+            }
+            for f in &wanted {
+                let value = match schema.resolve(&f.source) {
+                    _ if f.source.as_ref() == KEY_COLUMN => Some(key.clone()),
+                    Some(path) => shown_at(&doc, &path),
+                    None => None,
+                };
+                row.push((
+                    f.name.clone(),
+                    value.map_or(AggregateValue::Null, AggregateValue::Str),
+                ));
+            }
+        } else {
+            let hash = match db.get_hash_ref_if_alive(key, now_ms) {
+                Ok(Some(h)) => h,
+                _ => continue,
+            };
+            if everything {
+                let all = crate::shard::write_hooks::hash_as_hset_args(db, key);
+                for pair in all.iter().flat_map(|a| a[1..].chunks_exact(2)) {
+                    if let [Frame::BulkString(field), Frame::BulkString(value)] = pair {
+                        row.push((field.clone(), AggregateValue::Str(value.clone())));
+                    }
+                }
+            }
+            for f in &wanted {
+                let value = if f.source.as_ref() == KEY_COLUMN {
+                    Some(key.clone())
+                } else {
+                    hash.get_field(&f.source)
+                };
+                row.push((
+                    f.name.clone(),
+                    value.map_or(AggregateValue::Null, AggregateValue::Str),
+                ));
+            }
         }
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// `pipeline` with its filters told which of the columns are `NUMERIC` in
+/// `index`. The rows hold every value as text.
+pub(crate) fn for_index(pipeline: &[AggregateStep], index: &TextIndex) -> Vec<AggregateStep> {
+    let mut steps = pipeline.to_vec();
+    if !steps.iter().any(|s| matches!(s, AggregateStep::Filter(_))) {
+        return steps;
+    }
+    let (wanted, _) = columns(pipeline);
+    let numeric = |name: &Bytes| {
+        let column = wanted.iter().find(|f| strip_at(&f.name) == strip_at(name));
+        let source = column.map_or(name, |f| &f.source);
+        let mut fields = index.numeric_fields.iter();
+        fields.any(|f| f.field_name.eq_ignore_ascii_case(strip_at(source)))
+    };
+    for step in &mut steps {
+        if let AggregateStep::Filter(filter) = step {
+            *filter = Arc::new(filter.for_fields(&numeric));
+        }
+    }
+    steps
+}
+
+/// The source that means the document's key.
+pub(crate) const KEY_COLUMN: &[u8] = b"__key";
+
+/// What the rows of `pipeline` are built from: the columns it loads or refers
+/// to, and whether it asks for everything a document has (`LOAD *`).
+pub(crate) fn columns(pipeline: &[AggregateStep]) -> (Vec<LoadField>, bool) {
+    let mut wanted: Vec<LoadField> = Vec::new();
+    let mut everything = false;
+    // A later stage may refer to a column a reducer made: reading that name
+    // from the document would hide nothing, since a group is a new row.
+    let refer = |wanted: &mut Vec<LoadField>, name: &Bytes| {
+        let bare = strip_at(name);
+        if !wanted.iter().any(|f| strip_at(&f.name) == bare) {
+            wanted.push(LoadField {
+                source: name.slice_ref(bare),
+                name: name.clone(),
+            });
+        }
+    };
+    for step in pipeline {
+        match step {
+            AggregateStep::Load(Load::All) => everything = true,
+            AggregateStep::Load(Load::Fields(fields)) => {
+                for f in fields {
+                    if !wanted.iter().any(|w| strip_at(&w.name) == f.name.as_ref()) {
+                        wanted.push(f.clone());
+                    }
+                }
+            }
+            AggregateStep::Filter(filter) => filter.each_field(&mut |f| refer(&mut wanted, f)),
+            AggregateStep::GroupBy { fields, reducers } => {
+                for f in fields
+                    .iter()
+                    .chain(reducers.iter().filter_map(|r| r.field.as_ref()))
+                {
+                    refer(&mut wanted, f);
+                }
+            }
+            AggregateStep::SortBy { keys, .. } => {
+                for (f, _) in keys {
+                    refer(&mut wanted, f);
+                }
+            }
+            AggregateStep::Apply { .. } | AggregateStep::Limit { .. } => {}
+        }
+        if matches!(step, AggregateStep::GroupBy { .. }) {
+            break;
+        }
+    }
+    (wanted, everything)
+}
+
+/// What `doc` has at `path`, as a reply shows it.
+fn shown_at(doc: &serde_json::Value, path: &[u8]) -> Option<Bytes> {
+    let path = crate::json::path::Path::parse(std::str::from_utf8(path).ok()?).ok()?;
+    let matched: Vec<serde_json::Value> = path
+        .select(doc)
+        .into_iter()
+        .map(|n| n.value.clone())
+        .collect();
+    crate::json::schema::shown(&matched, 1)
 }
 
 /// Resolve candidate doc IDs for a BM25 text query (field-targeted or bare-terms).
@@ -545,14 +732,6 @@ fn bm25_candidate_doc_ids(text_index: &TextIndex, query: &Bytes) -> Result<Vec<u
     Ok(results.into_iter().map(|r| r.doc_id).collect())
 }
 
-/// Push `b` onto `v` iff it is not already present. O(N²) but N is tiny
-/// (typical ≤ 8 distinct fields per pipeline).
-fn push_unique(v: &mut SmallVec<[Bytes; 8]>, b: Bytes) {
-    if !v.iter().any(|x| x == &b) {
-        v.push(b);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Response builder — RediSearch-compatible RESP shape
 // ---------------------------------------------------------------------------
@@ -573,7 +752,7 @@ pub fn build_aggregate_response(rows: &[AggregateRow]) -> Frame {
     for row in rows {
         let mut fields: Vec<Frame> = Vec::with_capacity(row.len() * 2);
         for (name, val) in row {
-            fields.push(Frame::BulkString(name.clone()));
+            fields.push(Frame::BulkString(name.slice_ref(strip_at(name))));
             fields.push(value_to_frame(val));
         }
         top.push(Frame::Array(FrameVec::from(fields)));
@@ -581,7 +760,7 @@ pub fn build_aggregate_response(rows: &[AggregateRow]) -> Frame {
     Frame::Array(FrameVec::from(top))
 }
 
-fn value_to_frame(v: &AggregateValue) -> Frame {
+pub(crate) fn value_to_frame(v: &AggregateValue) -> Frame {
     match v {
         AggregateValue::Null => Frame::Null,
         AggregateValue::Int(n) => {
@@ -636,11 +815,12 @@ pub fn execute_local_full(
         Some(ix) => ix,
         None => return Frame::Error(Bytes::from_static(b"ERR unknown index")),
     };
-    let rows = match materialize_rows(text_index, db, query, pipeline) {
+    let pipeline = for_index(pipeline, text_index);
+    let rows = match materialize_rows(text_index, db, query, &pipeline) {
         Ok(r) => r,
         Err(e) => return e,
     };
-    match execute_pipeline(rows, pipeline) {
+    match execute_pipeline(rows, &pipeline) {
         Ok(final_rows) => build_aggregate_response(&final_rows),
         Err(msg) => Frame::Error(msg),
     }
@@ -691,9 +871,17 @@ pub fn execute_local_partial(
         Err(e) => return e,
     };
 
-    // Build per-shard partial groups. Applies FILTER if present (v1:
-    // FILTER is a NO-OP in the pipeline but kept for future wiring).
-    let filtered = apply_filter_stages(rows, pipeline);
+    // The filters ahead of GROUPBY are about rows, those behind it about
+    // groups, which only the coordinator has whole.
+    let before = pipeline
+        .iter()
+        .take_while(|s| !matches!(s, AggregateStep::GroupBy { .. }));
+    let filtered = before.fold(rows, |mut rows, step| {
+        if let AggregateStep::Filter(filter) = step {
+            rows.retain(|row| filter.accepts(row));
+        }
+        rows
+    });
 
     let partial: ShardPartial = match build_shard_partial(filtered, &gb_fields, &gb_reducers) {
         Ok(p) => p,
@@ -701,15 +889,6 @@ pub fn execute_local_partial(
     };
 
     encode_shard_partial(&partial)
-}
-
-/// Apply any FILTER stages found in the pipeline. In v1 `execute_pipeline`
-/// treats FILTER as a pass-through (see `text/aggregate.rs`), so this
-/// helper mirrors that contract — it exists to keep `execute_local_partial`
-/// symmetrical with `execute_local_full` and so the FILTER evaluator can
-/// drop in without touching the scatter path.
-fn apply_filter_stages(rows: Vec<AggregateRow>, _pipeline: &[AggregateStep]) -> Vec<AggregateRow> {
-    rows
 }
 
 /// Build per-shard `ShardPartial` from materialised rows.
@@ -1235,8 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_filter_is_consumed_as_noop() {
-        // I11: top-level FILTER is parsed + consumed but evaluation is deferred.
+    fn test_parse_filter_is_a_pipeline_step() {
         let args = args_from(&[
             b"myidx",
             b"*",
@@ -1252,12 +1430,10 @@ mod tests {
             b"n",
         ]);
         let parsed = parse_aggregate_args(&args).expect("parse ok");
-        // FILTER contributes no pipeline step in v1 (NO-OP).
-        assert_eq!(
-            parsed.pipeline.len(),
-            1,
-            "only GROUPBY step should be present"
-        );
+        assert!(matches!(
+            parsed.pipeline.as_slice(),
+            [AggregateStep::Filter(_), AggregateStep::GroupBy { .. }]
+        ));
     }
 
     #[test]

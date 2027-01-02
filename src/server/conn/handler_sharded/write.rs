@@ -694,7 +694,8 @@ pub(super) async fn try_handle_multi_exec(
             // The body runs on THIS shard with no per-key routing, so a
             // foreign-owned key would be silently misplaced. Classify locality:
             //  - CrossShard: genuinely spans shards — a shared-nothing engine
-            //    can't commit it atomically, so reject with CROSSSLOT.
+            //    can't commit it atomically. Run it shard by shard when it is a
+            //    plain batch, else reject with CROSSSLOT (see `txn_split`).
             //  - SingleShard(other): every key is owned by ONE remote shard —
             //    Phase B routes the whole body there for atomic execution + AOF
             //    on the owner (instead of the Phase-A CROSSSLOT rejection).
@@ -840,7 +841,39 @@ pub(super) async fn try_handle_multi_exec(
                         return true;
                     }
                     crate::server::conn::shared::TxnLocality::CrossShard => {
-                        conn.command_queue.clear();
+                        let queue = std::mem::take(&mut conn.command_queue);
+                        if let Some(parts) = crate::server::conn::txn_split::split(
+                            &queue,
+                            !watched.is_empty(),
+                            ctx.num_shards,
+                        ) {
+                            let mut replies = vec![Frame::Null; queue.len()];
+                            for mut part in parts {
+                                // Each part is an EXEC of its own, all its keys
+                                // on one shard, so this recurses once.
+                                conn.command_queue = std::mem::take(&mut part.commands);
+                                conn.in_multi = true;
+                                let mut reply = Vec::with_capacity(1);
+                                Box::pin(try_handle_multi_exec(
+                                    b"EXEC",
+                                    &[],
+                                    conn,
+                                    ctx,
+                                    &mut reply,
+                                    exec_publishes,
+                                    shutdown,
+                                    func_registry,
+                                ))
+                                .await;
+                                crate::server::conn::txn_split::place(
+                                    &part,
+                                    reply.pop(),
+                                    &mut replies,
+                                );
+                            }
+                            responses.push(Frame::Array(replies.into()));
+                            return true;
+                        }
                         responses.push(Frame::Error(Bytes::from_static(
                             b"CROSSSLOT Keys in MULTI/EXEC don't hash to the same shard",
                         )));

@@ -467,6 +467,14 @@ impl VectorIndex {
             .map(|fs| (&fs.segments, &fs.scratch, &fs.collection))
     }
 
+    /// Tombstone `key` in one vector field after the first, which the document
+    /// no longer has. Its other fields stay.
+    pub(crate) fn tombstone_key_in_field(&self, field: &[u8], key: &[u8]) {
+        if let Some(fs) = self.field_segments.get(field) {
+            VectorStore::tombstone_key_in_holder(&fs.segments, xxhash_rust::xxh64::xxh64(key, 0));
+        }
+    }
+
     /// Mutable version of `field_segment_holder`.
     pub fn field_segment_holder_mut(
         &mut self,

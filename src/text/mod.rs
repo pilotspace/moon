@@ -29,6 +29,7 @@ pub mod postings_persist;
 pub mod query;
 #[cfg(feature = "text-index")]
 pub mod recovery;
+pub mod row_filter;
 pub mod score;
 #[cfg(all(test, feature = "text-index"))]
 mod shared_analysis_tests;
@@ -111,6 +112,40 @@ mod tests {
             "without stemming, 'runs' stays as is, got: {:?}",
             terms
         );
+    }
+
+    /// Expected words are RediSearch 8's: an escaped punctuation character
+    /// belongs to the word around it.
+    #[cfg(feature = "text-index")]
+    #[test]
+    fn escaped_punctuation_joins_a_word() {
+        let analyzer = AnalyzerPipeline::new(rust_stemmers::Algorithm::English, true);
+        let words = |text: &str| analyzer.tokenize_with_positions(text);
+        let word = |w: &str, p: u32| (w.to_owned(), p);
+        assert_eq!(
+            words(r"green users\.u\-1\.mem tea"),
+            vec![word("green", 0), word("users.u-1.mem", 1), word("tea", 2)]
+        );
+        assert_eq!(words(r"users\.u"), vec![word("users.u", 0)]);
+        // What is one word without an escape stays one beside an escape.
+        for (text, one) in [
+            (r"don't\-stop", "don't-stop"),
+            (r"stop\-don’t", "stop-don’t"),
+            (r"v\-3.5", "v-3.5"),
+            (r"a.b\-c", "a.b-c"),
+        ] {
+            assert_eq!(words(text), vec![word(one, 0)], "{text}");
+        }
+        assert_eq!(words(r"a\-b. cat"), vec![word("a-b", 0), word("cat", 1)]);
+        assert_eq!(words(r"\-\-"), vec![word("--", 0)]);
+        assert_eq!(words(r"one\\two"), vec![word(r"one\two", 0)]);
+        // A backslash before anything else separates, also at the end.
+        assert_eq!(
+            words(r"one\ two end\"),
+            vec![word("one", 0), word("two", 1), word("end", 2)]
+        );
+        // Words of other scripts still come from the Unicode rules.
+        assert_eq!(words(r"don't a\.b"), vec![word("don't", 0), word("a.b", 1)]);
     }
 
     #[cfg(feature = "text-index")]

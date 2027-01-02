@@ -1289,6 +1289,9 @@ fn install_snapshot_index_defs(
                     for p in &meta.key_prefixes {
                         prefixes.push((meta.db_index, p.clone()));
                     }
+                    if meta.key_prefixes.is_empty() {
+                        prefixes.push((meta.db_index, bytes::Bytes::new()));
+                    }
                     let name = meta.name.clone();
                     if let Err(e) = s.vector_store.create_index(meta) {
                         tracing::warn!(
@@ -1327,6 +1330,9 @@ fn install_snapshot_index_defs(
                     for p in &meta.key_prefixes {
                         prefixes.push((meta.db_index, p.clone()));
                     }
+                    if meta.key_prefixes.is_empty() {
+                        prefixes.push((meta.db_index, bytes::Bytes::new()));
+                    }
                     // `from_meta` carries the master's db binding (WS5a) AND
                     // its TAG/NUMERIC schema (`TMX3` block) — same constructor
                     // as the restart-recovery restore path.
@@ -1350,6 +1356,7 @@ fn install_snapshot_index_defs(
     if prefixes.is_empty() {
         return;
     }
+    crate::storage::db::arm_index_journal();
     let db_count = s.databases.db_count();
     let mut backfilled = 0usize;
     for db_idx in 0..db_count {
@@ -1361,74 +1368,31 @@ fn install_snapshot_index_defs(
         if wanted.is_empty() {
             continue;
         }
-        // Shared guard, scoped to the scan only: `collect_matching_hash_args`
-        // returns owned data, so the guard is released before the
-        // `auto_index_hset_public` loop below (which must not hold one).
-        let matching = {
-            let db = s.databases.read(db_idx);
-            collect_matching_hash_args(&db, |key| wanted.iter().any(|p| key.starts_with(&p[..])))
-        };
-        for (key, args) in &matching {
-            let _ = crate::shard::spsc_handler::auto_index_hset_public(
+        let databases = Arc::clone(&s.databases);
+        let db = databases.read(db_idx);
+        let keys: Vec<&[u8]> = db
+            .data()
+            .iter()
+            .map(|(key, _)| key.as_bytes())
+            .filter(|key| wanted.iter().any(|p| key.starts_with(p)))
+            .collect();
+        for key in &keys {
+            crate::shard::write_hooks::reindex_key_from_keyspace(
                 &mut s.vector_store,
                 &mut s.text_store,
+                &db,
                 key,
-                args,
-                db_idx as u8,
+                db_idx,
             );
         }
-        backfilled += matching.len();
+        backfilled += keys.len();
     }
     if backfilled > 0 {
         tracing::info!(
-            "replica snapshot: backfilled {} hash key(s) into replicated FT indexes",
+            "replica snapshot: backfilled {} key(s) into replicated FT indexes",
             backfilled
         );
     }
-}
-
-/// Collect `(key, HSET-shaped args)` for every HASH key in `db` matching
-/// `key_matches` — args are `[key, field, value, ...]`, ready for
-/// `auto_index_hset_public`. Same extraction as restart recovery's rescan
-/// closure in `event_loop.rs`.
-fn collect_matching_hash_args(
-    db: &crate::storage::Database,
-    key_matches: impl Fn(&[u8]) -> bool,
-) -> Vec<(Vec<u8>, Vec<Frame>)> {
-    use crate::storage::compact_value::RedisValueRef;
-    let mut matching = Vec::new();
-    for (key, entry) in db.data().iter() {
-        let key_bytes = key.as_bytes();
-        if !key_matches(key_bytes) {
-            continue;
-        }
-        let mut args = Vec::new();
-        args.push(Frame::BulkString(bytes::Bytes::copy_from_slice(key_bytes)));
-        match entry.as_redis_value() {
-            RedisValueRef::Hash(map) => {
-                for (field, value) in map.iter() {
-                    args.push(Frame::BulkString(bytes::Bytes::copy_from_slice(field)));
-                    args.push(Frame::BulkString(bytes::Bytes::copy_from_slice(value)));
-                }
-            }
-            RedisValueRef::HashListpack(lp) => {
-                let entries: Vec<_> = lp.iter().collect();
-                let mut j = 0;
-                while j + 1 < entries.len() {
-                    args.push(Frame::BulkString(bytes::Bytes::from(entries[j].as_bytes())));
-                    args.push(Frame::BulkString(bytes::Bytes::from(
-                        entries[j + 1].as_bytes(),
-                    )));
-                    j += 2;
-                }
-            }
-            _ => continue,
-        }
-        if args.len() > 1 {
-            matching.push((key_bytes.to_vec(), args));
-        }
-    }
-    matching
 }
 
 #[cfg(test)]

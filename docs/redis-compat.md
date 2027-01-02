@@ -15,7 +15,7 @@ Moon implements a large subset of the Redis command surface with wire-level comp
 | RESP3 (HELLO 3) | Full |
 | Inline commands | Full |
 | Pipelining | Full |
-| MULTI/EXEC | Full |
+| MULTI/EXEC | Full on one shard; see [Transactions over several shards](#transactions-over-several-shards) |
 | Pub/Sub (RESP2 push) | Full |
 | Pub/Sub (RESP3 push framing) | Partial — RESP2 framing used even under RESP3 |
 
@@ -84,12 +84,13 @@ These commands are deliberately not implemented — not oversights:
 
 | Command | Status |
 |---|---|
-| `FT.CREATE` | Implemented (HNSW, TurboQuant; `FLAT` is accepted and served near-exact; `SCORE` other than 1 is refused; `ON HASH` only) |
+| `FT.CREATE` | Implemented (HNSW, TurboQuant; `FLAT` is accepted and served near-exact; `SCORE` other than 1 is refused; `ON HASH` and `ON JSON`; `STOPWORDS 0` but no custom list) |
 | `FT.DROPINDEX` | Implemented |
 | `FT.INFO` | Implemented |
 | `FT.SEARCH` | Implemented (KNN, `VECTOR_RANGE`, tag/numeric/text filters with negation, `RETURN`, `SORTBY`, `LIMIT`; no default `LIMIT`) |
 | `FT.COMPACT` | Implemented |
-| `FT.AGGREGATE` | Implemented (`GROUPBY`/`REDUCE`/`SORTBY`/`LIMIT`, scatter-gather across shards; `APPLY` is parsed but rejected at parse time as an explicit v1 stub, and a top-level `FILTER` clause is parsed but treated as a no-op — filtering happens via the query prefix instead) |
+| `FT.AGGREGATE` | Implemented (`GROUPBY`/`REDUCE`/`SORTBY`/`LIMIT`, scatter-gather across shards; `LOAD`; `FILTER` with comparisons, `exists()`, `!`, `&&`, `\|\|`; `WITHCURSOR`; `APPLY` and `PARAMS` are refused) |
+| `FT.CURSOR` | Implemented (`READ`, `DEL`). A cursor ends after 300 s idle or `MAXIDLE`; at most 1,024 are open at once |
 | `FT.ALTER` | Not implemented |
 
 ### Agent libraries
@@ -100,9 +101,33 @@ These run unmodified, checked in CI on 1 and 4 shards (`scripts/agent-libs/`):
 |---|---|
 | RedisVL | filtered vector search, semantic cache, message history |
 | LangChain (`langchain-redis`) | vector store |
+| LangGraph (`langgraph-checkpoint-redis`) | checkpointer and shallow checkpointer, store with vector search, expiry, each also through asyncio |
 | Mem0 | memory store (`redisvl==0.5.2`, which its Redis store needs) |
 
-Anything that needs the JSON type, such as the LangGraph checkpointer, does not work yet.
+## JSON (RedisJSON)
+
+All `JSON.*` commands work, with both path syntaxes (`$.a[*]`, filters, slices, and the older `.a`). Replies were compared with Redis 8.12. What differs:
+
+- `JSON.GET` with several paths answers them in the order they were asked for.
+- A path that names one value twice (`$[0,0]`) selects it once. Redis repeats it.
+- `<` and `>` in a path filter match no booleans. Redis orders false before true.
+- `JSON.RESP` shows a number as the document has it (`3.0`, `1e20`). Redis shows `3` and `1e+20`.
+- `JSON.NUMMULTBY` and `JSON.NUMINCRBY` change nothing when one of the results is too large. Redis keeps the changes before it.
+- Removing a field keeps the order of the others. Redis moves the last field into its place.
+- A write that would nest a document deeper than 127 levels is an error. Redis answers nil for `JSON.SET` and `JSON.MERGE`.
+- `JSON.MSET` that answers an error stores nothing when its keys share a shard.
+- `JSON.MSET` whose keys live on different shards is not atomic: if one key is refused, others may already be written.
+- `COPY` of a document to a key on another shard is refused; give the keys a common `{tag}`.
+- `JSON.NUMINCRBY` and `JSON.NUMMULTBY` with an older-style path (`..a`) answer only the last number on RESP3, as on RESP2. There Redis answers every match, with null for what is not a number.
+- `FT.AGGREGATE ... GROUPBY` shows the grouped value plainly in `DIALECT 3` (`9`, where Redis shows `[9]`).
+- `HIGHLIGHT` does not tag a word that holds an escaped punctuation character (`hello\-world`). The document is still found.
+- A numeric field of a JSON index does not hold an array of several numbers.
+
+## Transactions over several shards
+
+With `--shards` above 1, the keys of a `MULTI` can live on different shards. Moon then runs the commands shard by shard. No other client sees half of one shard's part, but it can see that part before the next has run. A crash can keep some commands and lose others; within a shard it loses only the last ones. Give the keys a common `{tag}` when the transaction must be atomic as a whole.
+
+`EXEC` still answers `CROSSSLOT` and runs nothing when such a transaction uses `WATCH`, a script, a graph command, a command without a key, `SORT` with a `BY` or `GET` pattern, or one command whose own keys are on several shards. `--multi-exec-cross-shard refuse` makes it answer that for every transaction over several shards.
 
 ---
 

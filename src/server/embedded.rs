@@ -105,6 +105,8 @@ pub async fn run_embedded(
     if let Err(msg) = config.validate_tuning_defaults() {
         anyhow::bail!(msg);
     }
+    crate::server::conn::txn_split::set_mode(&config.multi_exec_cross_shard)
+        .map_err(|e| anyhow::anyhow!(e))?;
     crate::vector::store::set_vector_create_defaults(crate::vector::store::VectorCreateDefaults {
         ef_runtime: config.vector_ef_runtime,
         rerank_mult: config.vector_rerank_mult,

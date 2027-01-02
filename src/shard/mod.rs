@@ -16,6 +16,7 @@ pub(crate) mod held_release_tick;
 #[cfg(feature = "runtime-monoio")]
 pub(crate) mod idle_park;
 pub(crate) mod index_backfill;
+pub(crate) mod index_document;
 pub(crate) mod index_sync;
 /// MA5: maintenance-window scheduler (cron-style budget multipliers).
 pub mod loading;

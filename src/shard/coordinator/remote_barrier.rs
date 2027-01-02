@@ -90,6 +90,8 @@ pub(crate) fn written_remote_shards(
     };
     if cmd.eq_ignore_ascii_case(b"MSET") || cmd.eq_ignore_ascii_case(b"MSETNX") {
         args.iter().step_by(2).for_each(&mut add);
+    } else if cmd.eq_ignore_ascii_case(b"JSON.MSET") {
+        args.iter().step_by(3).for_each(&mut add);
     } else if cmd.eq_ignore_ascii_case(b"DEL") || cmd.eq_ignore_ascii_case(b"UNLINK") {
         args.iter().for_each(&mut add);
     } else if cmd.eq_ignore_ascii_case(b"BITOP") || cmd.eq_ignore_ascii_case(b"COPY") {
