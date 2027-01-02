@@ -339,6 +339,9 @@ pub(crate) fn execute_transaction(
     exec_publishes: &mut Vec<ExecPublish>,
     mut log: impl FnMut(Bytes),
 ) -> Frame {
+    if let Some(refused) = crate::shard::segment_stall::exec_fault_refusal(command_queue) {
+        return refused;
+    }
     let db_count = db.len();
     // Every body command runs against the db selected at EXEC time (the
     // caller attributes every record to it), so that db is also the source
@@ -537,6 +540,9 @@ pub(crate) fn execute_transaction_sharded(
     // only then (`txn_script::queue_has_script`).
     scripting: Option<&super::txn_script::TxnScripting<'_>>,
 ) -> (Frame, Vec<(usize, Bytes)>, Vec<(usize, Vec<u8>)>) {
+    if let Some(refused) = crate::shard::segment_stall::exec_fault_refusal(command_queue) {
+        return (refused, Vec::new(), Vec::new());
+    }
     let db_count = shard_databases.db_count();
 
     // The CAS gate. This runs synchronously on the shard thread, BEFORE the

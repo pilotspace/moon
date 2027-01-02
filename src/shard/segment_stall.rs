@@ -53,11 +53,13 @@ pub fn is_segment_stall_active() -> bool {
 /// and Wave 3:
 ///
 /// - `disk_monitor::is_write_paused()` — MA12 disk-free monitor (AtomicBool, set every 5s).
+/// - `aof_write_fault_active()` — an AOF append failed (moon#1314; set when it happens).
 /// - `is_segment_stall_active()` — MA1 segment backlog (AtomicU64, set every 1s).
 /// - `mem_monitor::is_write_paused()` — Wave 3 RSS watchdog (AtomicBool, set every 5s).
 #[inline]
 pub fn is_any_write_stall_active() -> bool {
     crate::shard::disk_monitor::is_write_paused()
+        || crate::persistence::aof::aof_write_fault_active()
         || is_segment_stall_active()
         || crate::shard::mem_monitor::is_write_paused()
 }
@@ -73,6 +75,8 @@ pub struct StallSources {
     pub dir_lost: bool,
     /// MA12 disk-free monitor.
     pub disk: bool,
+    /// An AOF writer's last append failed (moon#1314).
+    pub aof: bool,
     /// Wave 3 RSS watchdog.
     pub mem: bool,
     /// MA1 immutable-segment backlog.
@@ -87,6 +91,7 @@ impl StallSources {
         Self {
             dir_lost: crate::shard::disk_monitor::is_dir_lost(),
             disk: crate::shard::disk_monitor::is_write_paused(),
+            aof: crate::persistence::aof::aof_write_fault_active(),
             mem: crate::shard::mem_monitor::is_write_paused(),
             segment: is_segment_stall_active(),
         }
@@ -142,6 +147,9 @@ pub fn stall_refusal(cmd: &[u8], sources: StallSources) -> Option<&'static [u8]>
     if sources.disk {
         return Some(b"MOONERR diskfull: writes paused until free space recovers");
     }
+    if sources.aof {
+        return Some(AOF_WRITE_FAULT_ERR);
+    }
     if sources.mem {
         return Some(b"MOONERR memfull: writes paused until memory pressure recovers");
     }
@@ -154,6 +162,43 @@ pub fn stall_refusal(cmd: &[u8], sources: StallSources) -> Option<&'static [u8]>
     }
     None
 }
+
+/// Whether a queued command writes. `GRAPH.QUERY` carries the WRITE flag for
+/// any query; the executor decides by its text, so this does too.
+fn writes(cmd: &[u8], args: &[crate::protocol::Frame]) -> bool {
+    #[cfg(feature = "graph")]
+    if cmd.eq_ignore_ascii_case(b"GRAPH.QUERY") {
+        return crate::command::graph::is_cypher_write_query(args);
+    }
+    let _ = args;
+    crate::command::metadata::is_write(cmd)
+}
+
+/// What an `EXEC` whose body writes owes its client while an AOF write fault is
+/// active (moon#1314), or `None` to run the body. The queued commands passed no
+/// gate, and the fault may be younger than the queue. redis's reply.
+#[must_use]
+pub fn exec_fault_refusal(queue: &[crate::protocol::Frame]) -> Option<crate::protocol::Frame> {
+    if !crate::persistence::aof::aof_write_fault_active() {
+        return None;
+    }
+    queue
+        .iter()
+        .filter_map(crate::server::conn::util::extract_command)
+        .any(|(cmd, args)| writes(cmd, args))
+        .then(|| {
+            crate::protocol::Frame::Error(bytes::Bytes::from_static(
+                b"EXECABORT Transaction discarded because of: MISCONF Errors writing to the \
+AOF file: writes are refused until an AOF rewrite succeeds; check the disk and the server log",
+            ))
+        })
+}
+
+/// A write refused because the AOF cannot be appended to (moon#1314). The
+/// code and the leading text are redis's, so clients and alerts that match
+/// redis's `-MISCONF` work unchanged.
+pub const AOF_WRITE_FAULT_ERR: &[u8] = b"MISCONF Errors writing to the AOF file: writes are \
+refused until an AOF rewrite succeeds; check the disk and the server log";
 
 thread_local! {
     /// Whether THIS shard thread currently counts itself in
@@ -237,6 +282,37 @@ mod tests {
             "count == threshold must NOT stall"
         );
         update_segment_stall(0, 20);
+    }
+
+    /// moon#1314: only a body that writes is refused, and only under a fault.
+    #[test]
+    fn an_exec_that_writes_is_refused_under_an_aof_fault() {
+        use crate::persistence::aof::write_fault::FAULT_FOR_TEST;
+        use crate::protocol::Frame;
+        let cmd = |parts: &[&'static [u8]]| {
+            Frame::Array(
+                parts
+                    .iter()
+                    .map(|p| Frame::BulkString(bytes::Bytes::from_static(p)))
+                    .collect::<Vec<_>>()
+                    .into(),
+            )
+        };
+        let read = [cmd(&[b"GET", b"k"])];
+        #[cfg(feature = "graph")]
+        let graph = |q| [cmd(&[b"GRAPH.QUERY", b"g", q])];
+        let write = [cmd(&[b"GET", b"k"]), cmd(&[b"SET", b"k", b"v"])];
+        assert!(exec_fault_refusal(&write).is_none());
+        FAULT_FOR_TEST.set(true);
+        assert!(exec_fault_refusal(&read).is_none());
+        #[cfg(feature = "graph")]
+        {
+            assert!(exec_fault_refusal(&graph(b"MATCH (n) RETURN n")).is_none());
+            assert!(exec_fault_refusal(&graph(b"CREATE (n:A) RETURN n")).is_some());
+        }
+        let refused = exec_fault_refusal(&write);
+        FAULT_FOR_TEST.set(false);
+        assert!(matches!(refused, Some(Frame::Error(m)) if m.starts_with(b"EXECABORT")));
     }
 
     /// moon#1198: one shard's clean tick must not clear another shard's
@@ -366,6 +442,7 @@ mod tests {
             disk: true,
             mem: true,
             segment: true,
+            aof: false,
         };
         assert!(
             stall_refusal(b"SET", dir)

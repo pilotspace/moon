@@ -1570,7 +1570,7 @@ impl AofWriterPool {
             return Err(AofPoolSendError::RewriteUnsupportedInPerShard);
         }
         // moon#1266 1A: the writer gets the append position back first.
-        self.lanes[0].flip();
+        self.lanes[0].flip_held();
         self.senders[0]
             .try_send(msg)
             .map_err(|_| AofPoolSendError::SendFailed)
@@ -1708,7 +1708,7 @@ impl AofWriterPool {
                 .cloned()
                 .expect("fold_notifiers len == senders len (debug_asserted at set_fold_channels)");
             // moon#1266 1A: the writer gets the append position back first.
-            self.lanes[idx].flip();
+            self.lanes[idx].flip_held();
             // Blocking send for guaranteed delivery — see the doc comment.
             if s.send(AofMessage::RewritePerShard {
                 shard_dbs: shard_dbs.clone(),
@@ -1908,6 +1908,7 @@ mod pool_tests {
             &fold_notifier,
             &mut last_db,
             FoldEpoch::INITIAL,
+            None,
         );
         assert!(
             !matches!(
@@ -1974,6 +1975,30 @@ mod pool_tests {
             observed, old_seq,
             "aborted rewrite must publish old_seq to the cross-thread waiter"
         );
+    }
+
+    /// A shard goes on writing after its own fold, while the others finish. A
+    /// record its new incr lost in that time must abort the commit.
+    #[test]
+    fn a_new_incr_write_that_failed_after_the_fold_aborts_the_commit() {
+        for failed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let manifest =
+                crate::persistence::aof_manifest::AofManifest::initialize_multi(tmp.path(), 2)
+                    .unwrap();
+            let old_seq = manifest.seq;
+            let manifest = std::sync::Arc::new(parking_lot::Mutex::new(manifest));
+            static IN_PROGRESS: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let coord =
+                PerShardRewriteCoord::with_in_progress_flag(manifest, old_seq, 2, &IN_PROGRESS);
+            let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            coord.watch_new_incr(lost.clone());
+            coord.shard_done();
+            lost.store(failed, std::sync::atomic::Ordering::Release);
+            coord.shard_done();
+            assert_eq!(coord.await_outcome() == old_seq, failed);
+        }
     }
 
     /// Panic-safety / liveness: a fold that PANICS mid-flight (the OOM-unwind

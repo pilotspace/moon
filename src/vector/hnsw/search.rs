@@ -58,6 +58,9 @@ impl BitVec {
     pub fn clear_all(&mut self, max_id: u32) {
         let words_needed = (max_id as usize + 63) / 64;
         if self.words.len() < words_needed {
+            // `resize` alone keeps the old words, and with them the last
+            // search's bits: this search would skip those nodes.
+            self.words.clear();
             self.words.resize(words_needed, 0);
         } else {
             // SAFETY: self.words.as_mut_ptr() points to `words_needed` initialized u64s.
@@ -1467,6 +1470,20 @@ mod tests {
         assert!(bv.words.len() >= (2000 + 63) / 64);
         assert!(!bv.test_and_set(1999));
         assert!(bv.test_and_set(1999));
+    }
+
+    /// The bitmap outlives a search. Growing it for a larger graph must clear
+    /// the bits the last search left, like the path that does not grow it.
+    #[test]
+    fn test_bitvec_clear_all_clears_old_bits_when_it_grows() {
+        let mut bv = BitVec::new(64);
+        for id in 0..64 {
+            assert!(!bv.test_and_set(id));
+        }
+        bv.clear_all(2000);
+        for id in 0..2000 {
+            assert!(!bv.test_and_set(id), "node {id} is still marked visited");
+        }
     }
 
     // ── SearchScratch tests ───────────────────────────────────────────

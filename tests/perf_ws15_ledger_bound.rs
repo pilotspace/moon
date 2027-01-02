@@ -12,21 +12,23 @@
 //! `ae21476` (no ledger) it stayed at 1.75 MB.
 //!
 //! Now bounded two ways, both checked here:
-//! - write admission charges the ledger (`eviction::evict_to_budget`), so a
-//!   ledger no eviction can shrink answers OOM instead of growing RSS;
+//! - once the ledger alone is over the budget, each admitted write drops one
+//!   victim instead of spilling it (`eviction::evict_to_budget`, moon#1156).
+//!   This bound used to be a refused write, which `allkeys-lru` must not do;
 //! - the reclaim (`storage::tiered::cold_reclaim`) compacts the mostly-dead
 //!   files, and once the fold the auto-rewrite monitor dispatches commits,
 //!   adopts them and unlinks the old files — the ledger itself comes down,
 //!   to under a tenth of the keys deleted.
 //!
-//! Then the data: every key whose SET was acknowledged and never deleted
-//! reads back, before and after a `kill -9` restart, and a sample of the
-//! deleted keys stays deleted — the reclaim moved live cold keys between
-//! files and must not lose or resurrect one.
+//! Then the data, as an exact balance: every SET was acknowledged, and each
+//! key either was deleted by a DEL that counted it, or was evicted and
+//! counted in `evicted_keys`, or reads back. The keys that read back do so
+//! again after a `kill -9` restart, no other one returns, and a sample of the
+//! deleted keys stays deleted — the reclaim moved live cold keys between files
+//! and must not lose or resurrect one.
 //!
-//! Admission may now refuse writes on a shard whose ledger holds it over
-//! budget, under any policy. A delete must still get through, including one
-//! routed to another shard (`a_delete_routed_to_another_shard_is_never_refused_for_memory`).
+//! Under `noeviction` admission still refuses writes on a shard whose ledger
+//! holds it over budget. A delete must get through, including one routed to another shard (`a_delete_routed_to_another_shard_is_never_refused_for_memory`).
 //!
 //! `MOON_BIN=<moon> cargo test --test perf_ws15_ledger_bound -- --nocapture`
 //! (both runtimes).
@@ -113,10 +115,10 @@ fn key(round: usize, i: usize, pad: &str) -> String {
     format!("r{round}:{i}:{pad}")
 }
 
-/// GET every key in `keys` (pipelined) and return how many answer `want`
-/// (`None` = nil).
-fn count_matching(c: &mut Conn, keys: &[String], want: Option<&str>) -> usize {
-    let mut ok = 0usize;
+/// GET every key in `keys` (pipelined) and return, for each, whether it
+/// answers `want` (`None` = nil).
+fn matching(c: &mut Conn, keys: &[String], want: Option<&str>) -> Vec<bool> {
+    let mut ok = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(200) {
         let cmds: Vec<Vec<&str>> = chunk.iter().map(|k| vec!["GET", k.as_str()]).collect();
         let refs: Vec<&[&str]> = cmds.iter().map(Vec::as_slice).collect();
@@ -125,9 +127,7 @@ fn count_matching(c: &mut Conn, keys: &[String], want: Option<&str>) -> usize {
         for _ in chunk {
             let head = lines.next().unwrap_or_default();
             let got = if head == "$-1" { None } else { lines.next() };
-            if got == want {
-                ok += 1;
-            }
+            ok.push(got == want);
         }
     }
     ok
@@ -140,14 +140,13 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
     let mut c = Conn::open(port);
     let pad = "x".repeat(990);
     let val = "v".repeat(100);
-    let mut refused = 0usize;
+    let mut deleted_live = 0usize;
     let mut survivors: Vec<String> = Vec::new();
     let mut deleted: Vec<String> = Vec::new();
     let mut peak = Sample::default();
     for r in 0..ROUNDS {
         let keys: Vec<String> = (0..PER_ROUND).map(|i| key(r, i, &pad)).collect();
-        let mut accepted = vec![false; PER_ROUND];
-        for (n, chunk) in keys.chunks(500).enumerate() {
+        for chunk in keys.chunks(500) {
             let cmds: Vec<Vec<&str>> = chunk
                 .iter()
                 .map(|k| vec!["SET", k.as_str(), &val])
@@ -156,13 +155,8 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
             let replies = c.pipeline(&refs);
             let lines = reply_lines(&replies);
             assert_eq!(lines.len(), chunk.len(), "one reply per SET");
-            for (i, line) in lines.iter().enumerate() {
-                if *line == "+OK" {
-                    accepted[n * 500 + i] = true;
-                } else {
-                    assert!(line.starts_with("-OOM"), "unexpected SET reply {line:?}");
-                    refused += 1;
-                }
+            for line in lines {
+                assert_eq!(line, "+OK", "allkeys-lru never refuses a write (moon#1156)");
             }
         }
         std::thread::sleep(Duration::from_secs(3));
@@ -171,7 +165,7 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
         for (i, k) in keys.into_iter().enumerate() {
             if i % KEEP_ONE_IN != 0 {
                 dead.push(k);
-            } else if accepted[i] {
+            } else {
                 survivors.push(k);
             }
         }
@@ -179,7 +173,10 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
             let mut args = vec!["DEL"];
             args.extend(chunk.iter().map(String::as_str));
             let r = c.send(&args);
-            assert!(r.starts_with(':'), "DEL is never refused: {r:?}");
+            deleted_live += r
+                .strip_prefix(':')
+                .and_then(|n| n.trim().parse::<usize>().ok())
+                .unwrap_or_else(|| panic!("DEL is never refused: {r:?}"));
         }
         deleted.extend(dead);
         // Right after the DELs (before a reclaim fold can have committed) and
@@ -198,7 +195,7 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
         eprintln!(
             "round {r}: after the DELs cold_dead_slots {} used_memory {} ({:.2}x); 3 s later \
              used_memory {} ({:.2}x maxmemory) rss {} cold_dead_slots {} cold_dead_slot_bytes \
-             {} writes refused so far {refused}",
+             {} evicted so far {}",
             fresh.dead_slots,
             fresh.used,
             ratio(fresh.used),
@@ -206,7 +203,8 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
             ratio(s.used),
             s.rss,
             s.dead_slots,
-            s.dead_bytes
+            s.dead_bytes,
+            info_u64(&mut c, "evicted_keys")
         );
     }
     assert!(
@@ -218,8 +216,8 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
 
     // The reclaim: used_memory settles within 1.5x maxmemory and the ledger
     // holds under a tenth of the keys deleted. Without reclaim it holds every
-    // deleted cold key (~95% of them on the PR head), and even with writes
-    // refused at admission a whole round's worth (~20%): reclaim is what
+    // deleted cold key (~95% of them on the PR head), and even with the bound
+    // at admission a whole round's worth (~20%): reclaim is what
     // gets it lower. (It stops once the ledger is under its share of the
     // budget, so "back to zero" is not the criterion.)
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -233,7 +231,7 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
             Instant::now() < deadline,
             "used_memory {} is {:.2}x maxmemory {MAXMEMORY} (peak {:.2}x), ledger {} slots \
              ({} bytes) after deleting {} keys (cap {ledger_cap}), after {} rounds of delete \
-             churn; {refused} writes refused; dir {}",
+             churn; dir {}",
             s.used,
             ratio(s.used),
             ratio(peak.used),
@@ -247,7 +245,7 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
     };
     eprintln!(
         "settled: used_memory {} ({:.2}x), rss {} (peak rss {}), ledger {} bytes / {} slots \
-         (peak {} / {}), writes refused {refused}",
+         (peak {} / {})",
         settled.used,
         ratio(settled.used),
         settled.rss,
@@ -263,29 +261,51 @@ fn used_memory_stays_bounded_under_cold_delete_churn() {
         ratio(peak.used)
     );
 
-    // No acknowledged, never-deleted key was lost moving between files, and
-    // no deleted key came back — live, then after kill -9 + restart.
+    // Nothing vanished without a count, and no deleted key came back — live,
+    // then after kill -9 + restart.
     let sampled_dead: Vec<String> = deleted.iter().step_by(13).cloned().collect();
-    let check = |c: &mut Conn, when: &str| {
-        let live = count_matching(c, &survivors, Some(val.as_str()));
-        let back = sampled_dead.len() - count_matching(c, &sampled_dead, None);
-        assert!(
-            live == survivors.len() && back == 0,
-            "{when}: {live} of {} acknowledged survivors read back, {back} of {} sampled \
-             deleted keys came back; dir {}",
-            survivors.len(),
-            sampled_dead.len(),
+    let none_back = |c: &mut Conn, when: &str| {
+        let gone = matching(c, &sampled_dead, None);
+        let back = gone.iter().filter(|gone| !**gone).count();
+        assert_eq!(
+            back,
+            0,
+            "{when}: deleted keys came back; dir {}",
             dir.display()
         );
     };
-    check(&mut c, "live");
+    let live = matching(&mut c, &survivors, Some(val.as_str()));
+    let evicted = info_u64(&mut c, "evicted_keys") as usize;
+    let live_count = live.iter().filter(|l| **l).count();
+    assert_eq!(
+        deleted_live + evicted + live_count,
+        ROUNDS * PER_ROUND,
+        "every acknowledged key is deleted ({deleted_live}), evicted ({evicted}) or readable \
+         ({live_count} of {}); dir {}",
+        survivors.len(),
+        dir.display()
+    );
+    assert!(live_count > 0, "precondition: some survivors were kept");
+    none_back(&mut c, "live");
     std::thread::sleep(Duration::from_secs(2)); // everysec fsync
     server.kill_now();
     common::wait_for_port_down(port);
     drop(c);
     let (_server2, port2) = spawn(&dir);
     let mut c2 = Conn::open(port2);
-    check(&mut c2, "after kill -9 + restart");
+    let after = matching(&mut c2, &survivors, Some(val.as_str()));
+    let (mut lost, mut returned) = (0usize, 0usize);
+    for (before, after) in live.iter().zip(&after) {
+        lost += usize::from(*before && !*after);
+        returned += usize::from(!*before && *after);
+    }
+    assert_eq!(
+        (lost, returned),
+        (0, 0),
+        "after kill -9 + restart: (readable keys lost, evicted keys back); dir {}",
+        dir.display()
+    );
+    none_back(&mut c2, "after kill -9 + restart");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

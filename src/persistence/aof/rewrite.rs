@@ -2,6 +2,7 @@
 //! single / sharded rewrite paths.
 #![allow(unused_imports, unused_variables, unreachable_code, clippy::empty_loop)]
 
+use super::lane::fold_tee::FoldStream;
 use super::*;
 
 /// Generate synthetic RESP commands from the current database state for AOF rewriting.
@@ -456,6 +457,16 @@ impl DrainOutcome {
         }
     }
 
+    /// Consume a record the torn old generation must not receive (moon#1314):
+    /// it is dropped, and a waiting client is told its write is not logged.
+    /// The fold's snapshot, if it commits, holds the record's effect.
+    fn drop_torn(&mut self, msg: AofMessage) {
+        self.drained += 1;
+        if let AofMessage::AppendSync { ack, .. } = msg {
+            let _ = ack.send(AofAck::WriteFailed);
+        }
+    }
+
     /// Resolve every parked AppendSync ack after the rewrite-boundary fsync.
     /// `synced=true` → `Synced`; `false` → `FsyncFailed`. A fresh `AofAck` is
     /// built per sender so `AofAck` needs no `Copy`/`Clone`. Drains the vec so a
@@ -540,6 +551,24 @@ pub(crate) fn sync_and_fulfill_drain(
     }
 }
 
+/// [`sync_and_fulfill_drain`], without the fsync where the fold puts it off
+/// (`FoldStream::defers_sync`): the acks then confirm the `write(2)`.
+#[cfg(any(feature = "runtime-monoio", feature = "runtime-tokio"))]
+fn settle_fold_drain(
+    outcome: &mut DrainOutcome,
+    file: &mut std::fs::File,
+    incr_path: PathBuf,
+    ctx: &RecordCtx,
+    stream: Option<FoldStream<'_>>,
+) -> Result<(), MoonError> {
+    if stream.is_some_and(|s| s.defers_sync(ctx)) {
+        outcome.fulfill_acks(true);
+        return Ok(());
+    }
+    super::fsync_agent::sync_gate_for_test();
+    sync_and_fulfill_drain(outcome, file, incr_path)
+}
+
 pub use super::rewrite_overflow::{AOF_REWRITE_OVERFLOW_SPILLED, RewriteOverflow};
 
 /// Bounded variant of [`drain_pending_appends`]: drain at most `max_drain`
@@ -566,6 +595,23 @@ pub(crate) fn drain_pending_appends_bounded(
     db_ctx: &mut RecordCtx,
     floor: FoldEpoch,
 ) -> Result<DrainOutcome, MoonError> {
+    let drained = drain_pending_appends_bounded_inner(rx, file, max_drain, db_ctx, floor);
+    // A failed record write may have torn the stream: its writer latches
+    // (moon#1314).
+    if drained.is_err() {
+        db_ctx.set_torn(true);
+    }
+    drained
+}
+
+#[cfg(any(feature = "runtime-monoio", feature = "runtime-tokio"))]
+fn drain_pending_appends_bounded_inner(
+    rx: &channel::MpscReceiver<AofMessage>,
+    file: &mut std::fs::File,
+    max_drain: usize,
+    db_ctx: &mut RecordCtx,
+    floor: FoldEpoch,
+) -> Result<DrainOutcome, MoonError> {
     use std::io::Write;
     let mut outcome = DrainOutcome::default();
     while outcome.drained < max_drain {
@@ -573,6 +619,11 @@ pub(crate) fn drain_pending_appends_bounded(
             // #455: already in the base of `file`'s generation — skip the
             // bytes, still count it (the bound counted it) and park its ack.
             Ok(msg) if is_folded(&msg, floor) => outcome.fold_away(msg),
+            Ok(msg @ (AofMessage::Append { .. } | AofMessage::AppendSync { .. }))
+                if db_ctx.is_torn() =>
+            {
+                outcome.drop_torn(msg);
+            }
             Ok(msg) => match msg {
                 AofMessage::Append {
                     bytes: data,
@@ -667,6 +718,23 @@ pub(crate) fn drain_pending_appends_framed(
     db_ctx: &mut RecordCtx,
     floor: FoldEpoch,
 ) -> Result<DrainOutcome, MoonError> {
+    let drained = drain_pending_appends_framed_inner(rx, file, max_drain, db_ctx, floor);
+    // A failed record write may have torn the stream: its writer latches
+    // (moon#1314).
+    if drained.is_err() {
+        db_ctx.set_torn(true);
+    }
+    drained
+}
+
+#[cfg(any(feature = "runtime-monoio", feature = "runtime-tokio"))]
+fn drain_pending_appends_framed_inner(
+    rx: &channel::MpscReceiver<AofMessage>,
+    file: &mut std::fs::File,
+    max_drain: usize,
+    db_ctx: &mut RecordCtx,
+    floor: FoldEpoch,
+) -> Result<DrainOutcome, MoonError> {
     use std::io::Write;
     let mut outcome = DrainOutcome::default();
     let write_framed = |file: &mut std::fs::File, lsn: u64, data: &[u8]| -> std::io::Result<()> {
@@ -680,6 +748,11 @@ pub(crate) fn drain_pending_appends_framed(
         match rx.try_recv() {
             // #455: see `drain_pending_appends_bounded`.
             Ok(msg) if is_folded(&msg, floor) => outcome.fold_away(msg),
+            Ok(msg @ (AofMessage::Append { .. } | AofMessage::AppendSync { .. }))
+                if db_ctx.is_torn() =>
+            {
+                outcome.drop_torn(msg);
+            }
             Ok(msg) => match msg {
                 AofMessage::Append {
                     lsn,
@@ -823,6 +896,7 @@ pub(crate) fn do_rewrite_per_shard(
     fold_notifier: &std::sync::Arc<crate::runtime::channel::Notify>,
     last_db: &mut RecordCtx,
     floor: FoldEpoch,
+    stream: Option<FoldStream<'_>>,
 ) -> Result<FoldOutcome, MoonError> {
     use ringbuf::traits::Producer;
     // #455: `file` and `last_db` are only ever switched to the new generation
@@ -853,7 +927,13 @@ pub(crate) fn do_rewrite_per_shard(
     // stream the live writer was appending to before the fold — so they
     // continue the writer's running db context (`last_db`), not a fresh 0.
     let mut pre_drain = drain_pending_appends_framed(rx, file, pre_drain_bound, last_db, floor)?;
-    sync_and_fulfill_drain(&mut pre_drain, file, PathBuf::from("<aof per-shard incr>"))?;
+    settle_fold_drain(
+        &mut pre_drain,
+        file,
+        PathBuf::from("<aof per-shard incr>"),
+        last_db,
+        stream,
+    )?;
     info!(
         "F6 shard {} phase1 done: drained {} appends ({:.1}ms)",
         shard_id,
@@ -919,13 +999,25 @@ pub(crate) fn do_rewrite_per_shard(
     // prevents an infinite drain loop under sustained high write load where new
     // (post-snapshot) appends arrive faster than we can drain them.
     let mut mid_drain = drain_pending_appends_framed(rx, file, pending_aof_count, last_db, floor)?;
-    sync_and_fulfill_drain(&mut mid_drain, file, PathBuf::from("<aof per-shard incr>"))?;
+    settle_fold_drain(
+        &mut mid_drain,
+        file,
+        PathBuf::from("<aof per-shard incr>"),
+        last_db,
+        stream,
+    )?;
     info!(
         "F6 shard {} phase3 done: drained {} mid-appends ({:.1}ms total)",
         shard_id,
         mid_drain.drained,
         _fold_t0.elapsed().as_secs_f64() * 1000.0
     );
+
+    // moon#1266: from here to the end of the fold the shard threads write their
+    // own records again (`lane::fold_tee`).
+    if let Some(stream) = stream {
+        stream.begin(rx, file, last_db, floor, fold_snapshot.fold_epoch)?;
+    }
 
     // Phase 6: write new base, advance THIS shard's manifest entry (no seq
     // commit), reopen to the new incr. moon#1185: the base image streams in
@@ -965,6 +1057,11 @@ pub(crate) fn do_rewrite_per_shard(
         fold_snapshot.cold_file_watermark,
         cold_deletes,
     )?;
+    // Before this shard can be part of a committed generation.
+    if let Some(stream) = stream {
+        stream.replicate(&new_file)?;
+        coord.watch_new_incr(stream.new_incr_failed());
+    }
 
     info!(
         "F6 per-shard rewrite: shard {} folded (drained {}+{} appends), new seq {}",
@@ -1172,6 +1269,7 @@ pub(crate) fn do_rewrite_sharded(
     )>,
     last_db: &mut RecordCtx,
     floor: FoldEpoch,
+    stream: Option<FoldStream<'_>>,
 ) -> Result<FoldOutcome, MoonError> {
     use ringbuf::traits::Producer;
 
@@ -1196,7 +1294,7 @@ pub(crate) fn do_rewrite_sharded(
     // task #35: continues the writer's running db context (this IS the
     // writer's live `file`).
     let mut pre_drain = drain_pending_appends(rx, file, last_db, floor)?;
-    sync_and_fulfill_drain(&mut pre_drain, file, manifest.incr_path())?;
+    settle_fold_drain(&mut pre_drain, file, manifest.incr_path(), last_db, stream)?;
     info!(
         "TopLevel fold phase1 done: drained {} appends ({:.1}ms)",
         pre_drain.drained,
@@ -1230,12 +1328,18 @@ pub(crate) fn do_rewrite_sharded(
     // at the end of phase 4.  This mirrors the identical bound used by
     // `drain_pending_appends_framed` in `do_rewrite_per_shard`.
     let mut mid_drain = drain_pending_appends_bounded(rx, file, pending_aof_count, last_db, floor)?;
-    sync_and_fulfill_drain(&mut mid_drain, file, manifest.incr_path())?;
+    settle_fold_drain(&mut mid_drain, file, manifest.incr_path(), last_db, stream)?;
     info!(
         "TopLevel fold phase3 done: drained {} mid-appends ({:.1}ms)",
         mid_drain.drained,
         _fold_t0.elapsed().as_secs_f64() * 1000.0
     );
+
+    // moon#1266: from here to the end of the fold the shard threads write their
+    // own records again (`lane::fold_tee`).
+    if let Some(stream) = stream {
+        stream.begin(rx, file, last_db, floor, fold_snapshot.fold_epoch)?;
+    }
 
     // Phase 4 (= Phase 6 in do_rewrite_per_shard numbering):
     // Write new base RDB, advance the manifest (bumps seq, writes manifest,
@@ -1258,12 +1362,16 @@ pub(crate) fn do_rewrite_sharded(
         |new_incr| {
             // #455: opened (with its head) BEFORE the manifest flips, so
             // switching `file` below cannot fail — see `FoldOutcome`.
-            open_new_incr(
+            let new_file = open_new_incr(
                 new_incr,
                 false,
                 cold_watermark,
                 cold_deletes.take().unwrap_or_default(),
-            )
+            )?;
+            if let Some(stream) = stream {
+                stream.replicate(&new_file)?;
+            }
+            Ok(new_file)
         },
     )?;
     *file = new_file;
@@ -1365,6 +1473,7 @@ pub(crate) fn rewrite_aof_sharded_sync(
     )>,
     last_db: &mut RecordCtx,
     floor: FoldEpoch,
+    stream: Option<FoldStream<'_>>,
 ) -> Result<(FoldOutcome, std::fs::File), MoonError> {
     use ringbuf::traits::Producer;
     use std::io::Write as _;
@@ -1387,82 +1496,14 @@ pub(crate) fn rewrite_aof_sharded_sync(
     // Phase 1: pre-drain (RAW RESP) into old file, then fsync + resolve parked
     // AppendSync acks (D2 fix: park acks here; fulfill after boundary fsync so
     // clients are never told Synced before the bytes are durable).
-    // drain_pending_appends is #[cfg(runtime-monoio)] only; under tokio we do
-    // the minimal equivalent inline (read until channel is empty).
-    let mut pre_shutdown_requested = false;
-    {
-        let mut pre_acks: Vec<crate::runtime::channel::OneshotSender<AofAck>> = Vec::new();
-        while let Ok(msg) = rx.try_recv() {
-            // #455: already in the base of the file being appended to.
-            if is_folded(&msg, floor) {
-                AOF_REWRITE_LATE_RECORDS_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let AofMessage::AppendSync { ack, .. } = msg {
-                    pre_acks.push(ack);
-                }
-                continue;
-            }
-            match msg {
-                AofMessage::Append {
-                    db,
-                    bytes: data,
-                    clock_ms,
-                    txn,
-                    ..
-                } => {
-                    for sel in last_db.prefix_for(db, clock_ms, txn, data.is_empty()) {
-                        old_file.write_all(&sel).map_err(|e| AofError::Io {
-                            path: aof_path.to_path_buf(),
-                            source: e,
-                        })?;
-                    }
-                    old_file.write_all(&data).map_err(|e| AofError::Io {
-                        path: aof_path.to_path_buf(),
-                        source: e,
-                    })?;
-                }
-                AofMessage::AppendSync {
-                    db,
-                    bytes: data,
-                    ack,
-                    clock_ms,
-                    txn,
-                    ..
-                } => {
-                    for sel in last_db.prefix_for(db, clock_ms, txn, data.is_empty()) {
-                        old_file.write_all(&sel).map_err(|e| AofError::Io {
-                            path: aof_path.to_path_buf(),
-                            source: e,
-                        })?;
-                    }
-                    old_file.write_all(&data).map_err(|e| AofError::Io {
-                        path: aof_path.to_path_buf(),
-                        source: e,
-                    })?;
-                    pre_acks.push(ack);
-                }
-                AofMessage::Shutdown => {
-                    pre_shutdown_requested = true;
-                }
-                rewrite @ (AofMessage::Rewrite(..)
-                | AofMessage::RewriteSharded(..)
-                | AofMessage::RewritePerShard { .. }) => resolve_unrunnable_rewrite(rewrite),
-            }
-        }
-        let _ = old_file.flush();
-        // Fulfill pre-drain acks after the boundary fsync (issue #140).
-        match old_file.sync_data() {
-            Ok(()) => {
-                for ack in pre_acks {
-                    let _ = ack.send(AofAck::Synced);
-                }
-            }
-            Err(_) => {
-                for ack in pre_acks {
-                    let _ = ack.send(AofAck::FsyncFailed);
-                }
-            }
-        }
-    }
+    let mut pre_drain = drain_pending_appends_bounded(rx, old_file, usize::MAX, last_db, floor)?;
+    settle_fold_drain(
+        &mut pre_drain,
+        old_file,
+        aof_path.to_path_buf(),
+        last_db,
+        stream,
+    )?;
     info!(
         "rewrite_aof_sharded_sync (tokio) phase1 done ({:.1}ms)",
         _fold_t0.elapsed().as_secs_f64() * 1000.0
@@ -1493,92 +1534,25 @@ pub(crate) fn rewrite_aof_sharded_sync(
     // reopened new file after this function returns. Draining them here would
     // cause them to be written to old_file (old inode), which is superseded by
     // the rename in phase 4 → those bytes are lost on restart (D1 bug).
-    let mut mid_shutdown_requested = false;
-    {
-        let mut mid_acks: Vec<crate::runtime::channel::OneshotSender<AofAck>> = Vec::new();
-        let mut drained = 0usize;
-        while drained < pending_aof_count {
-            match rx.try_recv() {
-                // #455: already in the base of the file being appended to;
-                // still counted, the bound counted it.
-                Ok(msg) if is_folded(&msg, floor) => {
-                    drained += 1;
-                    AOF_REWRITE_LATE_RECORDS_FOLDED
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let AofMessage::AppendSync { ack, .. } = msg {
-                        mid_acks.push(ack);
-                    }
-                }
-                Ok(msg) => match msg {
-                    AofMessage::Append {
-                        db,
-                        bytes: data,
-                        clock_ms,
-                        txn,
-                        ..
-                    } => {
-                        for sel in last_db.prefix_for(db, clock_ms, txn, data.is_empty()) {
-                            old_file.write_all(&sel).map_err(|e| AofError::Io {
-                                path: aof_path.to_path_buf(),
-                                source: e,
-                            })?;
-                        }
-                        old_file.write_all(&data).map_err(|e| AofError::Io {
-                            path: aof_path.to_path_buf(),
-                            source: e,
-                        })?;
-                        drained += 1;
-                    }
-                    AofMessage::AppendSync {
-                        db,
-                        bytes: data,
-                        ack,
-                        clock_ms,
-                        txn,
-                        ..
-                    } => {
-                        for sel in last_db.prefix_for(db, clock_ms, txn, data.is_empty()) {
-                            old_file.write_all(&sel).map_err(|e| AofError::Io {
-                                path: aof_path.to_path_buf(),
-                                source: e,
-                            })?;
-                        }
-                        old_file.write_all(&data).map_err(|e| AofError::Io {
-                            path: aof_path.to_path_buf(),
-                            source: e,
-                        })?;
-                        drained += 1;
-                        mid_acks.push(ack);
-                    }
-                    AofMessage::Shutdown => {
-                        mid_shutdown_requested = true;
-                    }
-                    rewrite @ (AofMessage::Rewrite(..)
-                    | AofMessage::RewriteSharded(..)
-                    | AofMessage::RewritePerShard { .. }) => resolve_unrunnable_rewrite(rewrite),
-                },
-                Err(_) => break,
-            }
-        }
-        let _ = old_file.flush();
-        // Fulfill mid-drain acks after the boundary fsync (issue #140).
-        match old_file.sync_data() {
-            Ok(()) => {
-                for ack in mid_acks {
-                    let _ = ack.send(AofAck::Synced);
-                }
-            }
-            Err(_) => {
-                for ack in mid_acks {
-                    let _ = ack.send(AofAck::FsyncFailed);
-                }
-            }
-        }
-        info!(
-            "rewrite_aof_sharded_sync (tokio) phase3 mid-drain done: {} messages ({:.1}ms)",
-            drained,
-            _fold_t0.elapsed().as_secs_f64() * 1000.0
-        );
+    let mut mid_drain =
+        drain_pending_appends_bounded(rx, old_file, pending_aof_count, last_db, floor)?;
+    settle_fold_drain(
+        &mut mid_drain,
+        old_file,
+        aof_path.to_path_buf(),
+        last_db,
+        stream,
+    )?;
+    info!(
+        "rewrite_aof_sharded_sync (tokio) phase3 mid-drain done: {} messages ({:.1}ms)",
+        mid_drain.drained,
+        _fold_t0.elapsed().as_secs_f64() * 1000.0
+    );
+
+    // moon#1266: from here to the end of the fold the shard threads write their
+    // own records again (`lane::fold_tee`).
+    if let Some(stream) = stream {
+        stream.begin(rx, old_file, last_db, floor, snapshot_epoch)?;
     }
 
     // Phase 4: write RDB snapshot to aof_path (atomic tmp → rename).
@@ -1622,6 +1596,9 @@ pub(crate) fn rewrite_aof_sharded_sync(
         write_generation_head(&mut f, false, cold_watermark, cold_deletes, &tmp_path)?;
         base_len
     };
+    if let Some(stream) = stream {
+        stream.replicate(&f)?;
+    }
     std::fs::rename(&tmp_path, aof_path).map_err(|e| AofError::RewriteFailed {
         detail: format!(
             "rename {} -> {}: {}",
@@ -1655,7 +1632,7 @@ pub(crate) fn rewrite_aof_sharded_sync(
         base_len,
         _fold_t0.elapsed().as_secs_f64() * 1000.0
     );
-    if pre_shutdown_requested || mid_shutdown_requested {
+    if pre_drain.shutdown_requested || mid_drain.shutdown_requested {
         warn!(
             "rewrite_aof_sharded_sync (tokio): shutdown requested during rewrite \
              (will honor on next recv)"

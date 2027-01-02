@@ -127,7 +127,20 @@ fn count(f: impl Fn(&crate::storage::tiered::cold_index::ColdIndex) -> usize) ->
 
 #[test]
 fn a_systematic_reclaim_bug_disables_the_reclaim_and_keeps_spilling() {
-    std::thread::spawn(|| {
+    a_systematic_reclaim_bug(false);
+}
+
+/// The same when each death lands between the tick's completion drain, which
+/// charges deaths, and its reclaim: the reclaim saw the dead thread first and
+/// took the culprit mark, so the next drain charged the death to spilling's
+/// restart budget.
+#[test]
+fn a_reclaim_death_after_the_drain_is_still_charged_to_the_reclaim() {
+    a_systematic_reclaim_bug(true);
+}
+
+fn a_systematic_reclaim_bug(dies_after_the_drain: bool) {
+    std::thread::spawn(move || {
         let tmp = tempfile::tempdir().expect("tempdir");
         let shard_dir = tmp.path().join("shard-0");
         let live = fixture(tmp.path(), &shard_dir);
@@ -138,18 +151,29 @@ fn a_systematic_reclaim_bug_disables_the_reclaim_and_keeps_spilling() {
         let mut manifest =
             Some(ShardManifest::open(&shard_dir.join("shard-0.manifest")).expect("manifest"));
         // Every reclaim write panics, whatever the file: a reclaim bug.
-        let st =
-            SpillThread::with_fault(0, Some(PanicPlan::times(PanicPoint::ReclaimWrite, 1_000)));
+        let plan = if dies_after_the_drain {
+            PanicPlan::gated(PanicPoint::ReclaimWrite)
+        } else {
+            PanicPlan::times(PanicPoint::ReclaimWrite, 1_000)
+        };
+        let st = SpillThread::with_fault(0, Some(plan.clone()));
         let (tx, _rx) = crate::runtime::channel::mpsc_bounded::<AofMessage>(16);
         let pool = AofWriterPool::top_level(tx);
         let runtime_config = Arc::new(parking_lot::RwLock::new(
             crate::config::RuntimeConfig::default(),
         ));
         let mut next = FIRST_NEW;
-        let disabled_before = crate::storage::tiered::spill_thread::cold_reclaim_disabled_shards();
         let mut tick = |manifest: &mut Option<ShardManifest>| {
             let was_dead = st.is_dead();
             drain_and_apply(&st, manifest, &mut sink(), 1, 0);
+            // Gated: a job waits at its panic until this drain is over.
+            if plan.release() {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !st.is_dead() {
+                    assert!(Instant::now() < end, "the released job did not die");
+                    std::thread::yield_now();
+                }
+            }
             cold_reclaim_tick::run(
                 &shared,
                 0,
@@ -177,9 +201,8 @@ fn a_systematic_reclaim_bug_disables_the_reclaim_and_keeps_spilling() {
             respawns += usize::from(tick(&mut manifest).1);
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(
-            crate::storage::tiered::spill_thread::cold_reclaim_disabled_shards() > disabled_before
-        );
+        // Process-wide: other tests move it too, but this shard counts in it.
+        assert!(crate::storage::tiered::spill_thread::cold_reclaim_disabled_shards() >= 1);
         // The death that disabled it is respawned like the others.
         let deadline = Instant::now() + Duration::from_secs(5);
         while st.is_dead() {

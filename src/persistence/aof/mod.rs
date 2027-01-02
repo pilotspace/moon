@@ -186,6 +186,7 @@ pub static AOF_WRITERS_MISSING_APPENDS: std::sync::atomic::AtomicUsize =
 #[inline]
 pub fn aof_last_append_ok() -> bool {
     AOF_WRITERS_MISSING_APPENDS.load(std::sync::atomic::Ordering::Acquire) == 0
+        && !aof_write_fault_active()
 }
 
 /// Whether the last AOF rewrite (`BGREWRITEAOF`, or the #433 auto-rewrite)
@@ -484,6 +485,10 @@ pub struct PerShardRewriteCoord {
     /// refuse to start. On abort the old generation (`old_seq`) stays the
     /// committed state for all shards (crash-safe).
     failed: std::sync::atomic::AtomicBool,
+    /// Each folded shard's "a write to the new incr failed" flag: shards go
+    /// on writing while the others fold, so the commit checks them last
+    /// (`lane::fold_tee`).
+    new_incr_failed: parking_lot::Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>,
     /// The committed generation, published exactly once by the terminal writer
     /// (`new_seq` on success, `old_seq` on abort/commit-failure). Every folded
     /// writer blocks on this in `await_outcome` after `shard_done` so it can
@@ -531,6 +536,7 @@ impl PerShardRewriteCoord {
             old_seq: current_seq,
             n_shards,
             failed: std::sync::atomic::AtomicBool::new(false),
+            new_incr_failed: parking_lot::Mutex::new(Vec::new()),
             outcome: parking_lot::Mutex::new(None),
             outcome_cv: parking_lot::Condvar::new(),
             in_progress,
@@ -581,6 +587,11 @@ impl PerShardRewriteCoord {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// A shard that folded: do not commit if `failed` is set by then.
+    pub(crate) fn watch_new_incr(&self, failed: Arc<std::sync::atomic::AtomicBool>) {
+        self.new_incr_failed.lock().push(failed);
+    }
+
     /// Called by each writer AFTER it has durably written its new base+incr at
     /// `new_seq` and reopened its append file. Decrements the countdown; the
     /// final caller commits the manifest (single seq flip) and prunes the old
@@ -597,7 +608,12 @@ impl PerShardRewriteCoord {
         if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Abort if any shard failed to fold: committing new_seq while a
             // shard lacks its new base would break recovery. Keep old_seq.
-            if self.failed.load(Ordering::Acquire) {
+            let incomplete = self
+                .new_incr_failed
+                .lock()
+                .iter()
+                .any(|f| f.load(Ordering::Acquire));
+            if incomplete || self.failed.load(Ordering::Acquire) {
                 let m = self.manifest.lock();
                 // Best-effort: prune the orphaned new-seq files written by the
                 // shards that DID fold, so they don't linger.
@@ -842,6 +858,7 @@ pub mod rewrite_overflow;
 /// `CONFIG SET appendfsync` at runtime (R1 review, finding 8).
 pub mod runtime_fsync;
 pub mod torn_tail;
+pub(crate) mod write_fault;
 pub mod writer_stop;
 mod writer_task;
 
@@ -858,6 +875,7 @@ pub use rewrite::generate_rewrite_commands;
 // `rewrite_aof` is defined only under the tokio runtime; gate its re-export to match.
 #[cfg(feature = "runtime-tokio")]
 pub use rewrite::rewrite_aof;
+pub use write_fault::aof_write_fault_active;
 pub use writer_task::{aof_writer_task, per_shard_aof_writer_task};
 // Test-only torn-write injection hook, consumed by pool_tests; gated to match its
 // definition in writer_task.rs.

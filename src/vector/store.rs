@@ -5616,6 +5616,91 @@ mod bg_compact_tests {
         );
     }
 
+    /// LSNs restart at boot, so a copy written before it can carry a higher
+    /// one than the copy that replaced it after. A merge of both segments kept
+    /// the old copy, which its tombstone then removed: the key was gone.
+    #[test]
+    fn test_merge_keeps_the_live_copy_of_a_key_rewritten_after_a_restart() {
+        distance::init();
+        let compactor = BackgroundCompactor::new(1);
+        for background in [false, true] {
+            let mut store = VectorStore::new();
+            store.create_index(make_idx(64)).unwrap();
+            const T: usize = 15;
+            let key = |i: usize| format!("doc:{i}");
+            // Every old copy must carry a higher LSN than its replacement.
+            for _ in 0..100 {
+                store.txn_manager_mut().allocate_lsn();
+            }
+            for i in 0..T {
+                insert(&mut store, key(i).as_bytes(), random_vec(64, i as u64));
+            }
+            store.force_compact_index(b"idx").unwrap();
+
+            store.txn_manager = TransactionManager::new();
+            for i in 0..5 {
+                store.mark_deleted_for_key(key(i).as_bytes());
+                insert(
+                    &mut store,
+                    key(i).as_bytes(),
+                    random_vec(64, 100 + i as u64),
+                );
+            }
+            store.force_compact_index(b"idx").unwrap();
+
+            if background {
+                let idx = store.get_index_mut(b"idx").unwrap();
+                assert!(idx.begin_background_merge(&compactor));
+            }
+            store
+                .force_merge_index_with_tolerance(b"idx", 0.0)
+                .expect("merge");
+            assert_eq!(store.immutable_segment_count(b"idx"), Some(1));
+            let mut found = search_key_hashes(&mut store, &random_vec(64, 5), 2 * T);
+            found.sort_unstable();
+            let mut want: Vec<u64> = (0..T)
+                .map(|i| xxhash_rust::xxh64::xxh64(key(i).as_bytes(), 0))
+                .collect();
+            want.sort_unstable();
+            assert_eq!(found, want, "background={background}");
+        }
+    }
+
+    /// Merging segments whose documents are all deleted succeeds and leaves
+    /// one segment: it must not fail, which would also keep the old segments.
+    #[test]
+    fn test_merge_of_only_deleted_documents_succeeds() {
+        distance::init();
+        let compactor = BackgroundCompactor::new(1);
+        for background in [false, true] {
+            let mut store = VectorStore::new();
+            store.create_index(make_idx(64)).unwrap();
+            let key = |i: usize| format!("doc:{i}");
+            for batch in [0..10, 10..20] {
+                for i in batch {
+                    insert(&mut store, key(i).as_bytes(), random_vec(64, i as u64));
+                }
+                store.force_compact_index(b"idx").unwrap();
+            }
+            for i in 0..20 {
+                store.mark_deleted_for_key(key(i).as_bytes());
+            }
+
+            if background {
+                let idx = store.get_index_mut(b"idx").unwrap();
+                assert!(idx.begin_background_merge(&compactor));
+            }
+            let stats = store
+                .force_merge_index_with_tolerance(b"idx", 0.0)
+                .expect("merge");
+            assert_eq!(stats.segments_merged, 2, "background={background}");
+            assert_eq!(stats.live_vectors, 0, "background={background}");
+            assert_eq!(store.immutable_segment_count(b"idx"), Some(1));
+            let found = search_key_hashes(&mut store, &random_vec(64, 5), 40);
+            assert_eq!(found, [0u64; 0], "background={background}");
+        }
+    }
+
     // ── Merge test 3 ─────────────────────────────────────────────────────────
 
     /// A key deleted via steady-state interior tombstone on an Arc'd immutable

@@ -311,6 +311,18 @@ impl RewriteOverflow {
         Ok(())
     }
 
+    /// Take what is spilled so far without disarming (a fold that hands the
+    /// append position back mid-way, `lane::fold_tee`). While the result is
+    /// non-empty producers keep spilling; an empty one lets them send again.
+    #[cfg(any(feature = "runtime-monoio", feature = "runtime-tokio"))]
+    pub(crate) fn take_spilled(&self) -> Vec<AofMessage> {
+        let mut buf = self.buf.lock();
+        if buf.is_empty() {
+            self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        std::mem::take(&mut *buf)
+    }
+
     /// Post-fold drain + disarm, PerShard framed format
     /// (`[u64 lsn][u32 len][RESP]`). Writes (a) the channel's current
     /// contents, then (b) the buffered overflow, fsyncs the boundary,
@@ -365,6 +377,13 @@ impl RewriteOverflow {
                     .load(std::sync::atomic::Ordering::SeqCst),
             );
         }
+        if db_ctx.is_torn() {
+            // The fold aborted and `file` is still the torn old incr
+            // (moon#1314): write nothing. Queued records are dropped by the
+            // writer's latched loop.
+            self.disarm_dropping();
+            return Ok(());
+        }
         // Two-phase drain (deep-review P2): the buffer lock is held only for
         // each SWAP, never across the disk writes — a shard thread deciding
         // spill-vs-send must not park behind a multi-second file drain.
@@ -399,6 +418,7 @@ impl RewriteOverflow {
                 }
                 file.write_all(data)
             };
+        let mut records_written = false;
         let mut drained_overflow = 0usize;
         let mut folded_into_base = 0usize;
         let result = (|| -> Result<(), MoonError> {
@@ -545,6 +565,7 @@ impl RewriteOverflow {
                     return Err(e);
                 }
             }
+            records_written = true;
             if outcome.drained > 0 || drained_overflow > 0 || folded_into_base > 0 {
                 sync_and_fulfill_drain(
                     &mut outcome,
@@ -570,6 +591,9 @@ impl RewriteOverflow {
             Ok(())
         })();
         if result.is_err() {
+            if !records_written {
+                db_ctx.set_torn(true); // moon#1314: the writer latches
+            }
             // Failed drain: disarm and clear so producers stop spilling into
             // a buffer nobody will drain; count everything still buffered as
             // lost (fail-loud, never silent).

@@ -544,6 +544,48 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 ### Fixed
 
 - **ACL rules know the six newest sorted-set commands.** `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX` and `ZDIFFSTORE` were in no category: a user with `+@all -@write` could still run the four that write, and a rule that named one was refused. A test now checks every registered command.
+
+- **BEHAVIOUR CHANGE: an evicting policy no longer refuses writes with `-OOM`
+  while disk offload is on** (moon#1156). Rewriting a key that had been spilled
+  leaves a dead slot in its spill file, whose bookkeeping counts towards
+  `maxmemory` but cannot be evicted. Past half a shard's budget every write
+  answered `-OOM`, and because the compaction that frees it compared against a
+  larger limit than the write gate (the footprint correction was missing), a
+  shard could go on refusing after the load had stopped. Now the two use the
+  same budget, and the policies that evict admit the write. While the
+  bookkeeping alone exceeds the budget, each write evicts one key for good
+  instead of moving it to disk, and a full spill queue drops victims too, as
+  redis does (`evicted_keys` counts them). Reads never cost a key. `noeviction`
+  is unchanged.
+
+- **A cold-reclaim crash is never charged to the spill thread's restart budget**
+  (moon#1265). When the spill thread died in a reclaim job between a shard
+  tick's completion drain and its reclaim, the death counted as a spill
+  failure. Five of those within ten minutes stopped the shard's spilling until
+  a restart.
+
+- **A `kill -9` during an AOF rewrite loses no acknowledged write**
+  (moon#1266). Under `everysec` and `no`, records acknowledged while a rewrite
+  ran were queued in memory until it ended, so a kill inside it lost all of
+  them (809 of 809 in one run). The shard threads now keep writing each record
+  before its reply during the rewrite: to the old generation, and to the new one
+  as soon as its file is open, so a crash before or after the manifest flip
+  replays a complete log. A rewrite that sees more than 256 MB of writes before
+  its base is ready is abandoned, and the old log stays complete; it used to drop
+  the excess. Automatic rewrites try again when the log has grown enough, and a
+  manual one has to be issued again.
+
+- **BEHAVIOUR CHANGE: after a failed AOF write, writes are refused until the log
+  is whole again** (moon#1314). When `write(2)` on the AOF failed (disk full, a
+  file-size limit, an I/O error), `everysec` and `no` went on acknowledging
+  writes that were never logged, while `INFO` said `aof_last_write_status:ok`.
+  Write commands now answer `-MISCONF Errors writing to the AOF file...`, as
+  redis does, and `INFO` says `err`. So do a script's first write and an `EXEC`
+  with a write command in it (`-EXECABORT`; a
+  script queued in it gets its error in the reply array). Reads still answer. Moon requests a rewrite
+  by itself, retries it every 5 s while it fails, and accepts writes again as
+  soon as one has written a clean generation.
+
 - **A cross-store `TXN` is now crash-atomic with an AOF** (moon#1300, which also
   closes the moon#1285 review findings). A `kill -9`, a torn log or a stop with
   a `TXN` open used to keep the transaction's uncommitted writes after the
@@ -816,6 +858,18 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   - `FILTER` is honoured at `--shards > 1`; it was refused with `ERR FILTER not supported in multi-shard mode yet`.
   - **BEHAVIOUR CHANGE, every shard count** — a `FILTER` clause and an inline `<prefilter>=>[KNN …]` prefix in one query now both apply. The prefix was ignored beside a clause.
   - Documents at exactly equal distance are ordered by key at `--shards > 1`, so `LIMIT` pages neither repeat nor skip one. `--shards 1` keeps insertion order for such ties.
+- **Vector search could lose documents for good after a restart.** Write
+  numbers start again at boot, and a merge of vector segments kept the copy of a
+  document with the higher number. A document re-written after the restart could
+  therefore lose to its own old copy, which was then dropped as deleted, and KNN
+  did not find it again until the next restart or re-write. A merge now keeps
+  the live copy.
+
+- **The first KNN search after a segment grew could miss documents.** The
+  bitmap of visited graph nodes is reused between searches, and growing it kept
+  the marks of the search before, so the next search skipped those nodes. In the
+  new test it missed 40 of 240 documents. The search after that was right.
+
 - **A wrong argument count on keys that span shards answered `CROSSSLOT`
   instead of the arity error.** The cross-shard guard for the multi-key family
   read key positions but never the argument count, so at `--shards 12`

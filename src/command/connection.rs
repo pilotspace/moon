@@ -854,8 +854,8 @@ fn info_raw(db: &Database, facts: &InstanceFacts) -> String {
         // moon#585: keys the disk-offload tier moved out of RAM. NOT
         // evictions — they are still in `DBSIZE` and still readable. This is
         // the counter to watch for memory-pressure activity on an instance
-        // with `--disk-offload enable`; `evicted_keys` stays 0 there because
-        // nothing left the keyspace.
+        // with `--disk-offload enable`; `evicted_keys` moves there only when
+        // a write drops a victim the tier cannot take (moon#1156).
         crate::admin::metrics_setup::spilled_keys(),
         crate::admin::metrics_setup::rejected_connections(),
         crate::admin::metrics_setup::total_net_input_bytes(),

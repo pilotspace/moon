@@ -387,12 +387,23 @@ impl SpillThread {
     /// (moon#1265 review), taken: the next call answers `None`. `None` too
     /// while a thread is running — the mark is then a job in progress, not
     /// a culprit — and when the thread died outside any reclaim job.
+    ///
+    /// A death after this tick's completion drain is seen here before
+    /// [`Self::take_death`] has charged it. The mark then stays: without it
+    /// that death would count against spilling's restart budget. The next
+    /// tick's call answers the same file again, which is no longer in flight
+    /// and so not counted twice.
     pub(crate) fn take_reclaim_culprit(&self) -> Option<u64> {
         if !self.is_dead() {
             return None;
         }
         // Ordered after the dead thread's store by `is_dead`'s fence.
-        let id = self.reclaim_running.swap(NO_RECLAIM_JOB, Ordering::Relaxed);
+        let charged = !matches!(self.worker.lock().supervisor.phase(), Phase::Running { .. });
+        let id = if charged {
+            self.reclaim_running.swap(NO_RECLAIM_JOB, Ordering::Relaxed)
+        } else {
+            self.reclaim_running.load(Ordering::Relaxed)
+        };
         (id != NO_RECLAIM_JOB).then_some(id)
     }
 

@@ -47,18 +47,18 @@
 //! `Append` reaches the file only when the writer thread gets to it, while
 //! the reply that acknowledges it leaves at once: a `kill -9` in between
 //! loses an acknowledged write. So WRITER mode carries a flag, `hold`, set
-//! whenever the writer owns the position for a reason that is not a rewrite
-//! fold or the write-error latch: from the boot until the writer's first
-//! hand-over ([`LaneCore::hold`] when the writer is attached), under
-//! `appendfsync always`, and after a producer's `AppendSync` flipped a DIRECT
-//! lane. While any lane of a pool is held the pool reports `always` to its
+//! whenever the writer owns the position for a reason that is not the
+//! write-error latch: from the boot until the writer's first hand-over
+//! ([`LaneCore::hold`] when the writer is attached), under `appendfsync
+//! always`, after a producer's `AppendSync` flipped a DIRECT lane, and around
+//! a rewrite fold (`lane::fold_tee`: the fold itself runs in DIRECT). While any lane of a pool is held the pool reports `always` to its
 //! producers: their replies wait for the writer's ack of a barrier queued after
 //! the record, which comes after the record's `write(2)` (with no fsync
 //! unless the policy is `always`: `group_commit::batch_needs_fsync`). A successful [`LaneCore::release`] clears
 //! it (DIRECT needs no hold: the flush points write before the replies), and
-//! so does [`LaneCore::close`]. What stays unheld in WRITER mode is the
-//! documented residual: a rewrite fold (and its post-fold drain) and a latched
-//! write error.
+//! so does [`LaneCore::close`]. What stays unheld in WRITER mode is a
+//! latched write error (writes are refused then, moon#1314) and a fold that
+//! could not hand the position back.
 //!
 //! Whether a reply waits is decided by its caller from the pool's view, not
 //! by this state machine; `tests/loom_aof_lane.rs` models the hand-over and
@@ -317,6 +317,19 @@ impl<C, F> LaneCore<C, F> {
         self.mode = Mode::Direct;
         self.held = false;
         Ok(())
+    }
+
+    /// The handed-over context, if the writer has not taken it back.
+    #[inline]
+    pub(crate) fn ctx_mut(&mut self) -> Option<&mut C> {
+        self.ctx.as_mut()
+    }
+
+    /// Whether a direct write failed that the writer has not taken back yet.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_failed_write(&self) -> bool {
+        self.write_failed
     }
 
     /// Whether [`Self::release`] could succeed now, the channel aside (a
