@@ -625,6 +625,11 @@ impl TextIndex {
                 h.update(&[n.sortable as u8, n.noindex as u8]);
             }
         }
+        // How text becomes terms. Change it with the analyzer: a file built by
+        // another one holds terms that a query no longer asks for.
+        if !self.text_fields.is_empty() {
+            h.update(b"analyzer-2");
+        }
         // Only where set, so that files of older indexes stay valid.
         if self.no_stop_words {
             h.update(b"no-stop-words");

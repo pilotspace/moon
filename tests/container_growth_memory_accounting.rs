@@ -497,6 +497,38 @@ fn test_hdel_self_recovery_past_maxmemory_boundary() {
     );
 }
 
+/// The JSON commands that only take something away are the same way out.
+#[test]
+fn test_json_self_recovery_past_maxmemory_boundary() {
+    let dir = test_tmpdir();
+    let (_guard, port) = spawn_moon_maxmemory(dir.path(), 4 * 1024);
+    let mut c = wait_ready(port);
+
+    let created = c.cmd(&[b"JSON.SET", b"doc", b"$", br#"{"l":[1,2,3,4,5],"n":7}"#]);
+    assert!(!matches!(created, V::Err(_)), "{created:?}");
+    let value = format!("\"{}\"", "v".repeat(1024));
+    let refused = (0..40).any(|i| {
+        let path = format!("$.f{i}");
+        c.cmd(&[b"JSON.SET", b"doc", path.as_bytes(), value.as_bytes()])
+            .is_oom_error()
+    });
+    assert!(refused, "setup: the document never crossed the cap");
+
+    for cmd in [
+        &[&b"JSON.ARRPOP"[..], b"doc", b"$.l"][..],
+        &[b"JSON.ARRTRIM", b"doc", b"$.l", b"0", b"1"],
+        &[b"JSON.CLEAR", b"doc", b"$.n"],
+        &[b"JSON.FORGET", b"doc", b"$.f0"],
+        &[b"JSON.DEL", b"doc", b"$.*"],
+    ] {
+        let reply = c.cmd(cmd);
+        assert!(!matches!(reply, V::Err(_)), "{reply:?}");
+    }
+    // The last one emptied the document, which deletes it.
+    let again = c.cmd(&[b"JSON.SET", b"doc", b"$", value.as_bytes()]);
+    assert!(!matches!(again, V::Err(_)), "{again:?}");
+}
+
 #[test]
 fn test_hdel_self_recovery_past_db_maxmemory_boundary() {
     let dir = test_tmpdir();

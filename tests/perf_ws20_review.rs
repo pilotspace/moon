@@ -149,8 +149,21 @@ fn compacted_bases(dir: &Path) -> usize {
 }
 
 fn rewrite_and_wait(c: &mut Conn, dir: &Path, shards: usize) {
-    assert!(!c.send(&["BGREWRITEAOF"]).starts_with('-'));
     let deadline = Instant::now() + Duration::from_secs(60);
+    // A replica asks for a rewrite of its own after a full sync: where that one
+    // still runs, this one waits its turn.
+    loop {
+        let reply = c.send(&["BGREWRITEAOF"]);
+        if !reply.starts_with('-') {
+            break;
+        }
+        assert!(reply.contains("already in progress"), "{reply}");
+        assert!(
+            Instant::now() < deadline,
+            "the rewrite before it never ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     loop {
         let idle = c
             .send(&["INFO", "persistence"])

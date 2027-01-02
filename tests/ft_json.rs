@@ -330,9 +330,12 @@ fn a_cursor_reads_every_row_once() {
         let late = send(&mut c, &format!("FT.CURSOR READ idx {id}"));
         assert!(late.starts_with("-Cursor not found"), "{late}");
         let id = open(&mut c, "");
+        assert_ne!(id, "0", "the cursor ended with a row left");
         send(&mut c, "DEL j:0");
         send(&mut c, "DEL j:1");
         let rest = send(&mut c, &format!("FT.CURSOR READ idx {id}"));
+        assert!(rest.starts_with("*2\r\n*"), "{rest}");
+        assert!(rest.ends_with("\r\n:0\r\n"), "{rest}");
         assert!(!rest.contains("j:"), "{rest}");
     }
 }
@@ -423,8 +426,11 @@ fn stages_before_groupby_see_every_row() {
             ("FILTER @id==1", Some("2")),
             ("FILTER @n=='1.0'", Some("1")),
             ("FILTER @n<'10'", Some("4")),
+            ("LOAD 3 @n AS x FILTER @x<'10'", Some("4")),
+            ("LOAD 3 $.n AS x FILTER @x<'10'", Some("4")),
         ] {
             let reply = send(&mut c, &format!("FT.AGGREGATE idx * {stages} {count}"));
+            assert!(reply.starts_with('*'), "{shards} shards, {stages}: {reply}");
             let got = reply.trim_end().rsplit("\r\n").next();
             let got = got.filter(|_| reply.contains("\r\nc\r\n"));
             assert_eq!(got, want, "{shards} shards, {stages}: {reply}");
@@ -501,6 +507,10 @@ fn a_taken_name_is_refused_whole() {
     let again = send(&mut c, &format!("FT.CREATE one ON JSON SCHEMA {SCHEMA}"));
     assert!(again.starts_with("-"), "{again}");
     let info = send(&mut c, "FT.INFO one");
+    assert!(
+        info.starts_with('*') && info.contains("\r\nk\r\n"),
+        "{info}"
+    );
     assert!(!info.contains("VECTOR"), "{info}");
 }
 
