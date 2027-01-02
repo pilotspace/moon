@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Without `PREFIX`, an `ON JSON` index covers every document, vectors included. Hash indexes keep their behaviour.
   - A filter in a path nests at most 16 levels deep; a deeper one is an error.
   - A binary older than this one cannot read a snapshot or log that holds a JSON document.
+  - Saved postings of indexes with `TEXT` fields are rebuilt once after an upgrade: escaped punctuation now joins a word, and a query for it missed documents indexed before.
+  - `JSON.DEL`, `FORGET`, `CLEAR`, `ARRPOP` and `ARRTRIM` work above `maxmemory`, as in Redis.
 
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching
   redis 8.6.1 byte for byte: flags (`on`/`off`, `bcast`, `optin`,

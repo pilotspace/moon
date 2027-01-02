@@ -597,9 +597,15 @@ pub(crate) fn for_index(pipeline: &[AggregateStep], index: &TextIndex) -> Vec<Ag
     let (wanted, _) = columns(pipeline);
     let numeric = |name: &Bytes| {
         let column = wanted.iter().find(|f| strip_at(&f.name) == strip_at(name));
-        let source = column.map_or(name, |f| &f.source);
+        let source = strip_at(column.map_or(name, |f| &f.source));
         let mut fields = index.numeric_fields.iter();
-        fields.any(|f| f.field_name.eq_ignore_ascii_case(strip_at(source)))
+        fields.any(|f| {
+            f.field_name.eq_ignore_ascii_case(source)
+                // A JSON field may be loaded by its path too.
+                || index.json.as_ref().is_some_and(|json| {
+                    json.resolve(&f.field_name).is_some_and(|path| path == source)
+                })
+        })
     };
     for step in &mut steps {
         if let AggregateStep::Filter(filter) = step {

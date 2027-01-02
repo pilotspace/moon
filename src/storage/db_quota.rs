@@ -154,6 +154,9 @@ fn command_exempt_from_db_quota(cmd: &[u8]) -> bool {
 ///   fixed-size cost is already charged, a shorter (or removed) TTL never
 ///   adds bytes.
 /// - `FLUSHDB` / `FLUSHALL`: keyspace wipe.
+/// - `JSON.DEL` / `JSON.FORGET` / `JSON.CLEAR` / `JSON.ARRPOP` /
+///   `JSON.ARRTRIM`: take parts out of a document (`CLEAR` leaves `{}`, `[]`
+///   or `0`), which is stored as compact text.
 ///
 /// Deliberately EXCLUDED (can grow a destination key, or is not statically
 /// classifiable as shrink-only):
@@ -200,6 +203,11 @@ pub fn is_shrink_only_command(cmd: &[u8]) -> bool {
         b"PERSIST",
         b"FLUSHDB",
         b"FLUSHALL",
+        b"JSON.DEL",
+        b"JSON.FORGET",
+        b"JSON.CLEAR",
+        b"JSON.ARRPOP",
+        b"JSON.ARRTRIM",
     ];
     SHRINK_ONLY.iter().any(|c| cmd.eq_ignore_ascii_case(c))
 }
