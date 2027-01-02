@@ -138,6 +138,9 @@ pub struct Shard {
     /// gate did not run or disk-offload is off; `event_loop.rs` reads it once
     /// to seed the spill counter.
     pub spill_file_id_seed: Option<u64>,
+    /// Holds back every shard's searches until this shard's saved indexes are
+    /// rebuilt. Set before the first shard thread starts.
+    pub index_restore: Option<loading::IndexRestore>,
 }
 
 impl Shard {
@@ -194,6 +197,7 @@ impl Shard {
             replayed_aof_without_cold_cut: false,
             aof_unreadable: None,
             spill_file_id_seed: None,
+            index_restore: None,
         }
     }
 

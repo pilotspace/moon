@@ -1205,7 +1205,7 @@ impl super::Shard {
                 vector_persist_dir,
                 shard_databases.clone(),
                 recovered_warm_segments,
-                loading_guard,
+                (loading_guard, self.index_restore.take()),
             ));
         }
 
@@ -2994,7 +2994,7 @@ use crate::runtime::TokioSpawner as Spawner;
 /// answer *before* spawning that task, so the stores can be given their persist
 /// dir before the shard serves its first command. One definition, two callers --
 /// a second copy of this branch is exactly how the two could drift apart.
-fn vector_persist_dir_for(
+pub(super) fn vector_persist_dir_for(
     server_config: &crate::config::ServerConfig,
     persistence_dir: Option<&str>,
     shard_id: usize,
@@ -3021,7 +3021,11 @@ async fn recover_indexes_task(
     recovered_warm_segments: Vec<(u64, std::path::PathBuf)>,
     // Dropped when this task ends -- by return, panic, or being dropped
     // un-polled at shutdown -- which is what clears the -LOADING state.
-    _loading_guard: crate::shard::loading::LoadingGuard,
+    // The second half holds back searches on the other shards.
+    _loading: (
+        crate::shard::loading::LoadingGuard,
+        Option<crate::shard::loading::IndexRestore>,
+    ),
 ) {
     // Try loading saved index metadata (with compaction weights) from the vector persist dir.
     // W3-deep: load_index_metadata_with_weights returns (IndexMeta, f32) pairs so that

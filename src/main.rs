@@ -2193,6 +2193,12 @@ fn main() -> anyhow::Result<()> {
     // Spawn shard threads
     let mut shard_handles = Vec::with_capacity(num_shards);
     let config_port = config.port;
+    // Before any shard serves: a search waits for all of them.
+    moon::shard::loading::IndexRestore::begin_all(
+        &mut shards,
+        &server_config_shared,
+        persistence_dir.as_deref(),
+    );
     for (id, mut shard) in shards.into_iter().enumerate() {
         let producers = mesh.take_producers(id);
         #[allow(unused_mut)]
