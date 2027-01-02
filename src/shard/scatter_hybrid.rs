@@ -288,11 +288,11 @@ pub async fn scatter_hybrid_search(
     }
 
     // ─── Phase 3b: build per-stream unions + key_hash→Bytes resolver ───────
-    // Union semantics: concat + sort by distance ascending.
+    // Union semantics: concat + sort best first.
     //   - BM25: bm25_to_search_results sets `distance = -score`, so ascending
     //     distance = descending BM25 score = best first.
     //   - Dense: distance is L2 / cosine distance, ascending = best first.
-    //   - Sparse: same distance-asc-is-better convention.
+    //   - Sparse: `distance` is the raw dot product, descending = best first.
     // `rrf_fuse_three` uses the index in the sorted Vec as the rank for the
     // RRF formula, matching exactly what the single-shard path does.
     let mut bm25_union: Vec<SearchResult> = Vec::new();
@@ -331,11 +331,7 @@ pub async fn scatter_hybrid_search(
             .partial_cmp(&b.distance)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    sparse_union.sort_unstable_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    sparse_union.sort_unstable_by(|a, b| b.distance.total_cmp(&a.distance));
 
     // ─── Phase 3c: single rrf_fuse_three call on unioned streams (D-13+14) ─
     let (fused, bm25_count, dense_count, sparse_count) = rrf_fuse_three(
@@ -654,9 +650,11 @@ mod tests {
         text_index
             .doc_id_to_key
             .insert(1, Bytes::from_static(b"doc:first"));
+        text_index.key_hash_to_doc_id.insert(100, 1);
         text_index
             .doc_id_to_key
             .insert(2, Bytes::from_static(b"doc:second"));
+        text_index.key_hash_to_doc_id.insert(200, 2);
 
         let mut vec_map = crate::vector::keymap::BucketedKeyMap::new();
         vec_map.insert(300u64, Bytes::from_static(b"doc:dense-only"));

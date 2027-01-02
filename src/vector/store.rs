@@ -72,6 +72,27 @@ pub enum FieldType {
     Tag { field_name: Bytes },
     /// NUMERIC field (moon#1194), same role as [`FieldType::Tag`].
     Numeric { field_name: Bytes },
+    /// Sparse vector field; dimension indexes are below `max_dim`.
+    Sparse { field_name: Bytes, max_dim: u32 },
+}
+
+/// One empty store per SPARSE field `meta` declares.
+fn empty_sparse_stores(
+    meta: &IndexMeta,
+) -> HashMap<Bytes, crate::vector::sparse::store::SparseStore> {
+    meta.schema_fields
+        .iter()
+        .filter_map(|f| match f {
+            FieldType::Sparse {
+                field_name,
+                max_dim,
+            } => Some((
+                field_name.clone(),
+                crate::vector::sparse::store::SparseStore::new(*max_dim),
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Metadata describing a vector index (from FT.CREATE).
@@ -347,7 +368,8 @@ pub struct VectorIndex {
     /// Empty for single-field indexes. Keyed by field_name from VectorFieldMeta.
     pub field_segments: HashMap<Bytes, FieldSegments>,
     /// Sparse vector stores, keyed by field name.
-    /// Populated when FT.CREATE includes SPARSE field declarations.
+    /// One per SPARSE field of the schema. In memory only: a restart fills
+    /// them again from the hashes (`shard::sparse_hooks`).
     pub sparse_stores: HashMap<Bytes, crate::vector::sparse::store::SparseStore>,
     /// In-flight background compaction for the default field, if any.
     /// `None` means no compaction is currently running.
@@ -2030,6 +2052,7 @@ impl VectorStore {
         let name = meta.name.clone();
         let payload_schema =
             crate::vector::filter::payload_schema::schema_for_index(&meta.schema_fields);
+        let sparse_stores = empty_sparse_stores(&meta);
 
         // B2 (durability): defensive id-space floor. If this index's
         // `idx-<hex>` dir already has a manifest — e.g. FLUSHALL/DROP just
@@ -2072,7 +2095,7 @@ impl VectorStore {
                 merge_recall_tolerance: 0.70,
                 compaction_weight: COMPACTION_WEIGHT_DEFAULT,
                 field_segments: extra_fields,
-                sparse_stores: HashMap::new(),
+                sparse_stores,
                 bg_compact_inflight: None,
                 bg_merge_inflight: None,
                 merge_backoff: None,
@@ -2187,6 +2210,7 @@ impl VectorStore {
         let name = meta.name.clone();
         let payload_schema =
             crate::vector::filter::payload_schema::schema_for_index(&meta.schema_fields);
+        let sparse_stores = empty_sparse_stores(&meta);
 
         self.indexes.insert(
             name.clone(),
@@ -2209,7 +2233,7 @@ impl VectorStore {
                 merge_recall_tolerance: 0.70,
                 compaction_weight: COMPACTION_WEIGHT_DEFAULT,
                 field_segments: extra_fields,
-                sparse_stores: HashMap::new(),
+                sparse_stores,
                 bg_compact_inflight: None,
                 bg_merge_inflight: None,
                 merge_backoff: None,
@@ -2494,6 +2518,11 @@ impl VectorStore {
         let mut any_deleted = false;
         for idx_name in matching_names {
             any_deleted |= self.tombstone_key_in_index(&idx_name, key_hash);
+            if let Some(idx) = self.indexes.get_mut(&idx_name) {
+                for sparse in idx.sparse_stores.values_mut() {
+                    sparse.remove(key_hash);
+                }
+            }
         }
         // Bump version AFTER any successful deletion mark.
         if any_deleted {
@@ -2516,6 +2545,11 @@ impl VectorStore {
         let mut any_deleted = false;
         for idx_name in matching_names {
             any_deleted |= self.tombstone_key_in_index(&idx_name, key_hash);
+            if let Some(idx) = self.indexes.get_mut(&idx_name) {
+                for sparse in idx.sparse_stores.values_mut() {
+                    sparse.remove(key_hash);
+                }
+            }
         }
         if any_deleted {
             self.bump_version();
@@ -2526,6 +2560,9 @@ impl VectorStore {
     /// R4): tombstones `key` in ONE named index. Used by the HDEL hook, where
     /// only indexes whose vector field was actually removed may be touched —
     /// a sibling index keyed on a different field must keep its entry.
+    ///
+    /// The document's dense vectors only: its sparse ones belong to other
+    /// fields, which `shard::sparse_hooks` follows.
     pub fn mark_deleted_for_key_in_index(&mut self, idx_name: &[u8], key: &[u8]) {
         let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
         let Some((name, _)) = self.indexes.get_key_value(idx_name) else {

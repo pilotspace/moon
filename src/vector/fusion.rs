@@ -15,7 +15,7 @@ use crate::vector::types::{SearchResult, VectorId};
 
 /// RRF constant `k` — controls rank decay. Standard value from the original
 /// Cormack, Clarke & Buettcher (2009) paper.
-const RRF_K: f32 = 60.0;
+pub(crate) const RRF_K: f32 = 60.0;
 
 /// Fuse two ranked result lists using Reciprocal Rank Fusion.
 ///

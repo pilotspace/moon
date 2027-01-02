@@ -78,6 +78,7 @@ fn no_search_answers_before_every_shard_has_loaded() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut refused = 0;
     let mut answered = 0;
+    let mut aborted = 0;
     while answered < conns.len() {
         assert!(Instant::now() < deadline, "search never finished loading");
         answered = 0;
@@ -91,6 +92,19 @@ fn no_search_answers_before_every_shard_has_loaded() {
                 assert_eq!(r, total, "{query}, after {refused} refusals");
                 answered += usize::from(query == "common");
             }
+            // A command refused inside MULTI fails the transaction. This is
+            // the one that can be: a loading shard refuses MULTI itself.
+            if c.send(&["MULTI"]) == "+OK\r\n" {
+                if c.send(&["FT.SEARCH", "idx", "common"])
+                    .starts_with("-LOADING")
+                {
+                    let r = c.send(&["EXEC"]);
+                    assert!(r.starts_with("-EXECABORT"), "{r:?}");
+                    aborted += 1;
+                } else {
+                    c.send(&["DISCARD"]);
+                }
+            }
             let info = c.send(&["FT.INFO", "idx"]);
             assert!(
                 info.starts_with("-LOADING") || !info.contains("shards_missing_index"),
@@ -98,7 +112,10 @@ fn no_search_answers_before_every_shard_has_loaded() {
             );
         }
     }
-    assert!(refused > 0, "the restart was too fast to test anything");
+    assert!(
+        refused > 0 && aborted > 0,
+        "the restart was too fast to test anything: {refused} {aborted}"
+    );
     drop((conns, guard));
     let _ = std::fs::remove_dir_all(&dir);
 }

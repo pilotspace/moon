@@ -335,6 +335,7 @@ impl ShardMessage {
     pub(crate) fn ft_db_index(&self) -> Option<usize> {
         let db_index = match self {
             Self::VectorSearch(p) => p.db_index,
+            Self::SparseSearch(p) => p.db_index,
             Self::VectorCommand { db_index, .. } => *db_index,
             Self::DocFreq(p) => p.db_index,
             Self::TextSearch(p) => p.db_index,
@@ -371,6 +372,15 @@ pub struct VectorSearchPayload {
     /// WS5a: the originating connection's currently-SELECTed logical db —
     /// forwarded so the remote shard resolves the index scoped to the RIGHT db.
     pub db_index: u8,
+}
+
+/// Payload for [`ShardMessage::SparseSearch`].
+pub struct SparseSearchPayload {
+    pub query: Arc<crate::command::vector_search::ft_search::SparseQuery>,
+    pub as_of_lsn: u64,
+    pub db_index: u8,
+    pub reply_tx:
+        channel::OneshotSender<Result<crate::command::vector_search::ft_search::SparseLeg, Frame>>,
 }
 
 /// Payload for [`ShardMessage::SessionClaim`]: the `SESSION` step of a
@@ -900,6 +910,8 @@ pub enum ShardMessage {
     /// Drop the documents an `FT.SEARCH … SESSION` has already seen and
     /// record the rest, in one step on the session key's shard.
     SessionClaim(Box<SessionClaimPayload>),
+    /// One shard's leg of an FT.SEARCH with a SPARSE clause.
+    SparseSearch(Box<SparseSearchPayload>),
     /// DFS Phase 1: collect per-term document frequency from this shard.
     ///
     /// Returns `Frame::Array` with interleaved `[term1, df1, term2, df2, ..., "N", total_docs]`

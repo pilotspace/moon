@@ -3093,34 +3093,21 @@ pub async fn scatter_vector_search_remote(
     };
     if let Some(session_key) = session.filter(|_| !hits.is_empty()) {
         let keys: Vec<Bytes> = hits.iter().map(|h| h.1.clone()).collect();
-        let owner = key_to_shard(&session_key, num_shards);
-        let kept = if owner == my_shard {
-            crate::shard::vector_scatter::claim_session(
-                usize::from(db_index),
-                &session_key,
-                &keys,
-                limit,
-                cached_clock,
-            )
-        } else {
-            let (reply_tx, reply_rx) = channel::oneshot();
-            let msg =
-                ShardMessage::SessionClaim(Box::new(crate::shard::dispatch::SessionClaimPayload {
-                    db_index: usize::from(db_index),
-                    session_key,
-                    keys,
-                    limit,
-                    reply_tx,
-                }));
-            let _ = spsc_send(dispatch_tx, my_shard, owner, msg, spsc_notifiers).await;
-            match reply_rx.recv().await {
-                Ok(kept) => kept,
-                Err(_) => {
-                    return Frame::Error(Bytes::from_static(
-                        b"ERR shard reply channel closed during vector search session",
-                    ));
-                }
-            }
+        let kept = match crate::shard::vector_scatter::claim_session_on_owner(
+            db_index,
+            session_key,
+            keys,
+            limit,
+            my_shard,
+            num_shards,
+            dispatch_tx,
+            spsc_notifiers,
+            cached_clock,
+        )
+        .await
+        {
+            Ok(kept) => kept,
+            Err(e) => return e,
         };
         let mut kept = kept.into_iter();
         hits.retain(|_| kept.next().unwrap_or(false));

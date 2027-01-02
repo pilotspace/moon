@@ -1,8 +1,7 @@
 //! FT.SEARCH response builders and cross-shard merge helpers.
 //!
 //! Split from the monolithic `ft_search.rs` in Phase 152 (Plan 02.5). This file
-//! owns Frame construction: single-shard `build_search_response`, hybrid
-//! `build_hybrid_response`, graph-expansion `build_combined_response`, and the
+//! owns Frame construction: single-shard `build_search_response`, graph-expansion `build_combined_response`, and the
 //! `merge_search_results` coordinator function. Also hosts `parse_ft_search_args`
 //! which returns an [`FtSearchArgs`] for cross-shard dispatch (closely coupled to
 //! `merge_search_results`), plus the private `extract_score_from_fields` helper.
@@ -259,68 +258,6 @@ pub fn parse_ft_search_args(args: &[Frame]) -> Result<FtSearchArgs, Frame> {
         offset,
         count,
     })
-}
-
-/// Build FT.SEARCH hybrid response with dense_hits and sparse_hits metadata.
-///
-/// Format: `[total, doc_id, [score_fields], ..., "dense_hits", N, "sparse_hits", M]`
-///
-/// The metadata fields appear after all document entries so existing parsers
-/// that stop at `total` document pairs remain backward-compatible.
-pub(crate) fn build_hybrid_response(
-    results: &[SearchResult],
-    key_hash_to_key: &BucketedKeyMap<Bytes>,
-    dense_count: usize,
-    sparse_count: usize,
-    offset: usize,
-    count: usize,
-) -> Frame {
-    let total = results.len() as i64;
-    let page: Vec<&SearchResult> = results.iter().skip(offset).take(count).collect();
-    // 1 (total) + page*2 (doc+fields) + 4 (metadata: dense_hits key, value, sparse_hits key, value)
-    let mut items = Vec::with_capacity(1 + page.len() * 2 + 4);
-    items.push(Frame::Integer(total));
-
-    for r in &page {
-        // Resolve doc key
-        let doc_id = if r.key_hash != 0 {
-            if let Some(orig_key) = key_hash_to_key.get(&r.key_hash) {
-                orig_key.clone()
-            } else {
-                let mut buf = itoa::Buffer::new();
-                let id_str = buf.format(r.id.0);
-                let mut v = Vec::with_capacity(4 + id_str.len());
-                v.extend_from_slice(b"vec:");
-                v.extend_from_slice(id_str.as_bytes());
-                Bytes::from(v)
-            }
-        } else {
-            let mut buf = itoa::Buffer::new();
-            let id_str = buf.format(r.id.0);
-            let mut v = Vec::with_capacity(4 + id_str.len());
-            v.extend_from_slice(b"vec:");
-            v.extend_from_slice(id_str.as_bytes());
-            Bytes::from(v)
-        };
-        items.push(Frame::BulkString(doc_id));
-
-        // Score field — use absolute value of RRF score for display
-        let mut fbuf = ryu::Buffer::new();
-        let score_str = fbuf.format(r.distance.abs()).to_owned();
-        let fields = vec![
-            Frame::BulkString(Bytes::from_static(b"__vec_score")),
-            Frame::BulkString(Bytes::from(score_str)),
-        ];
-        items.push(Frame::Array(fields.into()));
-    }
-
-    // Append metadata: dense_hits and sparse_hits
-    items.push(Frame::BulkString(Bytes::from_static(b"dense_hits")));
-    items.push(Frame::Integer(dense_count as i64));
-    items.push(Frame::BulkString(Bytes::from_static(b"sparse_hits")));
-    items.push(Frame::Integer(sparse_count as i64));
-
-    Frame::Array(items.into())
 }
 
 /// Extract (redis_key, vec_score) pairs from an FT.SEARCH response Frame.

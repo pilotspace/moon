@@ -88,7 +88,14 @@ impl InvertedIndex {
     /// return top-k sorted by descending score.
     ///
     /// Uses a HashMap accumulator. Acceptable since search is not per-key hot path.
-    pub fn dot_product_search(&self, query: &[(u32, f32)], top_k: usize) -> Vec<(u32, f32)> {
+    ///
+    /// Only documents `keep` accepts are ranked.
+    pub fn dot_product_search(
+        &self,
+        query: &[(u32, f32)],
+        top_k: usize,
+        keep: impl Fn(u32) -> bool,
+    ) -> Vec<(u32, f32)> {
         if top_k == 0 {
             return Vec::new();
         }
@@ -104,7 +111,7 @@ impl InvertedIndex {
         }
 
         // Collect and sort by descending score, break ties by ascending doc_id
-        let mut scored: Vec<(u32, f32)> = scores.into_iter().collect();
+        let mut scored: Vec<(u32, f32)> = scores.into_iter().filter(|s| keep(s.0)).collect();
         scored.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -124,15 +131,19 @@ impl InvertedIndex {
         self.doc_ids.is_empty()
     }
 
-    /// Remove a document from all posting lists.
-    pub fn remove_doc(&mut self, doc_id: u32) {
+    /// Remove a document from the posting lists of `dims`, the dimensions it
+    /// was inserted under.
+    pub fn remove_doc(&mut self, doc_id: u32, dims: impl IntoIterator<Item = u32>) {
         if !self.doc_ids.remove(&doc_id) {
             return;
         }
-        // Remove from all posting lists. Retain only non-empty lists.
-        self.postings.retain(|_, posting| {
-            posting.remove(doc_id);
-            !posting.doc_ids.is_empty()
-        });
+        for dim in dims {
+            if let Some(posting) = self.postings.get_mut(&dim) {
+                posting.remove(doc_id);
+                if posting.doc_ids.is_empty() {
+                    self.postings.remove(&dim);
+                }
+            }
+        }
     }
 }

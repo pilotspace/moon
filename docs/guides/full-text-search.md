@@ -81,11 +81,18 @@ Combine BM25 text scores, dense vector scores, and sparse vector scores using Re
 ```bash
 # Hybrid search: BM25 text + dense vector + sparse vector
 127.0.0.1:6379> FT.SEARCH articles "machine learning" \
-    "*=>[KNN 10 @emb $q]" \
-    SPARSE @sparse_emb $sq \
-    PARAMS 4 q <dense_vec> sq <sparse_vec> \
-    LIMIT 0 10 DIALECT 2
+    HYBRID VECTOR @emb $q SPARSE @sparse_emb $sq FUSION RRF \
+    LIMIT 0 10 PARAMS 4 q <dense_vec> sq <sparse_vec> DIALECT 2
+
+# Dense + sparse, without text
+127.0.0.1:6379> FT.SEARCH articles "*=>[KNN 10 @emb $q]" \
+    SPARSE @sparse_emb $sq PARAMS 4 q <dense_vec> sq <sparse_vec>
+
+# Sparse alone: the 10 documents with the highest dot product
+127.0.0.1:6379> FT.SEARCH articles "*" SPARSE @sparse_emb $sq PARAMS 2 sq <sparse_vec>
 ```
+
+Declare the sparse field as `sparse_emb SPARSE [DIM <n>]` (default 30000) next to a `VECTOR` field, on a `HASH` index. A sparse vector, in a hash field or a query, is a blob of pairs: a dimension as little-endian `u32`, below `DIM`, then its weight as little-endian `f32`. A field value of any other shape is not indexed. Outside `HYBRID`, a prefilter such as `@tag:{x}=>[KNN …]` matches only documents that also have the dense vector.
 
 RRF merges ranked lists by reciprocal rank: `score = Σ 1/(k + rank_i)` where `k=60` (default). This produces robust results even when individual scoring functions have different scales.
 

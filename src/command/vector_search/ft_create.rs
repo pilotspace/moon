@@ -225,8 +225,6 @@ pub fn ft_create(
                 };
                 pos += 1;
             }
-            // Store sparse field info for post-create wiring
-            // We'll wire it up after the index is created
             sparse_field_defs.push((field_name, sparse_dim));
             continue;
         }
@@ -522,6 +520,12 @@ pub fn ft_create(
     for vf in &vector_fields {
         schema_fields.push(crate::vector::store::FieldType::Vector(vf.clone()));
     }
+    for (field_name, max_dim) in sparse_field_defs {
+        schema_fields.push(crate::vector::store::FieldType::Sparse {
+            field_name,
+            max_dim,
+        });
+    }
     for tf in &text_field_defs {
         schema_fields.push(crate::vector::store::FieldType::Text {
             field_name: tf.field_name.clone(),
@@ -596,17 +600,6 @@ pub fn ft_create(
     }
     match store.create_index(meta) {
         Ok(()) => {
-            // Wire up sparse field stores after index creation
-            if !sparse_field_defs.is_empty() {
-                if let Some(idx) = store.get_index_mut(index_name_clone.as_ref()) {
-                    for (field_name, max_dim) in sparse_field_defs {
-                        idx.sparse_stores.insert(
-                            field_name,
-                            crate::vector::sparse::store::SparseStore::new(max_dim),
-                        );
-                    }
-                }
-            }
             // Create TextIndex for mixed TEXT+VECTOR / TAG+VECTOR / NUMERIC+VECTOR indexes
             // (Plan 152-06 allows TAG fields to coexist with VECTOR; Plan 152-07 extends
             // this to NUMERIC fields).

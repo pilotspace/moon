@@ -1,20 +1,34 @@
-//! SparseStore — wraps InvertedIndex with key_hash mapping for vector search.
+//! SparseStore — wraps InvertedIndex with document identity for vector search.
 //!
 //! Provides insert + search for sparse vectors (e.g., SPLADE outputs).
-//! Maps between internal doc_ids and external key_hash identifiers.
+//! It keeps each document's key itself: a document may have a sparse vector
+//! and no dense one, and then the index's own key map does not know it.
 
 use std::collections::HashMap;
+
+use bytes::Bytes;
 
 use crate::vector::sparse::inverted::InvertedIndex;
 use crate::vector::types::{SearchResult, VectorId};
 
+struct SparseDoc {
+    key_hash: u64,
+    key: Bytes,
+    /// LSN of the write; an `AS_OF` search before it does not see the document.
+    insert_lsn: u64,
+    /// The dimensions the document is posted under.
+    dims: Box<[u32]>,
+}
+
 /// Per-field sparse vector store backed by an inverted index.
+///
+/// One version per document: an `AS_OF` search finds neither the current
+/// version of a document rewritten since, nor the one it replaced.
 pub struct SparseStore {
     index: InvertedIndex,
     /// Maximum dimension index (e.g., 30000 for SPLADE vocabulary).
     max_dim: u32,
-    /// doc_id -> key_hash (for search result mapping).
-    doc_to_key_hash: HashMap<u32, u64>,
+    docs: HashMap<u32, SparseDoc>,
     /// key_hash -> doc_id (for upsert detection).
     key_hash_to_doc: HashMap<u64, u32>,
     /// Next document ID to assign.
@@ -27,58 +41,85 @@ impl SparseStore {
         Self {
             index: InvertedIndex::new(),
             max_dim,
-            doc_to_key_hash: HashMap::new(),
+            docs: HashMap::new(),
             key_hash_to_doc: HashMap::new(),
             next_doc_id: 0,
         }
     }
 
-    /// Insert a sparse vector for a key_hash.
+    /// Give the document `key` this sparse vector, replacing the one it had.
     ///
-    /// If the key_hash already exists, the old document is removed first (upsert).
-    /// Each pair is (dimension_index, weight). All dimension indices must be < max_dim.
-    ///
-    /// Returns the assigned doc_id on success, or an error if any dimension is out of range.
-    pub fn insert(&mut self, key_hash: u64, pairs: &[(u32, f32)]) -> Result<u32, &'static str> {
-        // Validate dimensions
-        for &(dim, _) in pairs {
-            if dim >= self.max_dim {
-                return Err("sparse dimension index exceeds max_dim");
-            }
+    /// Each pair is (dimension_index, weight). On an error (no pairs, a
+    /// dimension not below `max_dim`, a weight that is not finite) the
+    /// document is left without one: its field no longer holds what was
+    /// indexed before.
+    pub fn insert(
+        &mut self,
+        key_hash: u64,
+        key: &[u8],
+        pairs: &[(u32, f32)],
+        insert_lsn: u64,
+    ) -> Result<u32, &'static str> {
+        self.remove(key_hash);
+        if pairs.is_empty() {
+            return Err("sparse vector is not pairs of u32+f32");
         }
-
-        // Upsert: remove old doc if key_hash already exists
-        if let Some(&old_doc_id) = self.key_hash_to_doc.get(&key_hash) {
-            self.index.remove_doc(old_doc_id);
-            self.doc_to_key_hash.remove(&old_doc_id);
+        if pairs.iter().any(|&(dim, _)| dim >= self.max_dim) {
+            return Err("sparse dimension index exceeds max_dim");
+        }
+        if pairs.iter().any(|(_, weight)| !weight.is_finite()) {
+            return Err("sparse weight is not finite");
         }
 
         let doc_id = self.next_doc_id;
         self.next_doc_id += 1;
-
-        // Insert into inverted index
         for &(dim, weight) in pairs {
             self.index.insert(dim, doc_id, weight);
         }
-
-        // Track mappings
-        self.doc_to_key_hash.insert(doc_id, key_hash);
+        self.docs.insert(
+            doc_id,
+            SparseDoc {
+                key_hash,
+                key: Bytes::copy_from_slice(key),
+                insert_lsn,
+                dims: pairs.iter().map(|p| p.0).collect(),
+            },
+        );
         self.key_hash_to_doc.insert(key_hash, doc_id);
-
         Ok(doc_id)
     }
 
-    /// Search for top-k sparse vectors by dot-product similarity.
-    ///
-    /// Returns results with `distance` = raw dot-product score (higher = more similar,
-    /// matching InnerProduct metric convention).
-    pub fn search(&self, query_pairs: &[(u32, f32)], top_k: usize) -> Vec<SearchResult> {
-        let scored = self.index.dot_product_search(query_pairs, top_k);
+    /// Forget a document. Returns whether it was there.
+    pub fn remove(&mut self, key_hash: u64) -> bool {
+        let Some(doc_id) = self.key_hash_to_doc.remove(&key_hash) else {
+            return false;
+        };
+        if let Some(doc) = self.docs.remove(&doc_id) {
+            self.index.remove_doc(doc_id, doc.dims.iter().copied());
+        }
+        true
+    }
 
+    /// The `top_k` documents with the highest dot product, best first, among
+    /// those visible at `as_of_lsn` (0: now) whose key hash `keep` accepts.
+    ///
+    /// `distance` is the raw dot product: higher is more similar.
+    pub fn search(
+        &self,
+        query_pairs: &[(u32, f32)],
+        top_k: usize,
+        as_of_lsn: u64,
+        keep: impl Fn(u64) -> bool,
+    ) -> Vec<SearchResult> {
+        let scored = self.index.dot_product_search(query_pairs, top_k, |id| {
+            self.docs
+                .get(&id)
+                .is_some_and(|d| (as_of_lsn == 0 || d.insert_lsn <= as_of_lsn) && keep(d.key_hash))
+        });
         scored
             .into_iter()
             .filter_map(|(doc_id, score)| {
-                let key_hash = *self.doc_to_key_hash.get(&doc_id)?;
+                let key_hash = self.docs.get(&doc_id)?.key_hash;
                 Some(SearchResult::with_key_hash(
                     score,
                     VectorId(doc_id),
@@ -86,6 +127,12 @@ impl SparseStore {
                 ))
             })
             .collect()
+    }
+
+    /// The key of a document this store holds.
+    pub fn key(&self, key_hash: u64) -> Option<&Bytes> {
+        let doc_id = self.key_hash_to_doc.get(&key_hash)?;
+        self.docs.get(doc_id).map(|d| &d.key)
     }
 
     /// Number of documents in the store.

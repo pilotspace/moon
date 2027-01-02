@@ -427,29 +427,55 @@ async fn ft_command_inner(
             // Phase 171 SCAT-01: resolve AS_OF / TXN snapshot LSN ONCE on
             // the coordinator and forward through the scatter helper so
             // every responder honors the same temporal snapshot.
-            let response = match crate::command::vector_search::parse_ft_search_args(cmd_args) {
-                Ok(parsed) => match resolve_ft_search_as_of_lsn(
-                    cmd_args,
-                    Some(&ctx.shard_databases),
-                    conn.active_cross_txn.as_deref(),
-                ) {
+            let response = if crate::command::vector_search::has_sparse_clause(cmd_args) {
+                match crate::command::vector_search::ft_search::parse_sparse_search_args(cmd_args) {
+                    Ok(parsed) => match resolve_ft_search_as_of_lsn(
+                        cmd_args,
+                        Some(&ctx.shard_databases),
+                        conn.active_cross_txn.as_deref(),
+                    ) {
+                        Err(err_frame) => err_frame,
+                        Ok(as_of_lsn) => {
+                            crate::shard::scatter_sparse::scatter_sparse_search(
+                                parsed,
+                                as_of_lsn,
+                                ctx.shard_id,
+                                ctx.num_shards,
+                                &ctx.dispatch_tx,
+                                &ctx.spsc_notifiers,
+                                &ctx.cached_clock,
+                                conn.selected_db as u8,
+                            )
+                            .await
+                        }
+                    },
                     Err(err_frame) => err_frame,
-                    Ok(as_of_lsn) => {
-                        crate::shard::coordinator::scatter_vector_search_remote(
-                            parsed,
-                            as_of_lsn,
-                            ctx.shard_id,
-                            ctx.num_shards,
-                            &ctx.shard_databases,
-                            &ctx.dispatch_tx,
-                            &ctx.spsc_notifiers,
-                            &ctx.cached_clock,
-                            conn.selected_db as u8,
-                        )
-                        .await
-                    }
-                },
-                Err(err_frame) => err_frame,
+                }
+            } else {
+                match crate::command::vector_search::parse_ft_search_args(cmd_args) {
+                    Ok(parsed) => match resolve_ft_search_as_of_lsn(
+                        cmd_args,
+                        Some(&ctx.shard_databases),
+                        conn.active_cross_txn.as_deref(),
+                    ) {
+                        Err(err_frame) => err_frame,
+                        Ok(as_of_lsn) => {
+                            crate::shard::coordinator::scatter_vector_search_remote(
+                                parsed,
+                                as_of_lsn,
+                                ctx.shard_id,
+                                ctx.num_shards,
+                                &ctx.shard_databases,
+                                &ctx.dispatch_tx,
+                                &ctx.spsc_notifiers,
+                                &ctx.cached_clock,
+                                conn.selected_db as u8,
+                            )
+                            .await
+                        }
+                    },
+                    Err(err_frame) => err_frame,
+                }
             };
             let mut response = response;
             if let Some(ws_id) = conn.workspace_id.as_ref() {

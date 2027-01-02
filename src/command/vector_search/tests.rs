@@ -3657,7 +3657,7 @@ pub(super) fn insert_hybrid_doc(
 
     // Insert sparse vector
     if let Some(ss) = idx.sparse_stores.get_mut(b"sparse_vec".as_ref()) {
-        let _ = ss.insert(key_hash, sparse_pairs);
+        let _ = ss.insert(key_hash, key, sparse_pairs, 0);
     }
 }
 

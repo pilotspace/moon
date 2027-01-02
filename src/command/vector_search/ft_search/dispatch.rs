@@ -12,23 +12,20 @@
 //! No behavior change relative to the original `ft_search.rs` — pure relocation.
 
 use bytes::Bytes;
-use smallvec::SmallVec;
 
 use crate::command::vector_search::session;
 use crate::protocol::Frame;
 use crate::text::store::TextStore;
 use crate::vector::store::VectorStore;
-use crate::vector::types::SearchResult;
 
 use super::execute::{
-    ScoreOrder, SearchRawResult, apply_range_filter, parse_sparse_query_blob,
-    search_local_filtered_with_text, search_local_raw,
+    SearchRawResult, apply_range_filter, search_local_filtered_with_text, search_local_raw,
 };
 use super::parse::{
     extract_param_blob, parse_as_of_clause, parse_knn_filter, parse_knn_query, parse_limit_clause,
     parse_range_clause, parse_session_clause, parse_sparse_clause,
 };
-use super::response::{build_hybrid_response, build_search_response};
+use super::response::build_search_response;
 
 /// FT.SEARCH idx "*=>[KNN 10 @vec $query]" PARAMS 2 query <blob>
 ///
@@ -49,7 +46,7 @@ use super::response::{build_hybrid_response, build_search_response};
 pub fn ft_search(
     store: &mut VectorStore,
     args: &[Frame],
-    mut db: Option<&mut crate::storage::db::Database>,
+    db: Option<&mut crate::storage::db::Database>,
     text_store: Option<&TextStore>,
     as_of_lsn: u64,
     db_index: u8,
@@ -136,6 +133,15 @@ pub fn ft_search(
         return Frame::Error(Bytes::from_static(b"ERR invalid KNN query syntax"));
     }
 
+    if sparse_clause.is_some() {
+        return match super::sparse_query::parse_sparse_search_args(args) {
+            Ok(q) => super::sparse_query::search_one_shard(
+                store, text_store, db, &q, as_of_lsn, db_index,
+            ),
+            Err(e) => e,
+        };
+    }
+
     // Parse optional FILTER clause: explicit FILTER keyword AND inline prefix in
     // query string. An unreadable filter is an ERROR here, never a fall-through
     // to an unfiltered search (moon#648) -- see `FilterParse`.
@@ -169,202 +175,16 @@ pub fn ft_search(
         None
     };
 
-    // Determine k from KNN or default to 10 for sparse-only
-    let (k, field_name, dense_param) = match &knn_parsed {
-        Some((k, fname, pname)) => (*k, fname.clone(), Some(pname.clone())),
-        None => (10, None, None),
+    let Some((k, field_name, param_name)) = knn_parsed else {
+        return Frame::Error(Bytes::from_static(b"ERR invalid KNN query syntax"));
     };
-
-    // Extract dense query blob if KNN is present
-    let dense_blob = if let Some(ref pname) = dense_param {
-        match extract_param_blob(args, pname) {
-            Some(blob) => Some(blob),
-            None => {
-                return Frame::Error(Bytes::from_static(
-                    b"ERR query vector parameter not found in PARAMS",
-                ));
-            }
-        }
-    } else {
-        None
+    let Some(blob) = extract_param_blob(args, &param_name) else {
+        return Frame::Error(Bytes::from_static(
+            b"ERR query vector parameter not found in PARAMS",
+        ));
     };
-
-    // Extract sparse query pairs if SPARSE clause is present
-    let sparse_query = if let Some((ref sparse_field, ref sparse_param)) = sparse_clause {
-        match extract_param_blob(args, sparse_param) {
-            Some(blob) => {
-                let pairs = parse_sparse_query_blob(&blob);
-                if pairs.is_empty() {
-                    return Frame::Error(Bytes::from_static(
-                        b"ERR invalid sparse query blob (must be pairs of u32+f32 LE)",
-                    ));
-                }
-                Some((sparse_field.clone(), pairs))
-            }
-            None => {
-                return Frame::Error(Bytes::from_static(
-                    b"ERR sparse query parameter not found in PARAMS",
-                ));
-            }
-        }
-    } else {
-        None
-    };
-
-    // --- Hybrid path: both dense + sparse ---
-    if let (Some(blob), Some((sparse_field, sparse_pairs))) =
-        (dense_blob.as_ref(), sparse_query.as_ref())
-    {
-        // Dense search
-        let dense_raw = search_local_raw(
-            store,
-            &index_name,
-            blob,
-            k,
-            filter_expr.as_ref(),
-            field_name.as_ref(),
-            as_of_lsn,
-            db_index,
-            text_store,
-        );
-        let (dense_results, key_hash_to_key) = match dense_raw {
-            SearchRawResult::Ok {
-                results,
-                key_hash_to_key,
-            } => (results, key_hash_to_key),
-            SearchRawResult::Error(frame) => return frame,
-        };
-
-        // Sparse search (db-scoped: WS5a)
-        let idx = match store.get_index_mut_for_db(index_name.as_ref(), db_index) {
-            Some(i) => i,
-            None => return Frame::Error(Bytes::from_static(b"Unknown Index name")),
-        };
-        let sparse_results = match idx.sparse_stores.get(sparse_field.as_ref()) {
-            Some(ss) => ss.search(sparse_pairs, k),
-            None => Vec::new(),
-        };
-
-        // RRF fusion
-        let (mut fused, dense_count, sparse_count) =
-            crate::vector::fusion::rrf_fuse(&dense_results, &sparse_results, k);
-
-        // Apply RANGE threshold filter to fused results (AGNT-05).
-        // `rrf_fuse` stores `distance = -score` precisely so that lower is
-        // better and `SearchResult::Ord` sorts correctly, so these compare the
-        // same way dense distances do — despite RRF itself being a
-        // higher-is-better score before negation.
-        if let (Some(threshold), Some(_)) = (range_threshold, range_metric) {
-            let mut sv: SmallVec<[SearchResult; 32]> = fused.drain(..).collect();
-            apply_range_filter(&mut sv, threshold, ScoreOrder::LowerIsCloser);
-            fused = sv.into_vec();
-        }
-
-        // Session filtering for hybrid path (SESS-01, SESS-02)
-        if let (Some(sess_key), Some(db)) = (session_key.as_ref(), db.as_mut()) {
-            // moon#1196: probe the live session set in place (was a full
-            // member-map clone per query).
-            // moon#1226: `fused` is filtered in place and recorded by
-            // reference — no copy of the result set.
-            session::retain_unseen_in_db(&mut fused, db, sess_key, &key_hash_to_key);
-
-            crate::vector::metrics::increment_search();
-            let response = build_hybrid_response(
-                &fused,
-                &key_hash_to_key,
-                dense_count,
-                sparse_count,
-                limit_offset,
-                limit_count,
-            );
-
-            // Record new results in the session sorted set
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            session::record_session_results(&fused, db, sess_key, &key_hash_to_key, timestamp);
-
-            return response;
-        }
-
-        crate::vector::metrics::increment_search();
-        return build_hybrid_response(
-            &fused,
-            &key_hash_to_key,
-            dense_count,
-            sparse_count,
-            limit_offset,
-            limit_count,
-        );
-    }
-
-    // --- Sparse-only path (db-scoped: WS5a) ---
-    if let Some((sparse_field, sparse_pairs)) = sparse_query {
-        let idx = match store.get_index_mut_for_db(index_name.as_ref(), db_index) {
-            Some(i) => i,
-            None => return Frame::Error(Bytes::from_static(b"Unknown Index name")),
-        };
-        let sparse_results = match idx.sparse_stores.get(sparse_field.as_ref()) {
-            Some(ss) => ss.search(&sparse_pairs, k),
-            None => Vec::new(),
-        };
-        let key_hash_to_key = idx.key_hash_to_key.clone();
-        let sparse_count = sparse_results.len();
-
-        // Convert to SmallVec for build_hybrid_response
-        let mut fused: Vec<SearchResult> = sparse_results;
-
-        // Apply RANGE threshold filter (AGNT-05).
-        // These are raw sparse dot products: higher is better.
-        if let (Some(threshold), Some(_)) = (range_threshold, range_metric) {
-            let mut sv: SmallVec<[SearchResult; 32]> = fused.drain(..).collect();
-            apply_range_filter(&mut sv, threshold, ScoreOrder::HigherIsBetter);
-            fused = sv.into_vec();
-        }
-
-        // Session filtering for sparse-only path (SESS-01, SESS-02)
-        if let (Some(sess_key), Some(db)) = (session_key.as_ref(), db.as_mut()) {
-            // moon#1196: probe the live session set in place (was a full
-            // member-map clone per query).
-            // moon#1226: `fused` is filtered in place and recorded by
-            // reference — no copy of the result set.
-            session::retain_unseen_in_db(&mut fused, db, sess_key, &key_hash_to_key);
-
-            crate::vector::metrics::increment_search();
-            let response = build_hybrid_response(
-                &fused,
-                &key_hash_to_key,
-                0,
-                sparse_count,
-                limit_offset,
-                limit_count,
-            );
-
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            session::record_session_results(&fused, db, sess_key, &key_hash_to_key, timestamp);
-
-            return response;
-        }
-
-        crate::vector::metrics::increment_search();
-        return build_hybrid_response(
-            &fused,
-            &key_hash_to_key,
-            0,
-            sparse_count,
-            limit_offset,
-            limit_count,
-        );
-    }
 
     // --- Dense-only path (original behavior, backward compat) ---
-    // Hybrid and sparse-only paths returned above; dense_blob is guaranteed Some here.
-    #[allow(clippy::unwrap_used)] // guarded: hybrid and sparse-only paths returned above
-    let blob = dense_blob.unwrap();
 
     // If SESSION clause present and db available, use session-aware path
     if let (Some(ref sess_key), Some(db)) = (session_key, db) {
@@ -394,7 +214,7 @@ pub fn ft_search(
 
                 // Apply RANGE threshold filter (AGNT-05). Dense KNN distances.
                 if let (Some(threshold), Some(_)) = (range_threshold, range_metric) {
-                    apply_range_filter(&mut results, threshold, ScoreOrder::LowerIsCloser);
+                    apply_range_filter(&mut results, threshold);
                 }
 
                 // Build response from filtered results
@@ -441,7 +261,7 @@ pub fn ft_search(
                 mut results,
                 key_hash_to_key,
             } => {
-                apply_range_filter(&mut results, threshold, ScoreOrder::LowerIsCloser);
+                apply_range_filter(&mut results, threshold);
                 build_search_response(&results, &key_hash_to_key, limit_offset, limit_count)
             }
         }
