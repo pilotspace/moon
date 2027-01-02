@@ -315,7 +315,8 @@ fn the_declared_schema_survives_a_restart() {
         guard.kill_now();
         let (guard, mut c) = start(&dir, shards, "yes");
         let deadline = Instant::now() + Duration::from_secs(20);
-        while !c.send(&["PING"]).starts_with("+PONG") {
+        // Not PING: it can answer while FT.INFO is still refused.
+        while c.send(&["FT.INFO", "idx"]).starts_with("-LOADING") {
             assert!(Instant::now() < deadline, "still loading");
             std::thread::sleep(Duration::from_millis(50));
         }

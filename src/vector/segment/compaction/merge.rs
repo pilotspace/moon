@@ -23,7 +23,7 @@ use crate::vector::turbo_quant::sq8::{SQ8_PARAMS_BYTES, decode_sq8, sq8_params};
 /// # Graph-union algorithm (default)
 ///
 /// 1. Walk all live entries across input segments; deduplicate by `key_hash`
-///    (highest `insert_lsn` wins for duplicates).
+///    (a live copy wins over a tombstoned one, then the highest `insert_lsn`).
 /// 2. Concatenate TQ codes verbatim — no decode/re-encode.
 /// 3. Decode TQ → centroid vectors (FWHT-rotated) for HNSW build oracle.
 /// 4. Build a single HNSW over the union with the centroid distance function.
@@ -35,8 +35,10 @@ use crate::vector::turbo_quant::sq8::{SQ8_PARAMS_BYTES, decode_sq8, sq8_params};
 /// # Overlap handling
 ///
 /// When the same `key_hash` appears in more than one segment (e.g., after a
-/// re-insert), the entry with the **highest `insert_lsn`** is kept and all
-/// others are dropped. Tombstoned entries (`delete_lsn != 0`) are skipped.
+/// re-insert), the copy its segment has not tombstoned is kept, else the one
+/// with the **highest `insert_lsn`**, and all others are dropped. Entries with
+/// `delete_lsn != 0` are skipped. A key whose copies are all in their segments'
+/// tombstone sets keeps one, which the install tombstones again.
 ///
 /// # Memory ceiling
 ///
@@ -104,13 +106,13 @@ fn merge_graph_union(
     let code_len = if is_sq8 { dim } else { bytes_per_code - 4 };
 
     // ── Step 1: Collect live entries, deduplicate by key_hash ────────────────
-    // Map key_hash → (insert_lsn, global_id, tq_code_bytes, sub_centroid_bytes,
+    // Map key_hash → ((live, insert_lsn), global_id, tq_code_bytes, sub_centroid_bytes,
     //                  raw_f16_bytes). No QJL data (moon#1213): immutable
     // segments carry none.
     #[allow(clippy::type_complexity)]
     let mut by_key_hash: std::collections::HashMap<
         u64,
-        (u64, u32, Vec<u8>, Vec<u8>, Vec<u16>),
+        ((bool, u64), u32, Vec<u8>, Vec<u8>, Vec<u16>),
     > = std::collections::HashMap::new();
 
     let sub_bpv = (padded + 7) / 8;
@@ -141,6 +143,13 @@ fn merge_graph_union(
         let tq_buf = seg.vectors_tq().as_slice();
         let headers = seg.mvcc_headers();
         let seg_raw = seg.raw_f16();
+        // A delete or a re-write after the segment was sealed is only in this
+        // set, not in the headers. Such a row must lose the dedup below to a
+        // live one: LSNs restart at boot, so the dead copy of a key written
+        // before it can carry the higher `insert_lsn`. It would win, and the
+        // install, replaying the tombstone, would then drop the key.
+        let dead: std::collections::HashSet<u64> =
+            seg.tombstoned_key_hashes().into_iter().collect();
 
         for hdr in headers {
             // Skip tombstoned entries.
@@ -182,22 +191,17 @@ fn merge_graph_union(
                 }
             };
 
-            // Deduplicate: keep highest insert_lsn.
+            // Deduplicate: keep the live copy, then the highest insert_lsn.
+            let rank = (!dead.contains(&hdr.key_hash), hdr.insert_lsn);
             let entry = by_key_hash.entry(hdr.key_hash).or_insert((
-                0,
+                (false, 0),
                 0,
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
             ));
-            if hdr.insert_lsn >= entry.0 {
-                *entry = (
-                    hdr.insert_lsn,
-                    hdr.global_id,
-                    code_bytes,
-                    sub_bytes,
-                    raw_bytes,
-                );
+            if rank >= entry.0 {
+                *entry = (rank, hdr.global_id, code_bytes, sub_bytes, raw_bytes);
             }
         }
     }
@@ -222,7 +226,7 @@ fn merge_graph_union(
     #[allow(clippy::type_complexity)]
     let mut entries: Vec<(u64, u32, Vec<u8>, Vec<u8>, u64, Vec<u16>)> = by_key_hash
         .into_iter()
-        .map(|(kh, (lsn, gid, code, sub, raw))| (lsn, gid, code, sub, kh, raw))
+        .map(|(kh, ((_, lsn), gid, code, sub, raw))| (lsn, gid, code, sub, kh, raw))
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0).then(a.4.cmp(&b.4)));
 
