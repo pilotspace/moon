@@ -533,6 +533,12 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **The moon#1223 restart test no longer counts evicted keys as lost**
+  (moon#1156). Under `allkeys-lru` a write may delete a key when the spill queue
+  is full, so `perf_ws15_spill_withdraw_after_fold` failed on Windows. It now
+  records which keys exist just before the stop and requires all of them after
+  the restart; the others must all be counted in `evicted_keys`. Test only.
+
 - **BEHAVIOUR CHANGE: an evicting policy no longer refuses writes with `-OOM`
   while disk offload is on** (moon#1156). Rewriting a key that had been spilled
   leaves a dead slot in its spill file, whose bookkeeping counts towards
