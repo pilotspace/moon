@@ -392,15 +392,15 @@ reference; it left BSD for RSALv2/SSPLv1 in 2024, and Redis 8 added AGPLv3 as an
 
 | Category | Highlights |
 |---|---|
-| **Data types** | Strings, lists, hashes, sets, sorted sets, streams, HyperLogLog, bitmaps, vectors |
+| **Data types** | Strings, lists, hashes, sets, sorted sets, streams, HyperLogLog, bitmaps, JSON documents, vectors |
 | **Persistence** | Forkless RDB v2, per-shard AOF (`always`/`everysec`/`no`), WAL v3 framing, tiered disk offload |
 | **Networking** | RESP2/RESP3, HELLO negotiation, TLS 1.3 (rustls + aws-lc-rs), mTLS, pipelining, client-side caching |
 | **Clustering** | 16,384 hash slots, gossip, MOVED/ASK, live slot migration, PSYNC2 replication ([clustering guide](docs/guides/clustering.mdx#replication)), majority-vote failover |
 | **Scripting & security** | Lua 5.4 (EVAL/EVALSHA), ACL users/keys/channels/commands, protected mode |
-| **Vector search** | `FT.CREATE`/`FT.SEARCH`/`FT.AGGREGATE`, HNSW + TurboQuant 1–8-bit, auto-indexing on `HSET`, hybrid dense+sparse+BM25 |
+| **Vector search** | `FT.CREATE`/`FT.SEARCH`/`FT.AGGREGATE`, HNSW + TurboQuant 1–8-bit, auto-indexing of hashes and JSON documents, hybrid dense+sparse+BM25 |
 | **Full-text search** | BM25 inverted index, typo tolerance (Levenshtein-automata), TAG/NUMERIC fields, HIGHLIGHT/SUMMARIZE, three-way RRF fusion |
 | **Graph engine** | 14 `GRAPH.*` commands, Cypher subset (MATCH/WHERE/RETURN/CREATE/DELETE/SET/MERGE), hybrid graph+vector, CSR segments, SIMD cosine, temporal-decay traversal |
-| **Transactions** | `MULTI`/`EXEC` (Redis compat) + `TXN.BEGIN`/`COMMIT`/`ABORT` (cross-store ACID with undo-log rollback) |
+| **Transactions** | `MULTI`/`EXEC` (atomic per shard; use a `{tag}` across keys) + `TXN.BEGIN`/`COMMIT`/`ABORT` (cross-store ACID with undo-log rollback) |
 | **Isolation & quotas** | Db-scoped `FT.*`/graph/full-text indexes, per-db memory quotas (`--db-maxmemory`, `CONFIG SET db-maxmemory`) with deny-OOM shrink exemptions, truthful container-growth accounting |
 | **Workspaces** | `WS CREATE`/`AUTH`/`LIST` — multi-tenant namespace isolation with transparent key prefixing |
 | **Memory offload** | Idle vector segments HOT→WARM (mmap)→COLD (`--engine-offload-idle-secs`, `--segment-warm-after`); DEL/HDEL-correct across all tiers |

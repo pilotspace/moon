@@ -3499,6 +3499,7 @@ pub fn auto_index_hset_recover(
     args: &[crate::protocol::Frame],
     db_index: u8,
     text_unchanged: &[bytes::Bytes],
+    only: Option<&bytes::Bytes>,
 ) -> smallvec::SmallVec<[(bytes::Bytes, u64); 4]> {
     auto_index_hset_inner(
         vector_store,
@@ -3510,7 +3511,7 @@ pub fn auto_index_hset_recover(
         text_unchanged,
         false,
         true,
-        None,
+        only,
     )
 }
 
@@ -3605,6 +3606,11 @@ fn auto_index_hset_inner(
     if let Some(only) = only {
         matching_names.retain(|n| n == only);
         text_matching.retain(|n| n == only);
+    } else {
+        // `args` are a hash's fields; an `ON JSON` index takes its own, by
+        // name (`shard::index_document`).
+        matching_names.retain(|n| text_store.json_schema(n).is_none());
+        text_matching.retain(|n| text_store.json_schema(n).is_none());
     }
     if !text_unchanged.is_empty() {
         text_matching.retain(|n| !text_unchanged.contains(n));

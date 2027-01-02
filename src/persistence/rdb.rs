@@ -46,6 +46,7 @@ pub(crate) const TYPE_LIST: u8 = 2;
 pub(crate) const TYPE_SET: u8 = 3;
 pub(crate) const TYPE_SORTED_SET: u8 = 4;
 pub(crate) const TYPE_STREAM: u8 = 5;
+pub(crate) const TYPE_JSON: u8 = 6;
 
 // Control bytes
 const DB_SELECTOR: u8 = 0xFE;
@@ -477,7 +478,8 @@ fn count_entries_per_db(
                     break;
                 }
             }
-            TYPE_STRING | TYPE_HASH | TYPE_LIST | TYPE_SET | TYPE_SORTED_SET | TYPE_STREAM => {
+            TYPE_STRING | TYPE_HASH | TYPE_LIST | TYPE_SET | TYPE_SORTED_SET | TYPE_STREAM
+            | TYPE_JSON => {
                 if current_db < db_count {
                     counts[current_db] += 1;
                 }
@@ -512,7 +514,7 @@ fn skip_entry(
     }
 
     match type_tag {
-        TYPE_STRING => {
+        TYPE_STRING | TYPE_JSON => {
             pos = skip_bytes_field(data, pos)?;
         }
         TYPE_HASH => {
@@ -742,6 +744,7 @@ fn read_entry_zero_copy(
             }
             RedisValue::Set(Box::new(set))
         }
+        TYPE_JSON => RedisValue::Json(read_bytes(cursor)?),
         TYPE_SORTED_SET => {
             let count = read_u32(cursor)? as usize;
             validate_count(cursor, count, 12, "sorted_set")?;
@@ -1107,6 +1110,7 @@ pub(crate) fn write_entry(buf: &mut Vec<u8>, key: &[u8], entry: &Entry) -> Resul
         ValueType::Set => TYPE_SET,
         ValueType::ZSet => TYPE_SORTED_SET,
         ValueType::Stream => TYPE_STREAM,
+        ValueType::Json => TYPE_JSON,
     };
     buf.write_all(&[type_tag])?;
 
@@ -1169,6 +1173,7 @@ pub(crate) fn read_entry(
                 TYPE_SET => ValueType::Set,
                 TYPE_SORTED_SET => ValueType::ZSet,
                 TYPE_STREAM => ValueType::Stream,
+                TYPE_JSON => ValueType::Json,
                 _ => return Err(RdbError::UnsupportedType { type_tag }.into()),
             };
             // v1 files predate the hash-TTL trailer; v2 requires it.

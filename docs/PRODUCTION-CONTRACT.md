@@ -199,7 +199,7 @@ The v1.0 goal: a self-hosted memory database for AI agents.
 | Status | ID | Item | Evidence | Blocking |
 |---|---|---|---|---|
 | ⬜ | AGENT-INSTALL-01 | The installer and Docker image of the newest release work on a clean machine, checked on every release | Releases v0.8.5–v0.8.9 have no assets; `install.sh` stops with a 404 (checked 2027-01-01) | GA |
-| ⬜ | AGENT-LIBS-01 | RedisVL (filtered search, semantic cache, message history), LangChain vector store, LangGraph checkpoints and store, and Mem0 pass unmodified on 1 and 4 shards, in CI | 0 of 7 pass on `1f42e0f`; Redis 8.12.2 passes 7 (checked 2027-01-01). Blockers: `FT.CREATE` `SCORE` and `FLAT`, filter syntax, no JSON type, no search module version | GA |
+| ✅ | AGENT-LIBS-01 | RedisVL (filtered search, semantic cache, message history), LangChain vector store, LangGraph checkpoints and store, and Mem0 pass unmodified on 1 and 4 shards, in CI | `scripts/agent-libs/`, the `Agent libraries` workflow: every check passes on moon at 1 and 4 shards, and all but Mem0 also run against Redis 8 as the reference | GA |
 | ⬜ | AGENT-TRUST-01 | Crash matrix green 14 nights in a row, and no open issue loses confirmed writes, keeps half a transaction or returns deleted data | Open: moon#1266, moon#1300, moon#1243 | GA |
 | ⬜ | AGENT-SPEED-01 | 1M real 384-d embeddings: recall ≥ 0.95, at least as fast as Redis 8 on the same Linux machine | Not measured on current code; see `VEC-384-01` | GA |
 | ⬜ | AGENT-USERS-01 | Three projects outside the team have each run Moon for 30 days | None known | GA |

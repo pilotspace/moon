@@ -164,19 +164,33 @@ fn no_marked_command_is_claimed_by_an_intercept_gate() {
 }
 
 /// Dotted families are handled by prefix guards (`FT.`, `GRAPH.`, `CDC.`,
-/// `TS.`), which the name scan above cannot express. Assert directly that none
-/// of them is marked.
+/// `TS.`), which an exact name comparison cannot express. None of them may be
+/// marked, and a new family may be only once it is listed here as one that no
+/// gate handles.
+const FAMILIES_WITHOUT_A_GATE: [&str; 1] = ["JSON."];
+
 #[test]
-fn no_dotted_family_command_is_marked_no_intercept() {
+fn no_dotted_family_with_a_gate_is_marked_no_intercept() {
     let bad: Vec<_> = names_marked_no_intercept()
         .into_iter()
         .filter(|n| n.contains('.'))
+        .filter(|n| !FAMILIES_WITHOUT_A_GATE.iter().any(|f| n.starts_with(f)))
         .collect();
     assert!(
         bad.is_empty(),
         "dotted commands are claimed by prefix-guarded gates (FT./GRAPH./CDC./TS.) \
          and must never be marked NO_INTERCEPT: {bad:?}"
     );
+
+    let claimed = names_claimed_by_gates();
+    assert!(
+        claimed.contains("FT.") && claimed.contains("GRAPH."),
+        "the scan no longer sees prefix guards, so it cannot vouch for a family: {claimed:?}"
+    );
+    for family in FAMILIES_WITHOUT_A_GATE {
+        let gates: Vec<_> = claimed.iter().filter(|n| n.starts_with(family)).collect();
+        assert!(gates.is_empty(), "{family} has a gate now: {gates:?}");
+    }
 }
 
 /// No command claimed through a delegated predicate is marked — the scan

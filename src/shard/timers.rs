@@ -226,6 +226,8 @@ pub(crate) fn run_active_expiry(
         static RSS_TICK: AtomicU8 = AtomicU8::new(0);
         let tick = RSS_TICK.fetch_add(1, Ordering::Relaxed);
         if tick.is_multiple_of(10) {
+            #[cfg(feature = "text-index")]
+            crate::server::conn::expire_search_cursors();
             let rss = crate::admin::metrics_setup::get_rss_bytes();
             if rss > 0 {
                 crate::admin::metrics_setup::update_rss_bytes(rss);

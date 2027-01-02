@@ -62,6 +62,7 @@ const CATEGORY_NAMES: &[(AclCategories, &str)] = &[
     (AclCategories::FAST_CAT, "@fast"),
     (AclCategories::SEARCH, "@search"),
     (AclCategories::GRAPH, "@graph"),
+    (AclCategories::JSON, "@json"),
 ];
 
 /// The 10-field spec Redis 7+ emits.

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 bytes = "1"
+serde_json = "1"
 
 [dependencies.moon]
 path = ".."
@@ -182,4 +183,14 @@ doc = false
 [[bin]]
 name = "aof_incr_replay"
 path = "fuzz_targets/aof_incr_replay.rs"
+doc = false
+
+[[bin]]
+name = "json_path"
+path = "fuzz_targets/json_path.rs"
+doc = false
+
+[[bin]]
+name = "ft_aggregate_args"
+path = "fuzz_targets/ft_aggregate_args.rs"
 doc = false

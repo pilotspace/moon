@@ -44,6 +44,8 @@
 //!   removed vector field tombstones the vector.
 //! - `FLUSHDB`/`FLUSHALL` → [`auto_flush_indexes`] (index contents; the
 //!   `FT.CREATE` definitions survive) and [`auto_drop_mq_streams_on_flush`].
+//! - `JSON.*` has no hook here: the write records its key itself, and
+//!   `after_local_write` derives the document (see `journal_json_written`).
 //! - `RESTORE` → [`reindex_key_from_keyspace`] (moon#1285): the command
 //!   replaces a whole value, so the key's documents are rebuilt from what it
 //!   holds now. It is also the replica/replay half of `TXN.ABORT`, whose
@@ -62,6 +64,7 @@
 //! [`auto_drop_mq_streams_on_flush`]: crate::shard::mq_exec::auto_drop_mq_streams_on_flush
 
 use crate::protocol::Frame;
+use crate::shard::index_document::{Document, index_json};
 use crate::shard::slice::ShardSlice;
 
 /// Which hook family a command belongs to.
@@ -190,7 +193,8 @@ pub(crate) fn run_post_write_hooks(
 ///   write still sees the previous version (a `DEL`-style tombstone would
 ///   erase it from every snapshot). An index whose vector field the hash
 ///   does not carry drops the key, as an `HDEL` of that field would.
-/// - A key that is absent, expired or not a hash loses its documents, as
+/// - A JSON document is read through the schema of each `ON JSON` index.
+/// - A key that is absent, expired or of another type loses its documents, as
 ///   after a `DEL`.
 ///
 /// Free when no index exists on the shard (two length loads); otherwise one
@@ -217,15 +221,29 @@ pub(crate) fn reindex_key_from_keyspace(
     // moon#1243: the text planes hold one version per document, and indexing
     // only touches the fields it is given — drop what the old value left.
     text_store.remove_key_for_db(key, db_tag);
-    let Some(args) = hash_as_hset_args(db, key) else {
+    let now_ms = db.now_ms();
+    let document = db
+        .peek_if_alive(key, now_ms)
+        .and_then(|e| Document::of(key, e.value.as_redis_value(), now_ms));
+    let Some(document) = document else {
         vector_store.mark_deleted_for_key_for_db(key, db_tag);
         return;
     };
+    // An index of hashes loses a key that holds JSON now, and the other way
+    // round.
+    index_json(vector_store, text_store, key, &document, db_tag);
+    let args = match &document {
+        Document::Hash(args) => args.as_slice(),
+        Document::Json(_) => &[],
+    };
     for name in &vector_indexes {
+        if text_store.json_schema(name).is_some() {
+            continue;
+        }
         let carries_vector = vector_store.get_index(name).is_some_and(|idx| {
             idx.meta.vector_fields.first().is_some_and(|f| {
                 crate::shard::spsc_handler::find_vector_blob(
-                    &args,
+                    args,
                     &f.field_name,
                     f.dimension as usize,
                 )
@@ -236,11 +254,14 @@ pub(crate) fn reindex_key_from_keyspace(
             vector_store.mark_deleted_for_key_in_index(name, key);
         }
     }
+    if args.is_empty() {
+        return;
+    }
     let _ = crate::shard::spsc_handler::auto_index_whole_hash(
         vector_store,
         text_store,
         key,
-        &args,
+        args,
         db_tag,
     );
 }

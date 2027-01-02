@@ -401,9 +401,15 @@ impl Parser<'_> {
             return Ok(QueryNode::MatchAll);
         }
         let (token, modifier) = classify_term(word)?;
+        // The analyzer that splits an exact term into words reads escapes the
+        // way it reads them in a document: `a\-b` is one word, `a-b` is two.
+        let token = match modifier {
+            TermModifier::Exact => Bytes::copy_from_slice(token),
+            _ => unescape(token),
+        };
         Ok(QueryNode::Term {
             field,
-            token: unescape(token),
+            token,
             modifier,
         })
     }

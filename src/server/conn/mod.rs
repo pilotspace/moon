@@ -13,6 +13,10 @@ pub mod core;
 pub(crate) mod fanout;
 pub(crate) mod flush_save;
 mod ft_reply;
+#[cfg(feature = "text-index")]
+mod ft_rows;
+#[cfg(feature = "text-index")]
+pub(crate) use ft_rows::expire_cursors as expire_search_cursors;
 #[cfg(feature = "runtime-monoio")]
 pub mod handler_monoio;
 #[cfg(feature = "runtime-tokio")]
@@ -33,6 +37,7 @@ pub(crate) mod txn_abort;
 pub(crate) mod txn_log;
 pub(crate) mod txn_script;
 pub(crate) mod txn_script_undo;
+pub mod txn_split;
 pub mod util;
 pub mod watch;
 

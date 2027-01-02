@@ -279,6 +279,28 @@ impl RecoveryState {
         }
     }
 
+    /// Phase 2 for one key of either kind: [`Self::reconcile_key`] for the
+    /// indexes of hashes, and for each `ON JSON` index with the fields it
+    /// reads from the document. A key no index takes stays unobserved.
+    pub(crate) fn reconcile_document(
+        &mut self,
+        vector_store: &mut VectorStore,
+        text_store: &mut TextStore,
+        key: &[u8],
+        document: &crate::shard::index_document::Document,
+        db_index: u8,
+    ) {
+        if let Some(args) = document.fields(key, None) {
+            self.reconcile_key(vector_store, text_store, key, &args, db_index);
+        }
+        for (name, schema) in crate::shard::index_document::json_indexes(text_store, key, db_index)
+        {
+            if let Some(args) = document.fields(key, Some(&schema)) {
+                self.reconcile_scoped(vector_store, text_store, key, &args, db_index, Some(&name));
+            }
+        }
+    }
+
     /// Phase 2: reconcile one hash key that matches at least one vector or
     /// text index prefix (caller already filtered this — see
     /// `event_loop.rs`'s `collect_matching`).
@@ -315,12 +337,30 @@ impl RecoveryState {
         args: &[Frame],
         db_index: u8,
     ) {
-        let matching_vector = vector_store.find_matching_index_names_for_db(key, db_index);
+        self.reconcile_scoped(vector_store, text_store, key, args, db_index, None);
+    }
+
+    /// `only`: the one (JSON) index `args` are for; `None`: every index of
+    /// hashes.
+    fn reconcile_scoped(
+        &mut self,
+        vector_store: &mut VectorStore,
+        text_store: &mut TextStore,
+        key: &[u8],
+        args: &[Frame],
+        db_index: u8,
+        only: Option<&Bytes>,
+    ) {
+        let mut matching_vector = vector_store.find_matching_index_names_for_db(key, db_index);
+        matching_vector.retain(|n| match only {
+            Some(only) => n == only,
+            None => text_store.json_schema(n).is_none(),
+        });
         let key_hash = xxhash_rust::xxh64::xxh64(key, 0);
         // Text plane: which LOADED text indexes already hold this doc's
         // postings, verified by content checksum. Those are skipped below.
         #[cfg(feature = "text-index")]
-        let text_unchanged = self.text.reconcile(text_store, key, args, db_index);
+        let text_unchanged = self.text.reconcile(text_store, key, args, db_index, only);
         #[cfg(not(feature = "text-index"))]
         let text_unchanged: [Bytes; 0] = [];
 
@@ -383,10 +423,14 @@ impl RecoveryState {
                 &stripped,
                 db_index,
                 &text_unchanged,
+                only,
             );
+            // Fields after the first are not persisted: they always come back.
             debug_assert!(
-                inserted.is_empty(),
-                "B3 dedup rescan: stripped args must never re-encode a vector"
+                inserted.iter().all(|(name, _)| vector_store
+                    .get_index(name)
+                    .is_some_and(|idx| idx.meta.vector_fields.len() > 1)),
+                "B3 dedup rescan: stripped args must never re-encode the first vector"
             );
             for idx_name in &matching_vector {
                 if let Some(c) = self.counters.get_mut(idx_name) {
@@ -401,6 +445,7 @@ impl RecoveryState {
                 args,
                 db_index,
                 &text_unchanged,
+                only,
             );
             for idx_name in &matching_vector {
                 if self.recovered_names.contains(idx_name) {

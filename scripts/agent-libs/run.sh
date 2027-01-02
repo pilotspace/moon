@@ -22,7 +22,7 @@ venv() { # name requirements-file
 venv libs requirements.txt
 
 if [[ "$TARGET" == redis://* ]]; then
-    exec "$VENVS/libs/bin/python" "$HERE/check.py" "$TARGET" redisvl langchain
+    exec "$VENVS/libs/bin/python" "$HERE/check.py" "$TARGET" redisvl langchain langgraph
 fi
 venv mem0 requirements-mem0.txt
 
@@ -49,7 +49,7 @@ for shards in 1 4; do
     kill -0 "$PID" 2>/dev/null || { cat "$DIR/log"; echo "moon did not start"; exit 1; }
     url="redis://127.0.0.1:$PORT"
     ok=1
-    "$VENVS/libs/bin/python" "$HERE/check.py" "$url" redisvl langchain || ok=0
+    "$VENVS/libs/bin/python" "$HERE/check.py" "$url" redisvl langchain langgraph || ok=0
     "$VENVS/mem0/bin/python" "$HERE/check.py" "$url" mem0 || ok=0
     if [ "$ok" = 0 ]; then failed=1; tail -n 40 "$DIR/log"; fi
     stop

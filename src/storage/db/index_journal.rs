@@ -99,7 +99,7 @@ impl Database {
     /// `old` is leaving the table under `key`, or being overwritten.
     #[inline]
     pub(super) fn journal_removed(&mut self, key: &[u8], old: &Entry) {
-        if index_journal_armed() && old.value.is_hash() {
+        if index_journal_armed() && old.value.is_indexable() {
             self.journal_key(key);
         }
     }
@@ -116,6 +116,16 @@ impl Database {
     /// index hook sees: the reader re-derives the document.
     #[inline]
     pub(in crate::storage) fn journal_removed_fields(&mut self, key: &[u8]) {
+        if index_journal_armed() {
+            self.journal_key(key);
+        }
+    }
+
+    /// The JSON document under `key` was written. Unlike an `HSET`, whose
+    /// fields its callers index, the reader derives the document again from
+    /// the keyspace, so this covers every way a JSON command can be run.
+    #[inline]
+    pub(crate) fn journal_json_written(&mut self, key: &[u8]) {
         if index_journal_armed() {
             self.journal_key(key);
         }

@@ -47,11 +47,20 @@
 //! The order FT.CREATE declared the fields in. Fields are stored by kind, and
 //! clients that compare the schema FT.INFO reports with the one they want do
 //! so in order.
+//!
+//! ## `TMX5` block (appended after `TMX4`)
+//!
+//! `STOPWORDS 0`, and the paths of `ON JSON` indexes. An older binary restores such an index as
+//! one of hashes, which stays empty.
 
 use std::io::{self, Read};
 use std::path::Path;
 
+use std::sync::Arc;
+
 use bytes::Bytes;
+
+use crate::json::schema::{FieldKind, JsonField, JsonSchema};
 
 use crate::text::types::{BM25Config, NumericFieldDef, TagFieldDef, TextFieldDef};
 
@@ -114,6 +123,10 @@ pub struct TextIndexMeta {
     /// Every field of the schema in the order FT.CREATE declared them, vector
     /// fields included. Empty when the sidecar predates the `TMX4` block.
     pub field_order: Vec<Bytes>,
+    /// The paths of an `ON JSON` index, carried by the `TMX5` block.
+    pub json: Option<Arc<JsonSchema>>,
+    /// Created with `STOPWORDS 0`, carried by the `TMX5` block.
+    pub no_stop_words: bool,
 }
 
 /// Magic of the extension block appended AFTER the v2 body. A v2 reader
@@ -123,6 +136,9 @@ const EXT_MAGIC: &[u8; 4] = b"TMX3";
 
 /// Magic of the field-order block, appended after `TMX3` by the same rule.
 const ORDER_MAGIC: &[u8; 4] = b"TMX4";
+
+/// Magic of the JSON schema block, appended after `TMX4` by the same rule.
+const JSON_MAGIC: &[u8; 4] = b"TMX5";
 
 /// Serialize text index metadata to bytes (current v2 format — WS5a db_index).
 pub fn serialize_text_index_metas(indexes: &[TextIndexMeta]) -> Vec<u8> {
@@ -200,7 +216,77 @@ pub fn serialize_text_index_metas(indexes: &[TextIndexMeta]) -> Vec<u8> {
         }
     }
 
+    // `TMX5` block: per index `[flags: u8]` — bit 0 = JSON, bit 1 = no stop
+    // words — and for a JSON index
+    //   [count: u16] per field: [name_len: u16] [name] [path_len: u16] [path]
+    //     [kind: u8] [argument: u32] — the separator of a TAG, the dimension
+    //     of a VECTOR, 0 otherwise
+    buf.extend_from_slice(JSON_MAGIC);
+    for idx in indexes {
+        buf.push(u8::from(idx.json.is_some()) | (u8::from(idx.no_stop_words) << 1));
+        let Some(schema) = &idx.json else {
+            continue;
+        };
+        buf.extend_from_slice(&(schema.fields.len() as u16).to_le_bytes());
+        for f in &schema.fields {
+            for text in [&f.name, &f.source] {
+                buf.extend_from_slice(&(text.len() as u16).to_le_bytes());
+                buf.extend_from_slice(text);
+            }
+            let (kind, argument) = match f.kind {
+                FieldKind::Text => (0u8, 0),
+                FieldKind::Tag { separator } => (1, u32::from(separator)),
+                FieldKind::Numeric => (2, 0),
+                FieldKind::Vector { dim } => (3, dim),
+            };
+            buf.push(kind);
+            buf.extend_from_slice(&argument.to_le_bytes());
+        }
+    }
+
     buf
+}
+
+/// Parse the optional `TMX5` block; same rules as [`deserialize_ext_block`].
+fn deserialize_json_block(
+    data: &[u8],
+    cursor: &mut usize,
+    metas: &mut [TextIndexMeta],
+) -> io::Result<()> {
+    if data.get(*cursor..*cursor + JSON_MAGIC.len()) != Some(JSON_MAGIC.as_slice()) {
+        return Ok(());
+    }
+    *cursor += JSON_MAGIC.len();
+    let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+    for meta in metas.iter_mut() {
+        let flags = read_u8(data, cursor)?;
+        meta.no_stop_words = flags & 0x02 != 0;
+        if flags & 0x01 == 0 {
+            continue;
+        }
+        let count = read_u16(data, cursor)? as usize;
+        let mut fields = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            let len = read_u16(data, cursor)? as usize;
+            let name = Bytes::copy_from_slice(read_bytes(data, cursor, len)?);
+            let len = read_u16(data, cursor)? as usize;
+            let source = Bytes::copy_from_slice(read_bytes(data, cursor, len)?);
+            let kind = read_u8(data, cursor)?;
+            let argument = read_u32(data, cursor)?;
+            let kind = match kind {
+                0 => FieldKind::Text,
+                1 => FieldKind::Tag {
+                    separator: u8::try_from(argument).map_err(|_| invalid("TAG separator"))?,
+                },
+                2 => FieldKind::Numeric,
+                3 => FieldKind::Vector { dim: argument },
+                _ => return Err(invalid("JSON field kind")),
+            };
+            fields.push(JsonField::new(name, source, kind).ok_or_else(|| invalid("JSON path"))?);
+        }
+        meta.json = Some(Arc::new(JsonSchema { fields }));
+    }
+    Ok(())
 }
 
 /// Parse the optional `TMX4` block; same rules as [`deserialize_ext_block`].
@@ -277,6 +363,7 @@ pub fn deserialize_text_index_metas(data: &[u8]) -> io::Result<Vec<TextIndexMeta
     let (mut metas, mut cursor) = deserialize_body(data)?;
     deserialize_ext_block(data, &mut cursor, &mut metas)?;
     deserialize_order_block(data, &mut cursor, &mut metas)?;
+    deserialize_json_block(data, &mut cursor, &mut metas)?;
     Ok(metas)
 }
 
@@ -355,6 +442,8 @@ fn deserialize_body(data: &[u8]) -> io::Result<(Vec<TextIndexMeta>, usize)> {
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
             field_order: Vec::new(),
+            json: None,
+            no_stop_words: false,
         });
     }
 
@@ -727,6 +816,8 @@ mod tests {
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
             field_order: Vec::new(),
+            json: None,
+            no_stop_words: false,
         }
     }
 
@@ -846,7 +937,15 @@ mod tests {
             .windows(ORDER_MAGIC.len())
             .rposition(|w| w == ORDER_MAGIC)
             .expect("order block");
-        for cut in (ext_at + 4..order_at).chain(order_at + 4..data.len()) {
+        // The same holds for `TMX5`.
+        let json_at = data
+            .windows(JSON_MAGIC.len())
+            .rposition(|w| w == JSON_MAGIC)
+            .expect("json block");
+        for cut in (ext_at + 4..order_at)
+            .chain(order_at + 4..json_at)
+            .chain(json_at + 4..data.len())
+        {
             assert!(
                 deserialize_text_index_metas(&data[..cut]).is_err(),
                 "cut at {cut} of {} accepted a torn block",
@@ -1024,6 +1123,8 @@ mod tests {
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
             field_order: vec![Bytes::from_static(b"n"), Bytes::from_static(b"v")],
+            json: None,
+            no_stop_words: false,
         };
 
         let data = serialize_text_index_metas(&[meta]);
@@ -1091,6 +1192,8 @@ mod tests {
             tag_fields: Vec::new(),
             numeric_fields: Vec::new(),
             field_order: Vec::new(),
+            json: None,
+            no_stop_words: false,
         };
 
         let data = serialize_text_index_metas(&[meta]);

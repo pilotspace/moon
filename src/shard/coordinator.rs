@@ -74,8 +74,44 @@ pub async fn coordinate_multi_key(
             _response_pool,
         )
         .await
+    } else if cmd.eq_ignore_ascii_case(b"JSON.MGET") {
+        coordinate_json_mget(
+            args,
+            my_shard,
+            num_shards,
+            db_index,
+            shard_databases,
+            dispatch_tx,
+            spsc_notifiers,
+            cached_clock,
+        )
+        .await
+    } else if cmd.eq_ignore_ascii_case(b"JSON.MSET") {
+        // Refused as a whole before any shard is asked to write its part.
+        if let Err(refusal) = crate::command::json::check_mset(args) {
+            return refusal;
+        }
+        coordinate_mset(
+            b"JSON.MSET",
+            3,
+            args,
+            my_shard,
+            num_shards,
+            db_index,
+            shard_databases,
+            dispatch_tx,
+            spsc_notifiers,
+            cached_clock,
+            aof_pool,
+            repl_state,
+            local_barrier_pending,
+            _response_pool,
+        )
+        .await
     } else if cmd.eq_ignore_ascii_case(b"MSET") {
         coordinate_mset(
+            b"MSET",
+            2,
             args,
             my_shard,
             num_shards,
@@ -209,6 +245,11 @@ pub(crate) fn run_local(
     if crate::shard::write_hooks::hook_kind(cmd) != crate::shard::write_hooks::HookKind::None {
         crate::shard::slice::with_shard(|s| {
             crate::shard::write_hooks::run_post_write_hooks(s, cmd, args, db_index, &reply);
+        });
+    } else if crate::command::metadata::is_write(cmd) {
+        // A `JSON.MSET` has no hook of its own, but recorded its keys.
+        crate::shard::slice::with_shard(|s| {
+            crate::shard::index_sync::after_local_write(s, cmd, args, db_index, &reply);
         });
     }
     reply
@@ -1620,6 +1661,9 @@ async fn coordinate_mget(
 /// a replication record per KEY). The local slice runs in-process through
 /// [`run_local`]. Returns OK when every leg confirmed.
 async fn coordinate_mset(
+    // `MSET` with its `k v` pairs, or `JSON.MSET` with its `k path v` triples.
+    name: &'static [u8],
+    stride: usize,
     args: &[Frame],
     my_shard: usize,
     num_shards: usize,
@@ -1634,7 +1678,7 @@ async fn coordinate_mset(
     _response_pool: &(), // placeholder — coordinator uses oneshot internally
 ) -> Frame {
     if args.is_empty()
-        || !args.len().is_multiple_of(2)
+        || !args.len().is_multiple_of(stride)
         || args.iter().any(|a| arg_bytes(a).is_none())
     {
         return Frame::Error(Bytes::from_static(
@@ -1645,7 +1689,7 @@ async fn coordinate_mset(
     // One `MSET k v …` per owner, ascending shard order (VLL). Each group is
     // the whole sub-command, name first, so it serves as the remote leg's
     // frame, the local leg's argv (`[1..]`) and the local AOF record alike.
-    let groups = group_by_owner(b"MSET", args, 2, num_shards);
+    let groups = group_by_owner(name, args, stride, num_shards);
     let owners = groups.iter().filter(|g| !g.is_empty()).count();
 
     // Fast path: all keys on local shard.
@@ -1655,7 +1699,7 @@ async fn coordinate_mset(
     // pre-image of every key a write overwrites. Calling `string::mset` here
     // put the post-MSET value of a not-yet-serialized key into the snapshot.
     if owners == 1 && !groups[my_shard].is_empty() {
-        let resp = run_local(shard_databases, db_index, cached_clock, b"MSET", args);
+        let resp = run_local(shard_databases, db_index, cached_clock, name, args);
         if matches!(resp, Frame::Error(_)) {
             return resp;
         }
@@ -1690,6 +1734,8 @@ async fn coordinate_mset(
     // checks): nothing was written, so nothing is logged and the slice does
     // not count as applied.
     let mut local_err: Option<Frame> = None;
+    // `JSON.MSET` answers nil when a path had no place to go.
+    let mut all_placed = true;
     if !local_group.is_empty() {
         // moon#1228: an `MSET` over this shard's pairs through `run_local`,
         // so the BGSAVE capture hook in `cmd_dispatch` sees every key it
@@ -1698,11 +1744,13 @@ async fn coordinate_mset(
             shard_databases,
             db_index,
             cached_clock,
-            b"MSET",
+            name,
             &local_group[1..],
         );
         if matches!(local_resp, Frame::Error(_)) {
             local_err = Some(local_resp);
+        } else if matches!(local_resp, Frame::Null) {
+            all_placed = false;
         }
     }
     if local_err.is_none() && !local_group.is_empty() {
@@ -1735,7 +1783,11 @@ async fn coordinate_mset(
     let mut applied_parts = usize::from(local_applied);
     for reply_rx in pending_shards {
         match recv_reply_bounded(reply_rx).await {
-            Ok(frames) => match frames.into_iter().find(|f| matches!(f, Frame::Error(_))) {
+            Ok(frames) => match frames
+                .into_iter()
+                .inspect(|f| all_placed &= !matches!(f, Frame::Null))
+                .find(|f| matches!(f, Frame::Error(_)))
+            {
                 Some(err) => {
                     if leg_err.is_none() {
                         leg_err = Some(err);
@@ -1759,7 +1811,81 @@ async fn coordinate_mset(
     if let Some(err) = leg_err {
         return refused_leg_error(err, applied_parts > 0);
     }
+    if !all_placed {
+        return Frame::Null;
+    }
     Frame::SimpleString(Bytes::from_static(b"OK"))
+}
+
+/// Coordinate `JSON.MGET k [k …] path`: one `JSON.MGET` per owner shard over
+/// its keys, the answers put back in the order the keys were given.
+#[allow(clippy::too_many_arguments)]
+async fn coordinate_json_mget(
+    args: &[Frame],
+    my_shard: usize,
+    num_shards: usize,
+    db_index: usize,
+    shard_databases: &Arc<ShardDatabases>,
+    dispatch_tx: &Rc<RefCell<Vec<HeapProd<ShardMessage>>>>,
+    spsc_notifiers: &[Arc<channel::Notify>],
+    cached_clock: &CachedClock,
+) -> Frame {
+    let Some((path, keys)) = args.split_last().filter(|(_, keys)| !keys.is_empty()) else {
+        return crate::command::helpers::err_wrong_args("JSON.MGET");
+    };
+    // What the command itself answers; a key left out of the groups would
+    // read as missing.
+    if args.iter().any(|a| arg_bytes(a).is_none()) {
+        return Frame::Error(Bytes::from_static(b"ERR syntax error"));
+    }
+    let mut groups = group_by_owner(b"JSON.MGET", keys, 1, num_shards);
+    for group in groups.iter_mut().filter(|g| !g.is_empty()) {
+        group.push(path.clone());
+    }
+    let owners: Vec<usize> = (0..num_shards).filter(|&s| !groups[s].is_empty()).collect();
+    let local = std::mem::take(&mut groups[my_shard]);
+    let pending = send_owner_legs(groups, my_shard, db_index, dispatch_tx, spsc_notifiers).await;
+
+    let mut answers: Vec<std::collections::VecDeque<Frame>> = Vec::new();
+    answers.resize_with(num_shards, Default::default);
+    let mut take = |owner: usize, reply: Frame| -> Result<(), Frame> {
+        match reply {
+            Frame::Array(items) => answers[owner] = items.into_iter().collect(),
+            refused => return Err(refused),
+        }
+        Ok(())
+    };
+    let mut refused = None;
+    if !local.is_empty() {
+        let reply = run_local(
+            shard_databases,
+            db_index,
+            cached_clock,
+            b"JSON.MGET",
+            &local[1..],
+        );
+        refused = take(my_shard, reply).err();
+    }
+    let remote_owners = owners.into_iter().filter(|&s| s != my_shard);
+    for (owner, reply_rx) in remote_owners.zip(pending) {
+        let reply = match recv_reply_bounded(reply_rx).await {
+            Ok(frames) => frames.into_iter().next().unwrap_or(Frame::Null),
+            Err(_) => Frame::Error(Bytes::from_static(b"ERR cross-shard reply channel closed")),
+        };
+        refused = refused.or(take(owner, reply).err());
+    }
+    if let Some(error) = refused {
+        return error;
+    }
+    Frame::Array(
+        keys.iter()
+            .map(|key| {
+                arg_bytes(key)
+                    .and_then(|k| answers[key_to_shard(k, num_shards)].pop_front())
+                    .unwrap_or(Frame::Null)
+            })
+            .collect(),
+    )
 }
 
 /// The bytes of a key/value argument: a bulk or simple string, else `None`
@@ -4389,6 +4515,8 @@ mod tests {
         let response_pool = ();
         let mut local_barrier_pending = false;
         let result = coordinate_mset(
+            b"MSET",
+            2,
             &args,
             0,
             1,

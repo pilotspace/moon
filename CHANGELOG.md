@@ -17,12 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow. The LangGraph checkpointer still needs the JSON type.
+- **RedisVL, LangChain's Redis vector store and Mem0 work unmodified**, on 1 and 4 shards. `scripts/agent-libs/` runs them against moon, and against Redis 8 as the reference, in the new `Agent libraries` workflow.
   - `FT.CREATE` accepts `SCORE 1.0` and `FLAT`. `FLAT` is served near-exact: see `docs/vector-search-guide.md`.
   - `FT.CREATE` indexes the hashes that already exist, as RediSearch does, without blocking other commands; `FT.INFO` reports `indexing`. Before, only later writes were indexed until a restart, so re-creating an index lost every document from search.
   - `FT.SEARCH` honours `RETURN` (with `AS`), `SORTBY`, `LIMIT`, `NOCONTENT`, `WITHSCORES` and `VECTOR_RANGE`. Filters read negation, alternatives, nesting and escaped tags.
   - `FT.INFO` reports the key prefixes and every field as it was declared, in order, also after a restart.
   - `MODULE LIST` names a `search` module, version 2.6.0, which these libraries look for.
+
+- **JSON documents, and LangGraph works unmodified**, on 1 and 4 shards: its checkpointers and its store, in the `Agent libraries` workflow.
+  - Every `JSON.*` command, with both path syntaxes and the RESP2 and RESP3 replies of Redis 8. Documents persist, tier to disk, replicate and expire like other keys.
+  - `FT.CREATE ... ON JSON` indexes documents by path (`$.a AS a`), including vectors in arrays. `STOPWORDS 0` is accepted.
+  - `FT.AGGREGATE` takes `LOAD`, a working `FILTER` (it was parsed and ignored), and `WITHCURSOR`; `FT.CURSOR READ` and `DEL` page through the rows.
+  - Without `PREFIX`, an `ON JSON` index covers every document, vectors included. Hash indexes keep their behaviour.
+  - A filter in a path nests at most 16 levels deep; a deeper one is an error.
+  - A binary older than this one cannot read a snapshot or log that holds a JSON document.
 
 - **`CLIENT TRACKINGINFO` and `CLIENT GETREDIR`** (refs moon#632), matching
   redis 8.6.1 byte for byte: flags (`on`/`off`, `bcast`, `optin`,
@@ -53,6 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named there.)
 
 ### Changed
+
+- **A `MULTI` whose keys live on several shards now runs, shard by shard**, where `EXEC` answered `CROSSSLOT`. Each shard's commands are atomic; the transaction as a whole is not, so another client can see part of it, and a crash can keep part of it. Client libraries wrap plain batches of writes in `MULTI`, LangGraph's store among them. `--multi-exec-cross-shard refuse` restores the old answer. Transactions with `WATCH`, a script or a graph command are refused as before, and keys with a common `{tag}` still run as one atomic transaction.
+- **`FT.AGGREGATE` names a grouped field without its `@` in the reply** (`tag`, not `@tag`), as RediSearch does.
+- **An escaped punctuation character belongs to its word in text search**, as in RediSearch: `a\-b`, in a document or a query, is one word. A query `@f:a\-b` no longer matches a document that holds a plain `a-b`; write `@f:a-b` for that. Documents with such escapes that were indexed by an older version need to be written again.
 
 - **BEHAVIOUR CHANGE — with `--appendonly yes`, a snapshot next to a non-empty single-file `appendonly.aof` is not loaded** (redis parity; the manifest layouts already replayed their AOF over an empty keyspace).
   - On tokio `--shards 1` the snapshot used to load and the flat `appendonly.aof` replay on top of it, applying its writes twice; the AOF is now the only source (see Fixed).
@@ -538,6 +550,8 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   is full, so `perf_ws15_spill_withdraw_after_fold` failed on Windows. It now
   records which keys exist just before the stop and requires all of them after
   the restart; the others must all be counted in `evicted_keys`. Test only.
+
+- **ACL rules know the six newest sorted-set commands.** `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX` and `ZDIFFSTORE` were in no category: a user with `+@all -@write` could still run the four that write, and a rule that named one was refused. A test now checks every registered command.
 
 - **BEHAVIOUR CHANGE: an evicting policy no longer refuses writes with `-OOM`
   while disk offload is on** (moon#1156). Rewriting a key that had been spilled
