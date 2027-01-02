@@ -862,6 +862,7 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
   - `HSET` of the vector alone also lost the `TAG`, `NUMERIC` and `TEXT` values that `<prefilter>=>[KNN …]` reads.
   - A field removed by `HDEL`, `HGETDEL` or a field TTL now leaves the indexes. It stayed searchable, as text, tag, number and KNN prefilter.
   - A vector written in a later command than the document's other fields, or written again after `HDEL`, is now found through a KNN prefilter on those fields.
+- **A search just after a restart no longer misses documents.** Each shard checked only whether it was loading itself, so with several shards the first one ready answered `FT.*` without the documents of the others. `FT.*` is now refused with `-LOADING` until every shard has its saved indexes back. Other commands are unchanged, and a server without saved indexes never waits.
 - **Every command that changes a hash now changes its search document**, run directly, in `MULTI`, from a script or on a replica.
   - `HSETNX`, `HINCRBY` and `HINCRBYFLOAT` did not update the indexes: the old value stayed searchable and the new one was not found. `HMSET` had the same gap on the default runtime, and in `MULTI` on both.
   - `RENAME`, `RENAMENX`, `COPY` and `MOVE` left the destination out of the indexes until a restart.

@@ -440,6 +440,12 @@ pub async fn run_embedded(
     // Spawn shard threads.
     let mut shard_handles = Vec::with_capacity(num_shards);
     let config_port = config.port;
+    // Before any shard serves: a search waits for all of them.
+    crate::shard::loading::IndexRestore::begin_all(
+        &mut shards,
+        &server_config_shared,
+        persistence_dir.as_deref(),
+    );
     for (id, mut shard) in shards.into_iter().enumerate() {
         let producers = mesh.take_producers(id);
         let consumers = mesh.take_consumers(id);

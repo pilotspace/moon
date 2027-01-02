@@ -1057,9 +1057,9 @@ async fn handle_connection_body<S: tokio::io::AsyncRead + tokio::io::AsyncWrite 
                     // dispatch paths -- flows through here, while AUTH/HELLO
                     // are handled above and must keep working so a client can
                     // authenticate during a restart.
-                    if crate::shard::loading::is_loading()
-                        && !crate::shard::loading::allowed_while_loading(cmd)
-                    {
+                    // `FT.*` reads every shard, so it waits for all of them.
+                    if crate::shard::loading::refuses(cmd) {
+                        conn.flag_transaction();
                         responses.push(crate::shard::loading::loading_error());
                         continue;
                     }

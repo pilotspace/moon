@@ -102,6 +102,9 @@ use crate::vector::store::{FieldType, IndexMeta, VectorFieldMeta};
 use crate::vector::turbo_quant::collection::{BuildMode, QuantizationConfig};
 use crate::vector::types::DistanceMetric;
 
+/// The index definitions of one shard, in its index directory.
+pub(crate) const SIDECAR_FILE: &str = "vector-indexes.meta";
+
 const MAGIC: &[u8; 4] = b"VMIX";
 const VERSION_V1: u8 = 1;
 const VERSION_V2: u8 = 2;
@@ -644,7 +647,7 @@ fn save_index_metadata_for_mode(
     pairs: &[(&IndexMeta, f32)],
     declared_mode: bool,
 ) -> io::Result<()> {
-    let path = shard_dir.join("vector-indexes.meta");
+    let path = shard_dir.join(SIDECAR_FILE);
     // At least v5: this wrote v4 until moon#1194, so the v5 FT.CONFIG knobs
     // (RERANK_MULT / EXACT_BEAM) never reached the sidecar and reset to their
     // defaults on every restart. v6 only in declared mode (moon#1227 review
@@ -669,7 +672,7 @@ pub fn load_index_metadata(shard_dir: &Path) -> io::Result<Vec<IndexMeta>> {
 /// Returns empty vec if the file doesn't exist (fresh server).
 /// v1/v2 files return weight=1.0 for all indexes.
 pub fn load_index_metadata_with_weights(shard_dir: &Path) -> io::Result<Vec<(IndexMeta, f32)>> {
-    let path = shard_dir.join("vector-indexes.meta");
+    let path = shard_dir.join(SIDECAR_FILE);
     if !path.exists() {
         return Ok(Vec::new());
     }

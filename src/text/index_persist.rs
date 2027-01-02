@@ -64,6 +64,9 @@ use crate::json::schema::{FieldKind, JsonField, JsonSchema};
 
 use crate::text::types::{BM25Config, NumericFieldDef, TagFieldDef, TextFieldDef};
 
+/// The index definitions of one shard, in its index directory.
+pub(crate) const SIDECAR_FILE: &str = "text-indexes.meta";
+
 const MAGIC: &[u8; 4] = b"TMIX";
 const VERSION_V1: u8 = 1;
 const VERSION_V2: u8 = 2;
@@ -458,7 +461,7 @@ fn deserialize_body(data: &[u8]) -> io::Result<(Vec<TextIndexMeta>, usize)> {
 /// since `data=ordered`-journaled filesystems only make a rename durable
 /// once its containing directory is itself fsynced.
 pub fn save_text_index_metadata(shard_dir: &Path, indexes: &[TextIndexMeta]) -> io::Result<()> {
-    let path = shard_dir.join("text-indexes.meta");
+    let path = shard_dir.join(SIDECAR_FILE);
     let data = serialize_text_index_metas(indexes);
     crate::persistence::atomic::atomic_write_durable(&path, &data)?;
     Ok(())
@@ -468,7 +471,7 @@ pub fn save_text_index_metadata(shard_dir: &Path, indexes: &[TextIndexMeta]) -> 
 ///
 /// Returns empty vec if the file doesn't exist (fresh server).
 pub fn load_text_index_metadata(shard_dir: &Path) -> io::Result<Vec<TextIndexMeta>> {
-    let path = shard_dir.join("text-indexes.meta");
+    let path = shard_dir.join(SIDECAR_FILE);
     if !path.exists() {
         return Ok(Vec::new());
     }
