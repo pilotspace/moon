@@ -22,6 +22,7 @@ use super::{DispatchResult, dispatch, dispatch_read};
 use crate::protocol::Frame;
 use crate::storage::Database;
 use crate::storage::db::PendingSpill;
+use crate::storage::entry::Entry;
 use crate::storage::eviction::build_spill_payload;
 use crate::storage::tiered::kv_spill::SpillEntry;
 
@@ -533,6 +534,53 @@ fn a_watched_key_on_disk_has_a_version_until_it_changes() {
     }
 }
 
+/// `SET ... PX` on a spilled key leaves the old copy on disk. Once the new value
+/// expires the key is gone: no command may find the old one. `HSET` brought it
+/// back with all its fields.
+#[test]
+fn a_replaced_copy_on_disk_does_not_return_when_its_successor_expires() {
+    let expire_all = |db: &mut Database| {
+        let past = db.now_ms() - 1;
+        for key in [&b"K"[..], b"L"] {
+            db.set(
+                key,
+                Entry::new_string_with_expiry(Bytes::from_static(b"successor"), past),
+            );
+        }
+    };
+    let mut wrong = Vec::new();
+    for (seed, line) in cases() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut want_db = Database::new();
+        want_db.refresh_now();
+        let mut got_db = spilled(seed, Plane::OnDisk, dir.path());
+        expire_all(&mut want_db);
+        expire_all(&mut got_db);
+        if is_readonly(line) {
+            let (cmd, args) = frames(line);
+            let on = |db: &Database| {
+                comparable(
+                    line,
+                    reply(dispatch_read(db, &cmd, &args, db.now_ms(), &mut 0, 16)),
+                )
+            };
+            let (want, got) = (on(&want_db), on(&got_db));
+            if want != got {
+                wrong.push(format!("{line} (shared read)\n  want {want}\n  got {got}"));
+            }
+        }
+        let want = comparable(line, run(&mut want_db, line));
+        let got = comparable(line, run(&mut got_db, line));
+        let (want_state, got_state) = (state(&mut want_db), state(&mut got_db));
+        if want != got || !same_state(&want_state, &got_state) {
+            wrong.push(format!(
+                "{line}\n  want {want} {want_state:?}\n  got {got} {got_state:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// A hash in memory can still have an older copy on disk behind it (an
 /// overwrite leaves it, and so does a crash replay). Emptying the hash must
 /// drop that copy too: `HGETDEL` left it, and every field came back.
@@ -621,4 +669,25 @@ fn a_command_on_several_fields_stops_at_a_failed_read() {
         );
         assert_eq!(state(&mut db), before, "{line}");
     }
+}
+
+/// The same in a log replay, which must end up as the live server did. The slot
+/// stays there, because a later `MOON.SPILLED` record may name it.
+#[test]
+fn a_replay_does_not_bring_back_a_replaced_copy_either() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut db = spilled(HASH, Plane::OnDisk, dir.path());
+    let past = db.now_ms() - 1;
+    db.set(
+        b"K",
+        Entry::new_string_with_expiry(Bytes::from_static(b"successor"), past),
+    );
+    let _replay = crate::persistence::replay::scope::ReplayScope::enter();
+    run(&mut db, "HSET K n 1");
+    assert_eq!(run(&mut db, "HLEN K"), Frame::Integer(1));
+    assert!(
+        db.cold_index
+            .as_ref()
+            .is_some_and(|ci| ci.lookup(b"K").is_some())
+    );
 }

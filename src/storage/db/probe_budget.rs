@@ -602,35 +602,26 @@ fn an_absent_key_with_a_spilled_value_is_promoted_not_fabricated_over() {
 }
 
 #[test]
-fn an_expired_hot_key_with_a_spilled_value_is_also_promoted() {
-    // The arm a probe collapse is most likely to lose. The old code dropped
-    // the expired hot copy and THEN, because `contains_key` had become false,
-    // still went through cold promotion. `settle_not_live` must keep doing
-    // both, in that order — dropping an expired HOT copy is not a statement
-    // about the cold plane.
-    //
-    // The expired copy is written FIRST: `Database::set` retires the in-flight
-    // record for a key it overwrites, so parking after the write is what keeps
-    // this test from passing vacuously against an empty spill plane.
+fn an_expired_hot_key_does_not_bring_back_an_older_spilled_value() {
+    // This test used to demand the opposite, from a state no write path makes:
+    // it parked the spill record AFTER the hot value, and a key is parked only
+    // as it leaves the hot plane. Whatever lies behind a hot entry is older, so
+    // promoting it undid the write that had since expired.
     let mut db = db_at(NOW);
     db.set(
         b"s",
-        Entry::new_string_with_expiry(Bytes::from_static(b"stale"), NOW - 1),
+        Entry::new_string_with_expiry(Bytes::from_static(b"newer"), NOW - 1),
     );
     park_in_flight(&mut db, b"s", spilled_set_body(&[b"alpha", b"beta"]));
-    assert!(
-        db.spill_inflight_entry(b"s", NOW).is_some(),
-        "fixture: there must be something to promote, or this test is vacuous"
-    );
 
     let len = match db.get_or_create::<SetKind>(b"s") {
         Ok(set) => set.len(),
-        Err(e) => panic!("expected the promoted set, got {e:?}"),
+        Err(e) => panic!("expected a fresh set, got {e:?}"),
     };
-    assert_eq!(
-        len, 2,
-        "an EXPIRED hot key must still promote its spilled value rather than \
-         fabricate an empty container over it (moon#459 + moon#541)"
+    assert_eq!(len, 0, "the replaced value came back");
+    assert!(
+        db.spill_inflight_entry(b"s", NOW).is_none(),
+        "the record must go too, or its completion publishes the old value"
     );
     assert_eq!(
         db.expires_count(),

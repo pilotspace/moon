@@ -231,8 +231,8 @@ impl Database {
     }
 
     /// The cold-index location of `key` if — and only if — a value may be
-    /// read from it right now. Outside replay this is a plain lookup; while
-    /// a gate is installed it also requires the entry's file to be authorized.
+    /// read from it right now: nothing hot stands in front of it, and while
+    /// a replay gate is installed it also requires the entry's file to be authorized.
     ///
     /// This is the ONE choke point for every value-giving cold read
     /// (`cold_contains_alive`, `get_cold_value`, `cold_lookup_location`).
@@ -253,6 +253,13 @@ impl Database {
     pub(super) fn cold_location_visible(&self, key: &[u8]) -> Option<ColdLocation> {
         let ci = self.cold_index.as_ref()?;
         let location = ci.lookup(key)?;
+        // A hot entry is always the newer copy, also once it has expired: a
+        // promotion takes the cold one away, and a write that did not read it
+        // (`SET`) leaves it behind. Read from there, the old value came back
+        // when the new one expired.
+        if self.data.contains_key(key) {
+            return None;
+        }
         match self.replay_cold_gate.as_ref() {
             Some(gate) if !gate.is_authorized(location.file_id) => ci
                 .older_copies(key)

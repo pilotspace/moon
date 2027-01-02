@@ -547,6 +547,14 @@ shared 4-vCPU Linux container against HEAD `935c555` — re-measure on the GCE r
 
 ### Fixed
 
+- **A value replaced on disk no longer returns when its successor expires.** With
+  disk offload on, `SET key v PX ms` on a key that had been moved to disk left
+  the old copy there. Once the new value expired, `HSET`, `RPUSH`, `APPEND` and
+  every other write that builds on the old value brought it back, `EXISTS` and
+  `TYPE` still found the key, and `KEYS`, `SCAN` and `RANDOMKEY` listed it, until
+  the expiry sweep removed both. A copy on disk behind a value in memory is now
+  never used. A test runs every registered data command on such a key.
+
 - **A hash field is missing once its deadline has passed, for writes too.**
   `HINCRBY`, `HINCRBYFLOAT` and `HSETNX` went on using such a field until the
   expiry sweep removed it, and what they wrote was removed with the old
