@@ -6,6 +6,7 @@
 //! (amortised), where taking each entry out would shift every list the
 //! document is in. A slot is reused only once no list mentions it.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::mem::size_of;
 
@@ -106,20 +107,24 @@ impl InvertedIndex {
             if list.entries.len() < before / 4 {
                 list.entries.shrink_to(list.entries.len() * 2);
             }
-            self.entry_bytes -= (before - list.entries.capacity()) * size_of::<(u32, f32)>();
+            let mut kept = list.entries.capacity();
             if list.entries.is_empty() {
                 self.postings.remove(&dim);
+                kept = 0;
             }
+            self.entry_bytes -= (before - kept) * size_of::<(u32, f32)>();
         }
     }
 
     /// The `top_k` slots with the highest dot product among those `keep`
-    /// accepts, best first. `keep` is also asked about removed documents.
+    /// accepts, best first, equal scores in the order `tie` gives. `keep` is
+    /// also asked about removed documents; `tie` is not.
     pub fn dot_product_search(
         &self,
         query: &[(u32, f32)],
         top_k: usize,
         keep: impl Fn(u32) -> bool,
+        tie: impl Fn(u32, u32) -> Ordering,
     ) -> Vec<(u32, f32)> {
         if top_k == 0 {
             return Vec::new();
@@ -146,7 +151,8 @@ impl InvertedIndex {
             .filter(|&slot| keep(slot))
             .map(|slot| (slot, scores[slot as usize]))
             .collect();
-        let best_first = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+        let best_first =
+            |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| tie(a.0, b.0));
         if scored.len() > top_k {
             scored.select_nth_unstable_by(top_k, best_first);
             scored.truncate(top_k);
@@ -160,6 +166,11 @@ impl InvertedIndex {
         self.entry_bytes
             + self.postings.capacity() * size_of::<(u32, PostingList)>()
             + (self.slots.capacity() + self.free.capacity()) * size_of::<u32>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_bytes(&self) -> usize {
+        self.entry_bytes
     }
 
     #[cfg(test)]

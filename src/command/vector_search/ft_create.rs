@@ -205,6 +205,10 @@ pub fn ft_create(
             }
             json_sources.push((field_name.clone(), source));
         }
+        // The saved index definition has two bytes for a name's length.
+        if field_name.len() > usize::from(u16::MAX) {
+            return Frame::Error(Bytes::from_static(b"ERR field name is too long"));
+        }
         field_order.push(field_name.clone());
 
         // Check for SPARSE field type

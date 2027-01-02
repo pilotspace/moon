@@ -71,14 +71,33 @@ fn no_search_answers_before_every_shard_has_loaded() {
     fill(&mut common::Conn::open(port));
     guard.kill_now();
 
-    let (guard, port) = spawn(&dir);
+    // A restart may finish loading before the searches, or the transactions,
+    // have met it, when this process is not scheduled. Then look again.
+    let (mut refused, mut aborted) = (0, 0);
+    for _ in 0..10 {
+        let (mut guard, port) = spawn(&dir);
+        watch_restart(port, &mut refused, &mut aborted);
+        guard.kill_now();
+        if refused > 0 && aborted > 0 {
+            break;
+        }
+    }
+    assert!(
+        refused > 0 && aborted > 0,
+        "every restart was too fast to test anything: {refused} {aborted}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Search from the moment the server accepts connections until every shard
+/// answers; each answer must be complete. Counts the refused searches and the
+/// transactions one of them aborted.
+fn watch_restart(port: u16, refused: &mut i32, aborted: &mut i32) {
     // Connections are spread over the shards.
     let mut conns: Vec<common::Conn> = (0..12).map(|_| common::Conn::open(port)).collect();
     let total = format!("*1\r\n:{DOCS}\r\n");
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut refused = 0;
     let mut answered = 0;
-    let mut aborted = 0;
     while answered < conns.len() {
         assert!(Instant::now() < deadline, "search never finished loading");
         answered = 0;
@@ -86,7 +105,7 @@ fn no_search_answers_before_every_shard_has_loaded() {
             for query in ["common", "@n:[7 7]"] {
                 let r = c.send(&["FT.SEARCH", "idx", query, "LIMIT", "0", "0"]);
                 if r.starts_with("-LOADING") {
-                    refused += 1;
+                    *refused += 1;
                     continue;
                 }
                 assert_eq!(r, total, "{query}, after {refused} refusals");
@@ -100,7 +119,7 @@ fn no_search_answers_before_every_shard_has_loaded() {
                 {
                     let r = c.send(&["EXEC"]);
                     assert!(r.starts_with("-EXECABORT"), "{r:?}");
-                    aborted += 1;
+                    *aborted += 1;
                 } else {
                     c.send(&["DISCARD"]);
                 }
@@ -112,10 +131,4 @@ fn no_search_answers_before_every_shard_has_loaded() {
             );
         }
     }
-    assert!(
-        refused > 0 && aborted > 0,
-        "the restart was too fast to test anything: {refused} {aborted}"
-    );
-    drop((conns, guard));
-    let _ = std::fs::remove_dir_all(&dir);
 }

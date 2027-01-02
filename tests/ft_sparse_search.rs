@@ -278,11 +278,12 @@ fn the_clauses_around_a_sparse_search_apply() {
             assert!(again.is_empty(), "{query}: seen before: {again:?}");
         }
         // Dot products run from 1,088 (weight 32) up; RANGE is the least.
-        let range = [&SPARSE[..], &["RANGE", "2000"]].concat();
+        let range = [&SPARSE[..], &["RANGE", "2900"]].concat();
         let want = ranked(&m, 10, |d| {
             let dot = 32.0 * (32.0 + d.sparse? as f64) + 1024.0;
-            (dot >= 2000.0).then_some(dot)
+            (dot >= 2900.0).then_some(dot)
         });
+        assert!((1..10).contains(&want.len()), "{want:?}");
         assert_eq!(search(&mut c, "*", &range), want, "RANGE");
 
         for (query, extra, error) in [
@@ -300,10 +301,37 @@ fn the_clauses_around_a_sparse_search_apply() {
                 "{extra:?}: {r:?}"
             );
         }
+        // A name the saved definition could not hold.
+        let long = "x".repeat(65_536);
+        let r = c.send(&[
+            "FT.CREATE",
+            "long",
+            "ON",
+            "HASH",
+            "SCHEMA",
+            &long,
+            "SPARSE",
+            "vec",
+            "VECTOR",
+            "FLAT",
+            "6",
+            "TYPE",
+            "FLOAT32",
+            "DIM",
+            "4",
+            "DISTANCE_METRIC",
+            "L2",
+        ]);
+        assert!(r.contains("field name is too long"), "{r:?}");
         // An aborted transaction leaves the sparse vector it found.
-        assert_eq!(c.send(&["TXN", "BEGIN"]), "+OK\r\n");
-        c.send(&["HSET", "d:1", "sp", &sparse(31)]);
-        assert_eq!(c.send(&["TXN", "ABORT"]), "+OK\r\n");
+        // It can only write documents of the connection's own shard.
+        let written = m.keys().filter(|key| {
+            assert_eq!(c.send(&["TXN", "BEGIN"]), "+OK\r\n");
+            let r = c.send(&["HSET", key, "sp", &sparse(31)]);
+            assert_eq!(c.send(&["TXN", "ABORT"]), "+OK\r\n");
+            r == ":0\r\n"
+        });
+        assert!(written.count() > 0, "no transaction wrote anything");
         check(&mut c, &m, &format!("shards={shards} aborted"));
         drop((c, guard));
         let _ = std::fs::remove_dir_all(&dir);

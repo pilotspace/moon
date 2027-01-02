@@ -13,24 +13,31 @@ pub use store::SparseStore;
 mod tests {
     use super::*;
 
+    fn u32_cmp(a: u32, b: u32) -> std::cmp::Ordering {
+        a.cmp(&b)
+    }
+
     // === InvertedIndex tests ===
 
     #[test]
     fn test_inverted_index_dot_product_search() {
         let mut idx = InvertedIndex::new();
-        assert!(idx.dot_product_search(&[(0, 1.0)], 10, |_| true).is_empty());
+        assert!(
+            idx.dot_product_search(&[(0, 1.0)], 10, |_| true, u32_cmp)
+                .is_empty()
+        );
         let (a, _) = idx.insert(&[(0, 0.5), (1, 0.3)]);
         let (b, _) = idx.insert(&[(0, 0.8)]);
         let (c, _) = idx.insert(&[(1, 0.9)]);
 
         let query = [(0, 1.0f32), (1, 2.0f32)];
-        let hits = idx.dot_product_search(&query, 10, |_| true);
+        let hits = idx.dot_product_search(&query, 10, |_| true, u32_cmp);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [c, a, b]);
         for (hit, want) in hits.iter().zip([1.8, 1.1, 0.8]) {
             assert!((hit.1 - want).abs() < 1e-6, "{hit:?} {want}");
         }
         assert!(
-            idx.dot_product_search(&[(99, 1.0)], 10, |_| true)
+            idx.dot_product_search(&[(99, 1.0)], 10, |_| true, u32_cmp)
                 .is_empty()
         );
     }
@@ -41,7 +48,7 @@ mod tests {
         for weight in 0..100 {
             idx.insert(&[(0, weight as f32)]);
         }
-        let hits = idx.dot_product_search(&[(0, 1.0)], 5, |_| true);
+        let hits = idx.dot_product_search(&[(0, 1.0)], 5, |_| true, u32_cmp);
         let scores: Vec<f32> = hits.iter().map(|h| h.1).collect();
         assert_eq!(scores, [99.0, 98.0, 97.0, 96.0, 95.0]);
     }
@@ -52,7 +59,7 @@ mod tests {
         let mut idx = InvertedIndex::new();
         let (slot, dims) = idx.insert(&[(3, 1.0), (4, 1.0), (3, 5.0)]);
         assert_eq!(&*dims, [3, 4]);
-        let hits = idx.dot_product_search(&[(3, 1.0)], 5, |_| true);
+        let hits = idx.dot_product_search(&[(3, 1.0)], 5, |_| true, u32_cmp);
         assert_eq!(hits, [(slot, 5.0)]);
         idx.remove(slot, &dims);
         assert_eq!(idx.entry_count(), 0);
@@ -111,7 +118,7 @@ mod tests {
             want.sort_by_key(|h| h.0);
             got.sort_by_key(|h| h.0);
             assert_eq!(got, want, "step {step}");
-            let (slots, entries) = store.index_size();
+            let (slots, entries, _) = store.index_size();
             assert!(
                 slots <= 200 * 8 && entries <= 200 * 7 * 2,
                 "{slots} {entries}"
@@ -121,7 +128,8 @@ mod tests {
         for hash in 0..200 {
             store.remove(hash);
         }
-        assert_eq!(store.index_size().1, 0);
+        let (_, entries, entry_bytes) = store.index_size();
+        assert_eq!((entries, entry_bytes), (0, 0));
         assert!(store.resident_bytes() < full);
     }
 
@@ -141,6 +149,19 @@ mod tests {
         assert_eq!(results[0].key_hash, 1001);
         // score = 0.5*1.0 + 0.3*2.0 = 1.1
         assert!((results[0].distance - 1.1).abs() < 1e-6);
+    }
+
+    /// Of equal scores the first keys are returned, whatever was written first.
+    #[test]
+    fn test_sparse_store_cuts_ties_by_key() {
+        let mut store = SparseStore::new(10);
+        for n in (0..12u64).rev() {
+            let key = format!("d:{n:02}");
+            store.insert(n, key.as_bytes(), &[(0, 1.0)], 1).unwrap();
+        }
+        let hits = store.search(&[(0, 1.0)], 10, 0, |_| true);
+        let hashes: Vec<u64> = hits.iter().map(|h| h.key_hash).collect();
+        assert_eq!(hashes, (0..10).collect::<Vec<_>>());
     }
 
     #[test]

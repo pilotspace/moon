@@ -5,6 +5,7 @@
 
 use bytes::Bytes;
 
+use crate::command::helpers::extract_bytes;
 use crate::command::vector_search::ft_search::parse_sparse_query_blob;
 use crate::protocol::Frame;
 use crate::vector::store::VectorIndex;
@@ -28,10 +29,8 @@ pub(crate) fn index_fields(
             .unwrap_or_default()
             .chunks_exact(2)
             .rev()
-            .find_map(|pair| match pair {
-                [Frame::BulkString(name), Frame::BulkString(value)] if name == field => Some(value),
-                _ => None,
-            });
+            .find(|pair| extract_bytes(&pair[0]) == Some(field))
+            .and_then(|pair| extract_bytes(&pair[1]));
         changed |= match value {
             Some(value) => {
                 let pairs = parse_sparse_query_blob(value);

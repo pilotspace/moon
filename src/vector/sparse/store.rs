@@ -107,8 +107,9 @@ impl SparseStore {
         true
     }
 
-    /// The `top_k` documents with the highest dot product, best first, among
-    /// those visible at `as_of_lsn` (0: now) whose key hash `keep` accepts.
+    /// The `top_k` documents with the highest dot product, best first and
+    /// equal ones by key, among those visible at `as_of_lsn` (0: now) whose key
+    /// hash `keep` accepts.
     ///
     /// `distance` is the raw dot product: higher is more similar.
     pub fn search(
@@ -118,10 +119,20 @@ impl SparseStore {
         as_of_lsn: u64,
         keep: impl Fn(u64) -> bool,
     ) -> Vec<SearchResult> {
-        let scored = self.index.dot_product_search(query_pairs, top_k, |id| {
-            self.doc(id)
-                .is_some_and(|d| (as_of_lsn == 0 || d.insert_lsn <= as_of_lsn) && keep(d.key_hash))
-        });
+        let scored = self.index.dot_product_search(
+            query_pairs,
+            top_k,
+            |id| {
+                self.doc(id).is_some_and(|d| {
+                    (as_of_lsn == 0 || d.insert_lsn <= as_of_lsn) && keep(d.key_hash)
+                })
+            },
+            |a, b| {
+                self.doc(a)
+                    .map(|d| &d.key)
+                    .cmp(&self.doc(b).map(|d| &d.key))
+            },
+        );
         scored
             .into_iter()
             .filter_map(|(doc_id, score)| {
@@ -168,9 +179,11 @@ impl SparseStore {
         self.max_dim
     }
 
-    /// Slots and posting entries of the index, stale ones included.
+    /// Slots and posting entries of the index, stale ones included, and the
+    /// bytes counted for the entries.
     #[cfg(test)]
-    pub(super) fn index_size(&self) -> (usize, usize) {
-        (self.index.slot_count(), self.index.entry_count())
+    pub(super) fn index_size(&self) -> (usize, usize, usize) {
+        let index = &self.index;
+        (index.slot_count(), index.entry_count(), index.entry_bytes())
     }
 }

@@ -92,7 +92,7 @@ Combine BM25 text scores, dense vector scores, and sparse vector scores using Re
 127.0.0.1:6379> FT.SEARCH articles "*" SPARSE @sparse_emb $sq PARAMS 2 sq <sparse_vec>
 ```
 
-Declare the sparse field as `sparse_emb SPARSE [DIM <n>]` (default 30000) next to a `VECTOR` field, on a `HASH` index. A sparse vector, in a hash field or a query, is a blob of pairs: a dimension as little-endian `u32`, below `DIM`, then its weight as little-endian `f32`. A field value of any other shape is not indexed. Outside `HYBRID`, a prefilter such as `@tag:{x}=>[KNN …]` matches only documents that also have the dense vector.
+Declare the sparse field as `sparse_emb SPARSE [DIM <n>]` (default 30000) next to a `VECTOR` field, on a `HASH` index. A sparse vector, in a hash field or a query, is a blob of pairs: a dimension as little-endian `u32`, below `DIM`, then its weight as little-endian `f32`. A field value of any other shape is not indexed. Like text, a sparse vector written inside an open `TXN` is already visible to other searches; `TXN ABORT` restores the old one. Outside `HYBRID`, a prefilter such as `@tag:{x}=>[KNN …]` matches only documents that also have the dense vector.
 
 RRF merges ranked lists by reciprocal rank: `score = Σ 1/(k + rank_i)` where `k=60` (default). This produces robust results even when individual scoring functions have different scales.
 
