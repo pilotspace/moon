@@ -102,7 +102,10 @@ fn golden_corpus() -> TextIndex {
 /// Until partial updates kept the fields they do not name, the corpus re-indexed 129 documents
 /// with `body` alone and the pin was `0x6424_a6f3_373f_a40d`. The corpus now names every field on
 /// an update. Same layout: the code before that change gives this value for this corpus too.
-const GOLDEN_TPOST_XXH64: u64 = 0x6630_cca4_7991_7bbd;
+///
+/// The pin was `0x6630_cca4_7991_7bbd` until the schema hash in the header named the analyzer
+/// (moon#1366), which makes files of an older analyzer invalid. Same length, same layout.
+const GOLDEN_TPOST_XXH64: u64 = 0xfec6_14a5_58b1_e4f6;
 
 #[test]
 fn tpost_bytes_are_unchanged_by_the_position_layout() {
@@ -140,7 +143,8 @@ fn golden_corpus_with_reuse() -> TextIndex {
 
 /// xxh64 of `golden_corpus_with_reuse()`'s encoding (314,511 bytes) — the same with and without
 /// the moon#1220 renumbering (the index has no holes; both were checked when it was taken).
-const GOLDEN_REUSE_TPOST_XXH64: u64 = 0xce69_fb0a_d770_b59a;
+/// Was `0xce69_fb0a_d770_b59a` before the header named the analyzer (moon#1366).
+const GOLDEN_REUSE_TPOST_XXH64: u64 = 0xb6f6_fb86_1f52_26d9;
 
 /// moon#1226: a doc-id-reuse case in the golden set — reused ids interleave with old ones in
 /// every posting, and the file must still round-trip and stay stable.
